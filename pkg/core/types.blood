@@ -1,0 +1,673 @@
+/// Core domain types, configuration models, and sanitized error surfaces for `blood-lg`
+/// (`namespace lg.core`). Zero FFI, zero `std.Unsafe`.
+namespace lg.core
+
+/// Semantic version of `blood-lg`.
+pub const VERSION: str = "0.1.0"
+
+/// Structured error type for `blood-lg`.
+///
+/// Every variant distinguishes internal operator diagnostics (`internal_detail()`) from safe
+/// public messages (`public_message()`) so router management IPs, CLI prompts, proxy hostnames,
+/// key paths, and raw library exceptions are never returned to looking glass visitors.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    Config { detail: str },
+    Toml { line: u64, col: u64, detail: str },
+    Validation { field: str, message: str },
+    NotFound { kind: str, name: str },
+    RateLimited { retry_after: u64 },
+    DeviceBusy { device: str },
+    DeviceTimeout { device: str, internal: str },
+    DeviceAuth { device: str, internal: str },
+    DeviceConnection { device: str, internal: str },
+    DeviceCommand { device: str, internal: str },
+    Parse { detail: str },
+    Store { detail: str },
+    Io { detail: str },
+}
+
+/// Returns the HTTP status code associated with an error.
+pub fn Error.http_status(err: Error) -> u16 {
+    match err {
+        .Validation { .. } => 400u16,
+        .NotFound { .. } => 404u16,
+        .RateLimited { .. } => 429u16,
+        .DeviceBusy { .. } => 503u16,
+        .DeviceTimeout { .. } => 504u16,
+        .DeviceAuth { .. } => 502u16,
+        .DeviceConnection { .. } => 502u16,
+        .DeviceCommand { .. } => 502u16,
+        .Config { .. } | .Toml { .. } | .Parse { .. } | .Store { .. } | .Io { .. } => 500u16,
+    }
+}
+
+/// Returns a stable machine-readable error code for JSON responses and metrics.
+pub fn Error.code(err: Error) -> str {
+    match err {
+        .Config { .. } | .Toml { .. } => "config_error",
+        .Validation { .. } => "invalid_input",
+        .NotFound { .. } => "not_found",
+        .RateLimited { .. } => "rate_limited",
+        .DeviceBusy { .. } => "device_busy",
+        .DeviceTimeout { .. } => "device_timeout",
+        .DeviceAuth { .. } => "authentication_error",
+        .DeviceConnection { .. } => "connection_error",
+        .DeviceCommand { .. } => "device_command_error",
+        .Parse { .. } => "parsing_error",
+        .Store { .. } => "store_error",
+        .Io { .. } => "io_error",
+    }
+}
+
+/// Returns a strictly sanitized, user-facing error message safe to return to anonymous visitors.
+pub fn Error.public_message(err: Error) -> str {
+    match err {
+        .Validation { message, .. } => message.clone(),
+        .NotFound { kind, name } => "${kind} '${name}' was not found.",
+        .RateLimited { .. } => "Too many requests. Please wait and try again.",
+        .DeviceBusy { device } => "Location '${device}' is currently at its concurrent query limit. Please try again shortly.",
+        .DeviceTimeout { device, .. } => "Timed out waiting for a response from '${device}'.",
+        .DeviceAuth { device, .. } => "Unable to authenticate to '${device}'.",
+        .DeviceConnection { device, .. } => "Unable to connect to '${device}'.",
+        .DeviceCommand { device, .. } => "Location '${device}' could not execute that query.",
+        .Config { .. } | .Toml { .. } | .Parse { .. } | .Store { .. } | .Io { .. } =>
+            "An internal error occurred while processing the query.",
+    }
+}
+
+/// Returns full operator diagnostic detail for server-side logs only.
+pub fn Error.internal_detail(err: Error) -> str {
+    match err {
+        .Config { detail } => "config: ${detail}",
+        .Toml { line, col, detail } => "toml(${line}:${col}): ${detail}",
+        .Validation { field, message } => "validation(${field}): ${message}",
+        .NotFound { kind, name } => "not_found(${kind}): ${name}",
+        .RateLimited { retry_after } => "rate_limited(retry_after=${retry_after}s)",
+        .DeviceBusy { device } => "device_busy(${device})",
+        .DeviceTimeout { device, internal } => "device_timeout(${device}): ${internal}",
+        .DeviceAuth { device, internal } => "device_auth(${device}): ${internal}",
+        .DeviceConnection { device, internal } => "device_connection(${device}): ${internal}",
+        .DeviceCommand { device, internal } => "device_command(${device}): ${internal}",
+        .Parse { detail } => "parse: ${detail}",
+        .Store { detail } => "store: ${detail}",
+        .Io { detail } => "io: ${detail}",
+    }
+}
+
+/// Supported device platform types.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum PlatformKind {
+    AristaEos,
+    BmpOnly,
+}
+
+/// Parses a platform string from configuration.
+pub fn PlatformKind.parse(raw: str) -> Option<PlatformKind> {
+    if raw == "arista_eos" || raw == "arista" || raw == "eos" {
+        return .Some(.AristaEos)
+    }
+    if raw == "bmp" || raw == "bmp_only" || raw == "rib" {
+        return .Some(.BmpOnly)
+    }
+    .None
+}
+
+/// Canonical wire/display name for a platform.
+pub fn PlatformKind.as_str(p: PlatformKind) -> str {
+    match p {
+        .AristaEos => "arista_eos",
+        .BmpOnly => "bmp_only",
+    }
+}
+
+/// How BGP queries are served for a device.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum BgpSourceMode {
+    /// Serve BGP queries from the live BMP/BGP RIB when synced for this device; otherwise CLI.
+    Auto,
+    /// Always serve BGP queries from the live BMP/BGP RIB (zero SSH for BGP).
+    Bmp,
+    /// Always query the router directly over SSH CLI.
+    Cli,
+}
+
+pub fn BgpSourceMode.parse(raw: str) -> Option<BgpSourceMode> {
+    if raw == "auto" { return .Some(.Auto) }
+    if raw == "bmp" || raw == "rib" { return .Some(.Bmp) }
+    if raw == "cli" || raw == "ssh" { return .Some(.Cli) }
+    .None
+}
+
+pub fn BgpSourceMode.as_str(m: BgpSourceMode) -> str {
+    match m {
+        .Auto => "auto",
+        .Bmp => "bmp",
+        .Cli => "cli",
+    }
+}
+
+/// SSH host-key verification policy for device and jump-host connections.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum SshHostKeyPolicy {
+    Strict,
+    AcceptNew,
+    InsecureIgnore,
+}
+
+pub fn SshHostKeyPolicy.parse(raw: str) -> Option<SshHostKeyPolicy> {
+    if raw == "strict" { return .Some(.Strict) }
+    if raw == "accept_new" || raw == "accept-new" { return .Some(.AcceptNew) }
+    if raw == "ignore" || raw == "insecure_ignore" { return .Some(.InsecureIgnore) }
+    .None
+}
+
+pub fn SshHostKeyPolicy.as_str(p: SshHostKeyPolicy) -> str {
+    match p {
+        .Strict => "strict",
+        .AcceptNew => "accept_new",
+        .InsecureIgnore => "ignore",
+    }
+}
+
+/// Built-in looking glass query kinds.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum QueryKind {
+    BgpRoute,
+    BgpCommunity,
+    BgpAsPath,
+    Ping,
+    Traceroute,
+    Custom,
+}
+
+pub fn QueryKind.parse_builtin(id: str) -> Option<QueryKind> {
+    if id == "bgp_route" { return .Some(.BgpRoute) }
+    if id == "bgp_community" { return .Some(.BgpCommunity) }
+    if id == "bgp_aspath" { return .Some(.BgpAsPath) }
+    if id == "ping" { return .Some(.Ping) }
+    if id == "traceroute" { return .Some(.Traceroute) }
+    .None
+}
+
+pub fn QueryKind.as_str(k: QueryKind) -> str {
+    match k {
+        .BgpRoute => "bgp_route",
+        .BgpCommunity => "bgp_community",
+        .BgpAsPath => "bgp_aspath",
+        .Ping => "ping",
+        .Traceroute => "traceroute",
+        .Custom => "custom",
+    }
+}
+
+/// UI input field type for a directive.
+@derive(std.Eq, std.Show, Copy)
+pub enum FieldKind {
+    Text,
+    Select,
+}
+
+/// Filter mode for BGP communities.
+@derive(std.Eq, std.Show, Copy)
+pub enum FilterMode {
+    Deny,
+    Permit,
+}
+
+/// Rule action for directive target validation.
+@derive(std.Eq, std.Show, Copy)
+pub enum RuleAction {
+    Permit,
+    Deny,
+}
+
+/// Rule match kind for directive validation.
+@derive(std.Eq, std.Show, Copy)
+pub enum RuleMatchKind {
+    Ipv4,
+    Ipv6,
+    Pattern,
+    Any,
+}
+
+/// External navigation link displayed in the UI header/footer.
+@derive(std.Eq, std.Show)
+pub struct NavLink {
+    pub label: str,
+    pub url: str,
+}
+
+/// Public branding & UI appearance settings.
+@derive(std.Eq, std.Show)
+pub struct SiteConfig {
+    pub title: str = "blood-lg",
+    pub description: str = "Network Looking Glass",
+    pub org_name: str = "Network Operations",
+    pub primary_asn: u32 = 65000u32,
+    pub accent_color: str = "#e11d48",
+    pub default_theme: str = "dark",
+    pub links: Vec<NavLink> = [],
+}
+
+/// HTTP server, proxy trust, body limit, and storage settings.
+@derive(std.Eq, std.Show)
+pub struct ServerConfig {
+    pub bind: str = "127.0.0.1:8080",
+    pub max_body_bytes: u64 = 16_384u64,
+    pub workers: u64 = 8u64,
+    pub request_timeout_secs: u64 = 25u64,
+    pub cors_origins: Vec<str> = [],
+    pub trusted_proxies: Vec<str> = ["127.0.0.1/32", "::1/128"],
+    pub client_ip_header: str = "x-forwarded-for",
+    pub metrics_enabled: bool = true,
+    pub metrics_path: str = "/metrics",
+    pub db_path: str = "blood-lg.db",
+}
+
+/// Result cache settings.
+@derive(std.Eq, std.Show, Copy)
+pub struct CacheConfig {
+    pub ttl_secs: u64 = 120u64,
+    pub renew_on_hit: bool = false,
+    pub refresh_enabled: bool = true,
+    pub refresh_min_interval_secs: u64 = 30u64,
+}
+
+/// Per-client (IPv4 /32, IPv6 /64) and global rate limiting for query endpoints.
+@derive(std.Eq, std.Show, Copy)
+pub struct RateLimitConfig {
+    pub enabled: bool = true,
+    pub client_limit: u64 = 10u64,
+    pub global_limit: u64 = 120u64,
+    pub window_secs: u64 = 60u64,
+}
+
+/// Shareable immutable query snapshot settings (`/?share=<id>`).
+@derive(std.Eq, std.Show, Copy)
+pub struct ShareConfig {
+    pub enabled: bool = true,
+    pub default_ttl_secs: u64 = 86_400u64,
+    pub max_ttl_secs: u64 = 604_800u64,
+    pub max_size_bytes: u64 = 262_144u64,
+    pub max_entries: u64 = 10_000u64,
+}
+
+/// Live BMP v3 collector settings.
+@derive(std.Eq, std.Show)
+pub struct BmpConfig {
+    pub enabled: bool = false,
+    pub bind: str = "127.0.0.1:11019",
+    pub max_routes_per_router: u64 = 250_000u64,
+}
+
+/// Live RPKI-to-Router (RFC 6810/8210) ROV + ASPA cache settings.
+@derive(std.Eq, std.Show)
+pub struct RpkiConfig {
+    pub enabled: bool = false,
+    pub rtr_server: str = "",
+    pub refresh_secs: u64 = 300u64,
+    pub aspa_enabled: bool = true,
+}
+
+/// Optional DNS and PTR enrichment settings.
+@derive(std.Eq, std.Show)
+pub struct EnrichmentConfig {
+    pub dns_enabled: bool = true,
+    pub ptr_enabled: bool = true,
+    pub dns_server: str = "",
+    pub timeout_ms: u32 = 3_000u32,
+    pub max_concurrent: u64 = 8u64,
+}
+
+/// Named BGP community label for rich UI badges.
+@derive(std.Eq, std.Show)
+pub struct CommunityLabel {
+    pub pattern: str,
+    pub label: str,
+    pub color: str = "slate",
+}
+
+/// BGP community visibility filtering & labeling rules.
+@derive(std.Eq, std.Show)
+pub struct CommunityFilterConfig {
+    pub mode: FilterMode = .Deny,
+    pub patterns: Vec<str> = [],
+    pub labels: Vec<CommunityLabel> = [],
+}
+
+/// SSH credential configuration (supports `${ENV_VAR}` expansion; secrets redacted on Show).
+@derive(std.Eq)
+pub struct CredentialConfig {
+    pub username: str = "",
+    pub password: Option<str> = .None,
+    pub identity_file: Option<str> = .None,
+    pub enable_secret: Option<str> = .None,
+    pub auto_enable: bool = true,
+}
+
+pub impl std.Show for CredentialConfig {
+    fn show(c: CredentialConfig, mut out: str) {
+        let has_pw: bool = c.password.is_some()
+        let has_key: bool = c.identity_file.is_some()
+        let has_en: bool = c.enable_secret.is_some()
+        out.push("CredentialConfig(username=${c.username}, password=${if has_pw { "[redacted]" } else { "none" }}, key=${if has_key { "[configured]" } else { "none" }}, enable=${if has_en { "[redacted]" } else { "none" }})")
+    }
+}
+
+/// SSH jump-host (`ProxyJump` / `-J`) configuration (secrets redacted on Show).
+@derive(std.Eq)
+pub struct ProxyConfig {
+    pub address: str,
+    pub port: u16 = 22u16,
+    pub username: str = "",
+    pub password: Option<str> = .None,
+    pub identity_file: Option<str> = .None,
+}
+
+pub impl std.Show for ProxyConfig {
+    fn show(p: ProxyConfig, mut out: str) {
+        out.push("ProxyConfig(address=[redacted], port=${p.port})")
+    }
+}
+
+/// Configured looking glass router / vantage point.
+@derive(std.Eq, std.Show)
+pub struct DeviceConfig {
+    pub id: str,
+    pub name: str,
+    pub group: str = "Core",
+    pub description: str = "",
+    pub platform: PlatformKind = .AristaEos,
+    pub address: str = "",
+    pub port: u16 = 22u16,
+    pub vrf: Option<str> = .None,
+    pub source4: Option<str> = .None,
+    pub source6: Option<str> = .None,
+    /// When `true` (default), VRF ping/traceroute include `source {source4}`/`{source6}` if set.
+    pub source_in_vrf: bool = true,
+    pub structured_output: bool = true,
+    pub max_concurrent_queries: u64 = 10u64,
+    pub timeout_secs: u64 = 20u64,
+    pub credential: CredentialConfig = CredentialConfig {},
+    pub proxy: Option<ProxyConfig> = .None,
+    pub host_key_policy: SshHostKeyPolicy = .Strict,
+    pub known_hosts_file: Option<str> = .None,
+    pub legacy_ssh: bool = false,
+    pub bmp_router_id: Option<str> = .None,
+    pub bgp_source: BgpSourceMode = .Auto,
+    /// Enabled built-in or custom directive IDs (empty = all built-ins supported by platform).
+    pub directives: Vec<str> = [],
+}
+
+/// Select field option for custom directives.
+@derive(std.Eq, std.Show)
+pub struct SelectOption {
+    pub name: str,
+    pub value: str,
+    pub description: str = "",
+}
+
+/// One validation & command rule on a custom directive.
+@derive(std.Eq, std.Show)
+pub struct DirectiveRule {
+    pub match_kind: RuleMatchKind = .Pattern,
+    pub condition: str = "*",
+    pub action: RuleAction = .Permit,
+    pub ge: u8 = 0u8,
+    pub le: u8 = 128u8,
+    pub allow_reserved: bool = false,
+    pub allow_unspecified: bool = false,
+    pub allow_loopback: bool = false,
+    pub allow_link_local: bool = false,
+    pub allow_private: bool = true,
+    pub allow_multicast: bool = false,
+    pub commands: Vec<str> = [],
+    pub vrf_commands: Vec<str> = [],
+}
+
+/// Operator-defined custom looking glass command directive.
+@derive(std.Eq, std.Show)
+pub struct CustomDirectiveConfig {
+    pub id: str,
+    pub name: str,
+    pub description: str = "",
+    pub field_kind: FieldKind = .Text,
+    pub options: Vec<SelectOption> = [],
+    pub multiple: bool = false,
+    pub multiple_separator: str = " ",
+    pub max_targets: u64 = 8u64,
+    pub retain: bool = true,
+    pub rules: Vec<DirectiveRule> = [],
+}
+
+/// Complete validated `blood-lg` configuration.
+@derive(std.Eq, std.Show)
+pub struct Config {
+    pub site: SiteConfig = SiteConfig {},
+    pub server: ServerConfig = ServerConfig {},
+    pub cache: CacheConfig = CacheConfig {},
+    pub rate_limit: RateLimitConfig = RateLimitConfig {},
+    pub share: ShareConfig = ShareConfig {},
+    pub bmp: BmpConfig = BmpConfig {},
+    pub rpki: RpkiConfig = RpkiConfig {},
+    pub enrichment: EnrichmentConfig = EnrichmentConfig {},
+    pub communities: CommunityFilterConfig = CommunityFilterConfig {},
+    pub devices: Vec<DeviceConfig> = [],
+    pub custom_directives: Vec<CustomDirectiveConfig> = [],
+}
+
+/// Public directive metadata exported to the UI and `/api/v1/devices`.
+@derive(std.Eq, std.Show)
+pub struct DirectiveDescriptor {
+    pub id: str,
+    pub name: str,
+    pub kind: QueryKind,
+    pub description: str,
+    pub field_kind: FieldKind = .Text,
+    pub options: Vec<SelectOption> = [],
+    pub multiple: bool = false,
+    pub retain: bool = true,
+}
+
+/// Validated query request ready for execution.
+@derive(std.Eq, std.Show)
+pub struct QueryRequest {
+    pub location: str,
+    pub query_type: str,
+    pub targets: Vec<str>,
+    pub force_refresh: bool = false,
+}
+
+/// RPKI Route Origin Validation state (RFC 6811).
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum RovStatus {
+    Valid,
+    Invalid,
+    Unknown,
+    Unverified,
+}
+
+pub fn RovStatus.as_str(s: RovStatus) -> str {
+    match s {
+        .Valid => "valid",
+        .Invalid => "invalid",
+        .Unknown => "unknown",
+        .Unverified => "unverified",
+    }
+}
+
+/// RPKI ASPA path verification state (draft-ietf-sidrops-aspa-verification).
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum AspaStatus {
+    Valid,
+    Invalid,
+    Unknown,
+    Unverified,
+}
+
+pub fn AspaStatus.as_str(s: AspaStatus) -> str {
+    match s {
+        .Valid => "valid",
+        .Invalid => "invalid",
+        .Unknown => "unknown",
+        .Unverified => "unverified",
+    }
+}
+
+/// One labeled BGP community badge.
+@derive(std.Eq, std.Show)
+pub struct CommunityBadge {
+    pub raw: str,
+    pub label: str = "",
+    pub color: str = "slate",
+}
+
+/// Structured BGP route entry normalized across Arista EOS JSON and BMP/BGP RIB sources.
+@derive(std.Eq, std.Show)
+pub struct BgpRoute {
+    pub prefix: str,
+    pub active: bool = false,
+    pub valid: bool = true,
+    pub suppressed: bool = false,
+    pub next_hop: str = "",
+    pub as_path: Vec<u32> = [],
+    pub as_path_display: str = "",
+    pub as_set_origin: bool = false,
+    pub origin_as: Option<u32> = .None,
+    pub origin: str = "IGP",
+    pub local_pref: u32 = 100u32,
+    pub med: u32 = 0u32,
+    pub weight: u32 = 0u32,
+    pub communities: Vec<CommunityBadge> = [],
+    pub ext_communities: Vec<CommunityBadge> = [],
+    pub peer_addr: str = "",
+    pub peer_rid: str = "",
+    pub age_secs: i64 = 0i64,
+    pub reason_not_best: str = "",
+    pub rov: RovStatus = .Unverified,
+    pub aspa: AspaStatus = .Unverified,
+}
+
+/// One node in the structured AS-path DAG visualization.
+@derive(std.Eq, std.Show)
+pub struct AsGraphNode {
+    pub asn: u32,
+    pub label: str,
+    pub org: str = "",
+    pub role: str = "transit",
+    pub layer: u32 = 0u32,
+    pub row: u32 = 0u32,
+    pub active_path: bool = false,
+}
+
+/// One directed edge in the structured AS-path DAG visualization.
+@derive(std.Eq, std.Show, Copy)
+pub struct AsGraphEdge {
+    pub from_asn: u32,
+    pub to_asn: u32,
+    pub active_path: bool = false,
+    pub count: u32 = 1u32,
+}
+
+/// Pre-laid-out AS-path graph ready for inline SVG rendering in the UI.
+@derive(std.Eq, std.Show)
+pub struct AsPathGraph {
+    pub local_asn: u32 = 0u32,
+    pub nodes: Vec<AsGraphNode> = [],
+    pub edges: Vec<AsGraphEdge> = [],
+}
+
+/// Structured BGP table returned for BGP route / community / AS-path queries.
+@derive(std.Eq, std.Show)
+pub struct BgpTable {
+    pub vrf: str = "default",
+    pub router_id: str = "",
+    pub local_asn: u32 = 0u32,
+    pub source: str = "arista_cli",
+    pub total_paths: u64 = 0u64,
+    pub routes: Vec<BgpRoute> = [],
+    pub graph: AsPathGraph = AsPathGraph {},
+}
+
+/// One individual probe result within a traceroute hop.
+@derive(std.Eq, std.Show)
+pub struct TracerouteProbe {
+    pub responder: str = "",
+    pub hostname: str = "",
+    pub rtt_ms_x100: Option<i64> = .None,
+    pub timeout: bool = false,
+    pub mpls_labels: Vec<str> = [],
+}
+
+/// One hop row in a structured traceroute result.
+@derive(std.Eq, std.Show)
+pub struct TracerouteHop {
+    pub hop: u32,
+    pub responder: str = "",
+    pub hostname: str = "",
+    pub asn: Option<u32> = .None,
+    pub org: str = "",
+    pub probes: Vec<TracerouteProbe> = [],
+    pub sent: u32 = 0u32,
+    pub received: u32 = 0u32,
+    pub loss_pct_x10: u32 = 0u32,
+    pub min_ms_x100: Option<i64> = .None,
+    pub avg_ms_x100: Option<i64> = .None,
+    pub max_ms_x100: Option<i64> = .None,
+    pub last_ms_x100: Option<i64> = .None,
+    pub mpls_labels: Vec<str> = [],
+}
+
+/// Structured traceroute table + raw text fallback.
+@derive(std.Eq, std.Show)
+pub struct TracerouteResult {
+    pub target: str,
+    pub resolved_ip: str = "",
+    pub vrf: str = "default",
+    pub hops: Vec<TracerouteHop> = [],
+    pub raw_text: str = "",
+}
+
+/// Structured ping summary + raw text.
+@derive(std.Eq, std.Show)
+pub struct PingResult {
+    pub target: str,
+    pub vrf: str = "default",
+    pub transmitted: u32 = 0u32,
+    pub received: u32 = 0u32,
+    pub loss_pct_x10: u32 = 0u32,
+    pub min_ms_x100: Option<i64> = .None,
+    pub avg_ms_x100: Option<i64> = .None,
+    pub max_ms_x100: Option<i64> = .None,
+    pub raw_text: str = "",
+}
+
+/// Typed looking glass query payload.
+@derive(std.Eq, std.Show)
+pub enum QueryPayload {
+    Bgp { table: BgpTable },
+    Traceroute { trace: TracerouteResult },
+    Ping { ping: PingResult },
+    Text { text: str },
+}
+
+/// Complete looking glass query response envelope.
+@derive(std.Eq, std.Show)
+pub struct QueryResponse {
+    pub cache_key: str,
+    pub location_id: str,
+    pub location_name: str,
+    pub vrf: str = "default",
+    pub query_type: str,
+    pub query_name: str,
+    pub target: str,
+    pub data_source: str = "cli",
+    pub cached: bool = false,
+    pub cache_expires_in: i64 = 0i64,
+    pub refresh_in: i64 = 0i64,
+    pub runtime_ms: u64 = 0u64,
+    pub timestamp_unix: i64 = 0i64,
+    pub retain: bool = true,
+    pub payload: QueryPayload,
+}

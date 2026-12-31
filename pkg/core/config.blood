@@ -1,0 +1,712 @@
+/// Clean TOML configuration loader, `${ENV_VAR}` secret expansion, eager semantic validator,
+/// and built-in `--demo` configuration generator (`namespace lg.core`). Zero FFI, zero `std.Unsafe`.
+namespace lg.core
+
+/// Expands `${VAR}` placeholders using `std.sys.Env.var`, failing `.Config` if a referenced
+/// variable is unset or malformed.
+pub fn expand_env_vars(raw: str) -> str needs { std.sys.Env } fails { Error } {
+    let b: [u8] = raw
+    let n: u64 = b.len()
+    let out: str = ""
+    let i: u64 = 0u64
+    let lit_start: u64 = 0u64
+    while i < n {
+        if b[i] == 0x24u8 && i + 1u64 < n && b[i + 1u64] == 0x7bu8 {
+            if i > lit_start { out.push(raw[lit_start..i]) }
+            let name_start: u64 = i + 2u64
+            let j: u64 = name_start
+            while j < n && b[j] != 0x7du8 { j += 1u64 }
+            if j >= n || j == name_start {
+                fail .Config { detail: "unterminated or empty env placeholder in config value" }
+            }
+            let var_name: str = raw[name_start..j].clone()
+            let .Some(val) = std.sys.Env.var(var_name) else {
+                fail .Config { detail: "environment variable '${var_name}' is not set" }
+            }
+            out.push(val)
+            i = j + 1u64
+            lit_start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if lit_start < n { out.push(raw[lit_start..n]) }
+    out
+}
+
+priv fn get_str_vec(tbl: toml.Value, key: str) -> Vec<str> fails { Error } {
+    let .Some(items) = tbl.get_array(key) else { return [] }
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        match items[i] {
+            .Str { v } => out.push(v.clone()),
+            _ => fail .Config { detail: "expected string array for '${key}'" },
+        }
+    }
+    out
+}
+
+priv fn get_u64(tbl: toml.Value, key: str, fallback: u64) -> u64 fails { Error } {
+    match tbl.get_int(key) {
+        .Some(v) => if v < 0i64 {
+            fail .Config { detail: "'${key}' must be non-negative" }
+        } else {
+            v.to_u64()
+        },
+        .None => fallback,
+    }
+}
+
+priv fn get_u32(tbl: toml.Value, key: str, fallback: u32) -> u32 fails { Error } {
+    let v: u64 = get_u64(tbl, key, fallback.to_u64())?
+    if v > 4_294_967_295u64 {
+        fail .Config { detail: "'${key}' exceeds u32 range" }
+    }
+    v.to_u32()
+}
+
+priv fn get_u16(tbl: toml.Value, key: str, fallback: u16) -> u16 fails { Error } {
+    let v: u64 = get_u64(tbl, key, fallback.to_u64())?
+    if v > 65_535u64 {
+        fail .Config { detail: "'${key}' exceeds u16 range" }
+    }
+    v.to_u16()
+}
+
+priv fn slugify(name: str) -> str {
+    let b: [u8] = name
+    let out: str = ""
+    let last_dash: bool = true
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c >= 0x41u8 && c <= 0x5au8 {
+            out.push_byte((c + 32u8) & 0x7fu8)
+            last_dash = false
+        } else if (c >= 0x61u8 && c <= 0x7au8) || (c >= 0x30u8 && c <= 0x39u8) {
+            out.push_byte(c & 0x7fu8)
+            last_dash = false
+        } else if !last_dash {
+            out.push("-")
+            last_dash = true
+        }
+    }
+    while out.ends_with("-") && out.len() > 1u64 {
+        out = out[0u64..out.len() - 1u64].clone()
+    }
+    if out.is_empty() { "device" } else { out }
+}
+
+/// Loads and validates a TOML configuration file from disk.
+pub fn load_config_file(path: str) -> Config needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let text: str = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail .Config { detail: "unable to read config '${path}': ${std.text.show(kind)}" },
+        std.Malformed { .. } => fail .Config { detail: "config '${path}' is not valid UTF-8" },
+    }
+    parse_config_toml(text)?
+}
+
+/// Parses and validates a TOML configuration string (expanding `${ENV_VAR}` in secrets).
+pub fn parse_config_toml(text: str) -> Config needs { std.sys.Env } fails { Error } {
+    let doc: toml.Value = toml.parse(text) catch {
+        toml.Error { line, col, msg, .. } => fail .Toml { line, col, detail: msg }
+    }
+
+    let cfg: Config = Config {}
+
+    // [site]
+    if doc.get_table("site") is .Some(st) {
+        let links: Vec<NavLink> = []
+        if st.get_array("link") is .Some(larr) {
+            for i in 0..larr.len() {
+                let lt: toml.Value = larr[i]
+                let label: str = lt.get_str("label") ?? ""
+                let url: str = lt.get_str("url") ?? ""
+                if !label.is_empty() && !url.is_empty() {
+                    links.push(NavLink { label, url })
+                }
+            }
+        }
+        cfg.site = SiteConfig {
+            title: st.get_str("title") ?? cfg.site.title,
+            description: st.get_str("description") ?? cfg.site.description,
+            org_name: st.get_str("org_name") ?? cfg.site.org_name,
+            primary_asn: get_u32(st, "primary_asn", cfg.site.primary_asn)?,
+            accent_color: st.get_str("accent_color") ?? cfg.site.accent_color,
+            default_theme: st.get_str("default_theme") ?? cfg.site.default_theme,
+            links,
+        }
+    }
+
+    // [server]
+    if doc.get_table("server") is .Some(sv) {
+        let trusted: Vec<str> = get_str_vec(sv, "trusted_proxies")?
+        let trusted_final: Vec<str> = if sv.get_array("trusted_proxies").is_some() {
+            trusted
+        } else {
+            cfg.server.trusted_proxies.clone()
+        }
+        cfg.server = ServerConfig {
+            bind: sv.get_str("bind") ?? cfg.server.bind,
+            max_body_bytes: get_u64(sv, "max_body_bytes", cfg.server.max_body_bytes)?,
+            workers: get_u64(sv, "workers", cfg.server.workers)?,
+            request_timeout_secs: get_u64(sv, "request_timeout_secs", cfg.server.request_timeout_secs)?,
+            cors_origins: get_str_vec(sv, "cors_origins")?,
+            trusted_proxies: trusted_final,
+            client_ip_header: sv.get_str("client_ip_header") ?? cfg.server.client_ip_header,
+            metrics_enabled: sv.get_bool("metrics_enabled") ?? cfg.server.metrics_enabled,
+            metrics_path: sv.get_str("metrics_path") ?? cfg.server.metrics_path,
+            db_path: sv.get_str("db_path") ?? cfg.server.db_path,
+        }
+    }
+
+    // [cache]
+    if doc.get_table("cache") is .Some(ct) {
+        cfg.cache = CacheConfig {
+            ttl_secs: get_u64(ct, "ttl_secs", cfg.cache.ttl_secs)?,
+            renew_on_hit: ct.get_bool("renew_on_hit") ?? cfg.cache.renew_on_hit,
+            refresh_enabled: ct.get_bool("refresh_enabled") ?? cfg.cache.refresh_enabled,
+            refresh_min_interval_secs: get_u64(ct, "refresh_min_interval_secs", cfg.cache.refresh_min_interval_secs)?,
+        }
+    }
+
+    // [rate_limit]
+    if doc.get_table("rate_limit") is .Some(rl) {
+        cfg.rate_limit = RateLimitConfig {
+            enabled: rl.get_bool("enabled") ?? cfg.rate_limit.enabled,
+            client_limit: get_u64(rl, "client_limit", cfg.rate_limit.client_limit)?,
+            global_limit: get_u64(rl, "global_limit", cfg.rate_limit.global_limit)?,
+            window_secs: get_u64(rl, "window_secs", cfg.rate_limit.window_secs)?,
+        }
+    }
+
+    // [share]
+    if doc.get_table("share") is .Some(sh) {
+        cfg.share = ShareConfig {
+            enabled: sh.get_bool("enabled") ?? cfg.share.enabled,
+            default_ttl_secs: get_u64(sh, "default_ttl_secs", cfg.share.default_ttl_secs)?,
+            max_ttl_secs: get_u64(sh, "max_ttl_secs", cfg.share.max_ttl_secs)?,
+            max_size_bytes: get_u64(sh, "max_size_bytes", cfg.share.max_size_bytes)?,
+            max_entries: get_u64(sh, "max_entries", cfg.share.max_entries)?,
+        }
+    }
+
+    // [bmp]
+    if doc.get_table("bmp") is .Some(bt) {
+        cfg.bmp = BmpConfig {
+            enabled: bt.get_bool("enabled") ?? cfg.bmp.enabled,
+            bind: bt.get_str("bind") ?? cfg.bmp.bind,
+            max_routes_per_router: get_u64(bt, "max_routes_per_router", cfg.bmp.max_routes_per_router)?,
+        }
+    }
+
+    // [rpki]
+    if doc.get_table("rpki") is .Some(rt) {
+        cfg.rpki = RpkiConfig {
+            enabled: rt.get_bool("enabled") ?? cfg.rpki.enabled,
+            rtr_server: rt.get_str("rtr_server") ?? "",
+            refresh_secs: get_u64(rt, "refresh_secs", cfg.rpki.refresh_secs)?,
+            aspa_enabled: rt.get_bool("aspa_enabled") ?? cfg.rpki.aspa_enabled,
+        }
+    }
+
+    // [enrichment]
+    if doc.get_table("enrichment") is .Some(et) {
+        cfg.enrichment = EnrichmentConfig {
+            dns_enabled: et.get_bool("dns_enabled") ?? cfg.enrichment.dns_enabled,
+            ptr_enabled: et.get_bool("ptr_enabled") ?? cfg.enrichment.ptr_enabled,
+            dns_server: et.get_str("dns_server") ?? "",
+            timeout_ms: get_u32(et, "timeout_ms", cfg.enrichment.timeout_ms)?,
+            max_concurrent: get_u64(et, "max_concurrent", cfg.enrichment.max_concurrent)?,
+        }
+    }
+
+    // [communities]
+    if doc.get_table("communities") is .Some(cm) {
+        let mode_s: str = cm.get_str("mode") ?? "deny"
+        let mode: FilterMode = if mode_s == "permit" {
+            .Permit
+        } else if mode_s == "deny" {
+            .Deny
+        } else {
+            fail .Config { detail: "communities.mode must be 'deny' or 'permit'" }
+        }
+        let labels: Vec<CommunityLabel> = []
+        if cm.get_array("label") is .Some(larr) {
+            for i in 0..larr.len() {
+                let lt: toml.Value = larr[i]
+                let pattern: str = lt.get_str("pattern") ?? ""
+                let label: str = lt.get_str("label") ?? ""
+                let color: str = lt.get_str("color") ?? "slate"
+                if !pattern.is_empty() && !label.is_empty() {
+                    labels.push(CommunityLabel { pattern, label, color })
+                }
+            }
+        }
+        cfg.communities = CommunityFilterConfig {
+            mode,
+            patterns: get_str_vec(cm, "patterns")?,
+            labels,
+        }
+    }
+
+    // [[directive]]
+    if doc.get_array("directive") is .Some(darr) {
+        let custom: Vec<CustomDirectiveConfig> = Vec.with_capacity(darr.len())
+        for i in 0..darr.len() {
+            custom.push(parse_custom_directive(darr[i])?)
+        }
+        cfg.custom_directives = custom
+    }
+
+    // [[device]]
+    if doc.get_array("device") is .Some(devs) {
+        let out: Vec<DeviceConfig> = Vec.with_capacity(devs.len())
+        for i in 0..devs.len() {
+            out.push(parse_device(devs[i])?)
+        }
+        cfg.devices = out
+    }
+
+    validate_config(cfg)?
+    cfg
+}
+
+priv fn parse_custom_directive(t: toml.Value) -> CustomDirectiveConfig fails { Error } {
+    let .Some(id) = t.get_str("id") else {
+        fail .Config { detail: "custom [[directive]] is missing required 'id'" }
+    }
+    if QueryKind.parse_builtin(id).is_some() {
+        fail .Config { detail: "custom directive id '${id}' collides with a built-in query type" }
+    }
+    let name: str = t.get_str("name") ?? id.clone()
+    let description: str = t.get_str("description") ?? ""
+    let fk_raw: str = t.get_str("field") ?? "text"
+    let field_kind: FieldKind = if fk_raw == "select" {
+        .Select
+    } else if fk_raw == "text" {
+        .Text
+    } else {
+        fail .Config { detail: "directive '${id}' field must be 'text' or 'select'" }
+    }
+    let options: Vec<SelectOption> = []
+    if t.get_array("option") is .Some(oarr) {
+        for i in 0..oarr.len() {
+            let ot: toml.Value = oarr[i]
+            let val: str = ot.get_str("value") ?? ""
+            let opt_name: str = ot.get_str("name") ?? val.clone()
+            let opt_desc: str = ot.get_str("description") ?? ""
+            if val.is_empty() {
+                fail .Config { detail: "directive '${id}' has an option with empty 'value'" }
+            }
+            options.push(SelectOption { name: opt_name, value: val, description: opt_desc })
+        }
+    }
+    let rules: Vec<DirectiveRule> = []
+    if t.get_array("rule") is .Some(rarr) {
+        for i in 0..rarr.len() {
+            let rt: toml.Value = rarr[i]
+            let cond: str = rt.get_str("condition") ?? "*"
+            let act_raw: str = rt.get_str("action") ?? "permit"
+            let action: RuleAction = if act_raw == "deny" { .Deny } else { .Permit }
+            let mk: RuleMatchKind = match rt.get_str("kind") {
+                .Some("ipv4") => .Ipv4,
+                .Some("ipv6") => .Ipv6,
+                .Some("pattern") => .Pattern,
+                .Some("any") => .Any,
+                .Some(other) => fail .Config { detail: "directive '${id}' unknown rule kind '${other}'" },
+                .None => {
+                    if cond == "*" {
+                        .Pattern
+                    } else if (try net.prefix.Ipv4Prefix.parse(cond)).is_ok() {
+                        .Ipv4
+                    } else if (try net.prefix.Ipv6Prefix.parse(cond)).is_ok() {
+                        .Ipv6
+                    } else {
+                        .Pattern
+                    }
+                },
+            }
+            let cmds: Vec<str> = get_str_vec(rt, "commands")?
+            let cmds_final: Vec<str> = if !cmds.is_empty() {
+                cmds
+            } else {
+                match rt.get_str("command") {
+                    .Some(c) => [c],
+                    .None => [],
+                }
+            }
+            let vrf_cmds: Vec<str> = get_str_vec(rt, "vrf_commands")?
+            let vrf_cmds_final: Vec<str> = if !vrf_cmds.is_empty() {
+                vrf_cmds
+            } else {
+                match rt.get_str("vrf_command") {
+                    .Some(c) => [c],
+                    .None => [],
+                }
+            }
+            rules.push(DirectiveRule {
+                match_kind: mk,
+                condition: cond,
+                action,
+                ge: get_u64(rt, "ge", 0u64)?.to_u8(),
+                le: get_u64(rt, "le", 128u64)?.to_u8(),
+                allow_reserved: rt.get_bool("allow_reserved") ?? false,
+                allow_unspecified: rt.get_bool("allow_unspecified") ?? false,
+                allow_loopback: rt.get_bool("allow_loopback") ?? false,
+                allow_link_local: rt.get_bool("allow_link_local") ?? false,
+                allow_private: rt.get_bool("allow_private") ?? true,
+                allow_multicast: rt.get_bool("allow_multicast") ?? false,
+                commands: cmds_final,
+                vrf_commands: vrf_cmds_final,
+            })
+        }
+    }
+    CustomDirectiveConfig {
+        id,
+        name,
+        description,
+        field_kind,
+        options,
+        multiple: t.get_bool("multiple") ?? false,
+        multiple_separator: t.get_str("multiple_separator") ?? " ",
+        max_targets: get_u64(t, "max_targets", 8u64)?,
+        retain: t.get_bool("retain") ?? true,
+        rules,
+    }
+}
+
+priv fn parse_device(t: toml.Value) -> DeviceConfig needs { std.sys.Env } fails { Error } {
+    let .Some(name) = t.get_str("name") else {
+        fail .Config { detail: "[[device]] is missing required 'name'" }
+    }
+    let id: str = t.get_str("id") ?? slugify(name)
+    let plat_raw: str = t.get_str("platform") ?? "arista_eos"
+    let .Some(platform) = PlatformKind.parse(plat_raw) else {
+        fail .Config { detail: "device '${name}' uses unsupported platform '${plat_raw}' (supported: arista_eos, bmp_only)" }
+    }
+    let bgp_src_raw: str = t.get_str("bgp_source") ?? (if platform == .BmpOnly { "bmp" } else { "auto" })
+    let .Some(bgp_source) = BgpSourceMode.parse(bgp_src_raw) else {
+        fail .Config { detail: "device '${name}' invalid bgp_source '${bgp_src_raw}' (expected auto|bmp|cli)" }
+    }
+
+    let known_hosts_file: Option<str> = t.get_str("known_hosts_file")
+    let hkp_default: SshHostKeyPolicy = if known_hosts_file.is_some() { .Strict } else { .AcceptNew }
+    let host_key_policy: SshHostKeyPolicy = match t.get_str("host_key_policy") {
+        .Some(raw) => match SshHostKeyPolicy.parse(raw) {
+            .Some(p) => p,
+            .None => fail .Config { detail: "device '${name}' invalid host_key_policy '${raw}' (expected strict|accept_new|ignore)" },
+        },
+        .None => hkp_default,
+    }
+
+    let cred: CredentialConfig = match t.get_table("credential") {
+        .Some(ct) => {
+            let pw: Option<str> = match ct.get_str("password") {
+                .Some(raw) => .Some(expand_env_vars(raw)?),
+                .None => .None,
+            }
+            let en: Option<str> = match ct.get_str("enable_secret") {
+                .Some(raw) => .Some(expand_env_vars(raw)?),
+                .None => .None,
+            }
+            CredentialConfig {
+                username: expand_env_vars(ct.get_str("username") ?? "")?,
+                password: pw,
+                identity_file: ct.get_str("identity_file"),
+                enable_secret: en,
+                auto_enable: ct.get_bool("auto_enable") ?? true,
+            }
+        },
+        .None => CredentialConfig {},
+    }
+
+    let proxy: Option<ProxyConfig> = match t.get_table("proxy") {
+        .Some(pt) => {
+            let .Some(paddr) = pt.get_str("address") else {
+                fail .Config { detail: "device '${name}' proxy requires 'address'" }
+            }
+            let ppw: Option<str> = match pt.get_str("password") {
+                .Some(raw) => .Some(expand_env_vars(raw)?),
+                .None => .None,
+            }
+            .Some(ProxyConfig {
+                address: paddr,
+                port: get_u16(pt, "port", 22u16)?,
+                username: expand_env_vars(pt.get_str("username") ?? "")?,
+                password: ppw,
+                identity_file: pt.get_str("identity_file"),
+            })
+        },
+        .None => .None,
+    }
+
+    let vrf: Option<str> = match t.get_str("vrf") {
+        .Some(v) if !v.is_empty() => .Some(validate_vrf_name(v)?),
+        _ => .None,
+    }
+
+    DeviceConfig {
+        id,
+        name,
+        group: t.get_str("group") ?? "Core",
+        description: t.get_str("description") ?? "",
+        platform,
+        address: t.get_str("address") ?? "",
+        port: get_u16(t, "port", 22u16)?,
+        vrf,
+        source4: t.get_str("source4"),
+        source6: t.get_str("source6"),
+        source_in_vrf: t.get_bool("source_in_vrf") ?? true,
+        structured_output: t.get_bool("structured_output") ?? true,
+        max_concurrent_queries: get_u64(t, "max_concurrent_queries", 10u64)?,
+        timeout_secs: get_u64(t, "timeout_secs", 20u64)?,
+        credential: cred,
+        proxy,
+        host_key_policy,
+        known_hosts_file,
+        legacy_ssh: t.get_bool("legacy_ssh") ?? false,
+        bmp_router_id: t.get_str("bmp_router_id"),
+        bgp_source,
+        directives: get_str_vec(t, "directives")?,
+    }
+}
+
+/// Performs eager semantic validation across the entire configuration (bind addresses, trusted
+/// proxies, regex patterns, unique device IDs, cache bounds, and SSH/BMP settings).
+pub fn validate_config(config: Config) fails { Error } {
+    let cfg: Config = config
+    let _ = std.sys.SocketAddr.parse_bytes(cfg.server.bind) catch {
+        _ => fail .Config { detail: "invalid server.bind socket address '${cfg.server.bind}'" }
+    }
+    if cfg.server.max_body_bytes < 512u64 || cfg.server.max_body_bytes > 1_048_576u64 {
+        fail .Config { detail: "server.max_body_bytes must be between 512 and 1048576" }
+    }
+    if cfg.server.workers == 0u64 || cfg.server.workers > 128u64 {
+        fail .Config { detail: "server.workers must be between 1 and 128" }
+    }
+    if cfg.server.request_timeout_secs < 2u64 || cfg.server.request_timeout_secs > 120u64 {
+        fail .Config { detail: "server.request_timeout_secs must be between 2 and 120" }
+    }
+    for i in 0..cfg.server.trusted_proxies.len() {
+        let p: str = cfg.server.trusted_proxies[i]
+        let ok4: bool = (try net.prefix.Ipv4Prefix.parse(p)).is_ok()
+        let ok6: bool = (try net.prefix.Ipv6Prefix.parse(p)).is_ok()
+        let ok_ip: bool = (try std.sys.IpAddr.parse(p)).is_ok()
+        if !ok4 && !ok6 && !ok_ip {
+            fail .Config { detail: "invalid server.trusted_proxies entry '${p}'" }
+        }
+    }
+    if cfg.cache.refresh_enabled && cfg.cache.ttl_secs > 0u64 && cfg.cache.refresh_min_interval_secs >= cfg.cache.ttl_secs {
+        fail .Config { detail: "cache.refresh_min_interval_secs must be less than cache.ttl_secs" }
+    }
+    if cfg.rate_limit.enabled {
+        if cfg.rate_limit.client_limit == 0u64 || cfg.rate_limit.global_limit == 0u64 || cfg.rate_limit.window_secs == 0u64 {
+            fail .Config { detail: "rate_limit client_limit, global_limit, and window_secs must be positive" }
+        }
+    }
+    if cfg.bmp.enabled {
+        let _ = std.sys.SocketAddr.parse_bytes(cfg.bmp.bind) catch {
+            _ => fail .Config { detail: "invalid bmp.bind socket address '${cfg.bmp.bind}'" }
+        }
+    }
+    if cfg.rpki.enabled && cfg.rpki.rtr_server.is_empty() {
+        fail .Config { detail: "rpki.rtr_server is required when rpki.enabled = true" }
+    }
+    for i in 0..cfg.communities.patterns.len() {
+        let pat: str = cfg.communities.patterns[i]
+        let _ = regex.Matcher.compile(pat, regex.CompileOptions {}) catch {
+            _ => fail .Config { detail: "invalid communities.patterns regex '${pat}'" }
+        }
+    }
+    for i in 0..cfg.communities.labels.len() {
+        let pat: str = cfg.communities.labels[i].pattern
+        let _ = regex.Matcher.compile(pat, regex.CompileOptions {}) catch {
+            _ => fail .Config { detail: "invalid communities.label regex '${pat}'" }
+        }
+    }
+    for i in 0..cfg.custom_directives.len() {
+        let cd: CustomDirectiveConfig = cfg.custom_directives[i]
+        if cd.field_kind == .Select && cd.options.is_empty() {
+            fail .Config { detail: "select directive '${cd.id}' must define at least one [[directive.option]]" }
+        }
+        if cd.rules.is_empty() {
+            fail .Config { detail: "directive '${cd.id}' must define at least one [[directive.rule]]" }
+        }
+        for r in 0..cd.rules.len() {
+            if cd.rules[r].match_kind == .Pattern && cd.rules[r].condition != "*" {
+                let _ = regex.Matcher.compile(cd.rules[r].condition, regex.CompileOptions {}) catch {
+                    _ => fail .Config { detail: "directive '${cd.id}' invalid rule regex '${cd.rules[r].condition}'" }
+                }
+            }
+        }
+    }
+    for i in 0..cfg.devices.len() {
+        let d: DeviceConfig = cfg.devices[i]
+        for j in 0..i {
+            if cfg.devices[j].id == d.id {
+                fail .Config { detail: "duplicate device id '${d.id}'" }
+            }
+        }
+        if d.platform == .AristaEos && d.bgp_source != .Bmp && d.address.is_empty() {
+            fail .Config { detail: "device '${d.name}' requires 'address'" }
+        }
+        if d.max_concurrent_queries == 0u64 {
+            fail .Config { detail: "device '${d.name}' max_concurrent_queries must be >= 1" }
+        }
+        if d.vrf is .Some(v) {
+            let _ = validate_vrf_name(v)?
+        }
+        if d.source4 is .Some(s4) && !s4.is_empty() {
+            let _ = std.sys.Ipv4Addr.parse(s4) catch {
+                _ => fail .Config { detail: "device '${d.name}' invalid source4 '${s4}'" }
+            }
+        }
+        if d.source6 is .Some(s6) && !s6.is_empty() {
+            let _ = std.sys.Ipv6Addr.parse(s6) catch {
+                _ => fail .Config { detail: "device '${d.name}' invalid source6 '${s6}'" }
+            }
+        }
+    }
+}
+
+/// Builds a batteries-included interactive demo configuration featuring Arista EOS (+VRF) and
+/// BMP-backed vantage points so operators can test-drive the entire UI and API with `--demo`.
+pub fn demo_config(bind: str) -> Config {
+    Config {
+        site: SiteConfig {
+            title: "blood-lg",
+            description: "High-Performance Network Looking Glass — Arista EOS (+VRF), BMP v3 RIB & RPKI-RTR",
+            org_name: "AS65000 Demo Backbone",
+            primary_asn: 65000u32,
+            accent_color: "#e11d48",
+            default_theme: "dark",
+            links: [
+                NavLink { label: "PeeringDB", url: "https://www.peeringdb.com/" },
+                NavLink { label: "RPKI Docs", url: "https://www.rfc-editor.org/rfc/rfc6811" },
+            ],
+        },
+        server: ServerConfig {
+            bind: bind.clone(),
+            max_body_bytes: 16_384u64,
+            workers: 4u64,
+            request_timeout_secs: 20u64,
+            cors_origins: [],
+            trusted_proxies: ["127.0.0.1/32", "::1/128"],
+            client_ip_header: "x-forwarded-for",
+            metrics_enabled: true,
+            metrics_path: "/metrics",
+            db_path: ":memory:",
+        },
+        cache: CacheConfig {
+            ttl_secs: 120u64,
+            renew_on_hit: false,
+            refresh_enabled: true,
+            refresh_min_interval_secs: 15u64,
+        },
+        rate_limit: RateLimitConfig {
+            enabled: true,
+            client_limit: 60u64,
+            global_limit: 600u64,
+            window_secs: 60u64,
+        },
+        share: ShareConfig {},
+        bmp: BmpConfig {
+            enabled: true,
+            bind: "127.0.0.1:0",
+            max_routes_per_router: 100_000u64,
+        },
+        rpki: RpkiConfig {
+            enabled: true,
+            rtr_server: "demo://local-rpki",
+            refresh_secs: 300u64,
+            aspa_enabled: true,
+        },
+        enrichment: EnrichmentConfig {
+            dns_enabled: true,
+            ptr_enabled: false,
+            dns_server: "",
+            timeout_ms: 2_000u32,
+            max_concurrent: 4u64,
+        },
+        communities: CommunityFilterConfig {
+            mode: .Deny,
+            patterns: ["^(RT|target):65000:9999$"],
+            labels: [
+                CommunityLabel { pattern: "^65000:100$", label: "Transit: Tier-1", color: "blue" },
+                CommunityLabel { pattern: "^65000:200$", label: "IXP Peering", color: "emerald" },
+                CommunityLabel { pattern: "^65000:300$", label: "Customer Route", color: "violet" },
+                CommunityLabel { pattern: "^65000:666$", label: "RTBH Blackhole", color: "rose" },
+                CommunityLabel { pattern: "^65535:0$", label: "GRACEFUL_SHUTDOWN", color: "amber" },
+            ],
+        },
+        devices: [
+            DeviceConfig {
+                id: "syd-edge01",
+                name: "Sydney Edge 01",
+                group: "Australia",
+                description: "Arista 7280R3 — Global Table (BMP v3 + SSH)",
+                platform: .AristaEos,
+                address: "198.51.100.11",
+                port: 22u16,
+                vrf: .None,
+                source4: .Some("203.0.113.11"),
+                source6: .Some("2001:db8:11::1"),
+                structured_output: true,
+                bmp_router_id: .Some("198.51.100.11"),
+                bgp_source: .Auto,
+                directives: ["bgp_route", "bgp_community", "bgp_aspath", "ping", "traceroute", "bgp_summary"],
+            },
+            DeviceConfig {
+                id: "syd-edge01-inet",
+                name: "Sydney Edge 01 (VRF INET)",
+                group: "Australia",
+                description: "Arista 7280R3 — VRF INET (EOS JSON + VRF)",
+                platform: .AristaEos,
+                address: "198.51.100.11",
+                port: 22u16,
+                vrf: .Some("INET"),
+                source4: .Some("203.0.113.12"),
+                source6: .Some("2001:db8:12::1"),
+                source_in_vrf: true,
+                structured_output: true,
+                bgp_source: .Cli,
+                directives: ["bgp_route", "bgp_community", "bgp_aspath", "ping", "traceroute", "bgp_summary"],
+            },
+            DeviceConfig {
+                id: "mel-core01",
+                name: "Melbourne Core 01",
+                group: "Australia",
+                description: "Arista 7800R3 — Live BMP v3 Collector RIB",
+                platform: .BmpOnly,
+                address: "198.51.100.21",
+                vrf: .None,
+                structured_output: true,
+                bmp_router_id: .Some("198.51.100.21"),
+                bgp_source: .Bmp,
+            },
+        ],
+        custom_directives: [
+            CustomDirectiveConfig {
+                id: "bgp_summary",
+                name: "BGP Peer Table",
+                description: "Select address family for peer summary",
+                field_kind: .Select,
+                options: [
+                    SelectOption { name: "IPv4 Unicast", value: "ipv4", description: "IPv4 BGP summary" },
+                    SelectOption { name: "IPv6 Unicast", value: "ipv6", description: "IPv6 BGP summary" },
+                ],
+                multiple: false,
+                retain: true,
+                rules: [
+                    DirectiveRule {
+                        match_kind: .Pattern,
+                        condition: "ipv[46]",
+                        action: .Permit,
+                        commands: ["show bgp {target} unicast summary"],
+                        vrf_commands: ["show bgp {target} unicast summary vrf {vrf}"],
+                    },
+                ],
+            },
+        ],
+    }
+}

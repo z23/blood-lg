@@ -1,0 +1,271 @@
+/// Arista EOS (+VRF) live SSH CLI executor over `net.cli` (`namespace lg.exec`).
+///
+/// Uses audited system OpenSSH inside `pkg/pty` (`net.cli.Session.connect_ssh`) with explicit
+/// `HostKeyPolicy`, optional `known_hosts_file`, `ProxyJump` (`-J`), `enable`, legacy KEX opt-in,
+/// strict timeout, guaranteed PTY teardown on every exit path, and strictly sanitized public errors.
+namespace lg.exec
+
+/// Shareable device CLI execution seam (live OpenSSH PTY, demo simulator, or test mock).
+pub shareable service DeviceCli {
+    fn run_commands(
+        device: lg.core.DeviceConfig,
+        commands: [str],
+    ) -> Vec<str> fails { lg.core.Error }
+}
+
+priv fn map_host_key_policy(p: lg.core.SshHostKeyPolicy) -> net.cli.HostKeyPolicy {
+    match p {
+        .Strict => .Strict,
+        .AcceptNew => .AcceptNew,
+        .InsecureIgnore => .InsecureIgnore,
+    }
+}
+
+/// Builds `net.cli.SshOptions` for an Arista EOS device, including `known_hosts`, `ProxyJump`,
+/// `enable`, and optional legacy SSH algorithm flags.
+pub fn build_arista_ssh_options(device: lg.core.DeviceConfig) -> net.cli.SshOptions {
+    let extra: Vec<str> = []
+    if device.known_hosts_file is .Some(kh) && !kh.is_empty() {
+        extra.push("-o")
+        extra.push("UserKnownHostsFile=${kh}")
+    }
+    if device.legacy_ssh {
+        extra.push("-o")
+        extra.push("KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group-exchange-sha1")
+        extra.push("-o")
+        extra.push("HostKeyAlgorithms=+ssh-rsa")
+        extra.push("-o")
+        extra.push("PubkeyAcceptedAlgorithms=+ssh-rsa")
+    }
+    let proxy_jump: Option<str> = match device.proxy {
+        .Some(p) => {
+            let user_prefix: str = if p.username.is_empty() { "" } else { "${p.username}@" }
+            let port_suffix: str = if p.port == 22u16 { "" } else { ":${p.port}" }
+            .Some("${user_prefix}${p.address}${port_suffix}")
+        },
+        .None => .None,
+    }
+    let jump_password: Option<str> = match device.proxy {
+        .Some(p) => p.password.clone(),
+        .None => .None,
+    }
+    let timeout_ms: u32 = if device.timeout_secs == 0u64 {
+        20_000u32
+    } else {
+        (device.timeout_secs * 1000u64).to_u32()
+    }
+    net.cli.SshOptions {
+        host: device.address.clone(),
+        port: device.port,
+        username: device.credential.username.clone(),
+        password: device.credential.password.clone(),
+        jump_password,
+        enable_secret: device.credential.enable_secret.clone(),
+        auto_enable: device.credential.auto_enable,
+        identity_file: device.credential.identity_file.clone(),
+        proxy_jump,
+        host_key_policy: map_host_key_policy(device.host_key_policy),
+        platform: .AristaEos,
+        timeout_ms,
+        connect_timeout_ms: if timeout_ms > 10_000u32 { 10_000u32 } else { timeout_ms },
+        extra_args: extra,
+        max_output_bytes: 8_388_608u64,
+    }
+}
+
+priv fn map_cli_error(device_name: str, err: net.cli.Error) -> lg.core.Error {
+    match err {
+        .Timeout { .. } => .DeviceTimeout {
+            device: device_name.clone(),
+            internal: "net.cli timeout",
+        },
+        .AuthFailed { detail } | .EnableFailed { detail } => .DeviceAuth {
+            device: device_name.clone(),
+            internal: detail.clone(),
+        },
+        .HostKeyRejected { detail } => .DeviceConnection {
+            device: device_name.clone(),
+            internal: "SSH host key rejected: ${detail}",
+        },
+        .CommandFailed { command, marker, .. } => .DeviceCommand {
+            device: device_name.clone(),
+            internal: "command '${command}' rejected (${marker})",
+        },
+        .Closed { .. } | .Io { .. } | .BadPattern { .. } | .Unsupported { .. } | .OutputLimitExceeded { .. } | .TextFsm { .. } =>
+            .DeviceConnection {
+                device: device_name.clone(),
+                internal: std.text.show(err),
+            },
+    }
+}
+
+/// Live production `DeviceCli` layer backed by `net.cli.Session.connect_ssh`.
+pub layer DeviceCli.Live: DeviceCli needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
+    fn run_commands(
+        device: lg.core.DeviceConfig,
+        commands: [str],
+    ) -> Vec<str> fails { lg.core.Error } {
+        let opts: net.cli.SshOptions = build_arista_ssh_options(device)
+        let session: net.cli.Session = net.cli.Session.connect_ssh(opts) catch {
+            e => fail map_cli_error(device.name, e)
+        }
+        defer {
+            let _ = net.cli.Session.close(move session)
+        }
+        let outputs: Vec<str> = Vec.with_capacity(commands.len())
+        for i in 0..commands.len() {
+            let res: net.cli.CommandResult = session.send_command_checked(commands[i]) catch {
+                e => fail map_cli_error(device.name, e)
+            }
+            outputs.push(res.output)
+        }
+        outputs
+    }
+}
+
+/// Canned deterministic mock response entry for offline tests.
+@derive(std.Eq, std.Show)
+pub struct MockCliReply {
+    pub command: str,
+    pub output: str,
+}
+
+/// Offline test `DeviceCli` layer returning canned command outputs.
+pub layer DeviceCli.Mock(replies: Vec<MockCliReply>): DeviceCli {
+    fn run_commands(
+        device: lg.core.DeviceConfig,
+        commands: [str],
+    ) -> Vec<str> fails { lg.core.Error } {
+        let out: Vec<str> = Vec.with_capacity(commands.len())
+        for i in 0..commands.len() {
+            let cmd: str = commands[i]
+            let found: Option<str> = for j in 0..replies.len() {
+                if replies[j].command == cmd {
+                    break .Some(replies[j].output.clone())
+                }
+            } else {
+                .None
+            }
+            match found {
+                .Some(text) => out.push(text),
+                .None => fail .DeviceCommand {
+                    device: device.name.clone(),
+                    internal: "no mock response for '${cmd}'",
+                },
+            }
+        }
+        out
+    }
+}
+
+/// Interactive `--demo` `DeviceCli` layer returning realistic Arista EOS (+VRF) JSON, traceroute,
+/// ping, and BGP summary outputs so the full UI and API work with zero live routers.
+pub layer DeviceCli.Demo: DeviceCli needs { std.sys.Clock } {
+    fn run_commands(
+        device: lg.core.DeviceConfig,
+        commands: [str],
+    ) -> Vec<str> fails { lg.core.Error } {
+        let now_unix: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+        let vrf_name: str = device.vrf ?? "default"
+        let out: Vec<str> = Vec.with_capacity(commands.len())
+        for i in 0..commands.len() {
+            let cmd: str = commands[i]
+            if cmd.starts_with("show ") && cmd.contains("| json") {
+                out.push(demo_arista_bgp_json(vrf_name, cmd, now_unix))
+            } else if cmd.starts_with("traceroute ") {
+                out.push(demo_arista_traceroute(device, cmd))
+            } else if cmd.starts_with("ping ") {
+                out.push(demo_arista_ping(device, cmd))
+            } else if cmd.contains("summary") {
+                out.push(demo_arista_bgp_summary(vrf_name))
+            } else {
+                out.push("Arista EOS Demo Output (${vrf_name})\nCommand: ${cmd}\n")
+            }
+        }
+        out
+    }
+}
+
+priv fn demo_arista_bgp_json(vrf: str, cmd: str, now_unix: i64) -> str {
+    let ts1: i64 = now_unix - 14200i64
+    let ts2: i64 = now_unix - 6100i64
+    let is_v6: bool = cmd.contains("ipv6")
+    if is_v6 {
+        return "{\"vrfs\":{\"${vrf}\":{\"vrf\":\"${vrf}\",\"routerId\":\"203.0.113.12\",\"asn\":\"65000\",\"bgpRouteEntries\":{\"2606:4700:4700::/48\":{\"maskLength\":48,\"totalPaths\":1,\"bgpRoutePaths\":[{\"asPathEntry\":{\"asPath\":\"65100 13335\"},\"med\":10,\"localPreference\":200,\"weight\":0,\"peerEntry\":{\"peerRouterId\":\"198.51.100.1\",\"peerAddr\":\"2001:db8:100::1\"},\"reasonNotBestpath\":\"\",\"timestamp\":${ts1},\"nextHop\":\"2001:db8:100::1\",\"routeType\":{\"origin\":\"IGP\",\"suppressed\":false,\"valid\":true,\"active\":true,\"originValidity\":\"valid\"},\"routeDetail\":{\"origin\":\"IGP\",\"communityList\":[\"65000:200\",\"13335:1000\"],\"largeCommunityList\":[\"65000:1:200\"],\"extCommunityList\":[\"target:65000:10\"]}}]}}}}}"
+    }
+    let pfx: str = if cmd.contains("8.8.8") {
+        "8.8.8.0/24"
+    } else if cmd.contains("198.51.100") {
+        "198.51.100.0/24"
+    } else if cmd.contains("203.0.113") {
+        "203.0.113.0/24"
+    } else {
+        "1.1.1.0/24"
+    }
+    let origin_as: str = if pfx == "8.8.8.0/24" {
+        "15169"
+    } else if pfx == "198.51.100.0/24" {
+        "65999"
+    } else if pfx == "203.0.113.0/24" {
+        "65300"
+    } else {
+        "13335"
+    }
+    "{\"vrfs\":{\"${vrf}\":{\"vrf\":\"${vrf}\",\"routerId\":\"203.0.113.12\",\"asn\":\"65000\",\"bgpRouteEntries\":{\"${pfx}\":{\"maskLength\":24,\"totalPaths\":2,\"bgpRoutePaths\":[{\"asPathEntry\":{\"asPath\":\"65100 ${origin_as}\"},\"med\":10,\"localPreference\":200,\"weight\":0,\"peerEntry\":{\"peerRouterId\":\"198.51.100.1\",\"peerAddr\":\"198.51.100.1\"},\"reasonNotBestpath\":\"\",\"timestamp\":${ts1},\"nextHop\":\"198.51.100.1\",\"routeType\":{\"origin\":\"IGP\",\"suppressed\":false,\"valid\":true,\"active\":true,\"originValidity\":\"valid\"},\"routeDetail\":{\"origin\":\"IGP\",\"communityList\":[\"65000:200\",\"${origin_as}:1000\"],\"largeCommunityList\":[\"65000:1:200\"],\"extCommunityList\":[\"target:65000:9999\",\"target:65000:10\"]}},{\"asPathEntry\":{\"asPath\":\"3356 ${origin_as}\"},\"med\":25,\"localPreference\":100,\"weight\":0,\"peerEntry\":{\"peerRouterId\":\"198.51.100.2\",\"peerAddr\":\"198.51.100.2\"},\"reasonNotBestpath\":\"localPreference\",\"timestamp\":${ts2},\"nextHop\":\"198.51.100.2\",\"routeType\":{\"origin\":\"IGP\",\"suppressed\":false,\"valid\":true,\"active\":false,\"originValidity\":\"valid\"},\"routeDetail\":{\"origin\":\"IGP\",\"communityList\":[\"65000:100\",\"65535:0\"],\"largeCommunityList\":[],\"extCommunityList\":[]}}]}}}}}"
+}
+
+priv fn demo_arista_traceroute(device: lg.core.DeviceConfig, cmd: str) -> str {
+    let target: str = extract_demo_target(cmd)
+    let src: str = device.source4 ?? "203.0.113.11"
+    "traceroute to ${target} (${target}), 30 hops max, 60 byte packets (source ${src})
+ 1  ae1.core1.syd.as65000.net (203.0.113.1)  0.74 ms  0.81 ms  0.69 ms
+ 2  et2-1.bdr1.syd.as65000.net (203.0.113.254) [MPLS: Label 24011 Exp 0]  1.42 ms  1.51 ms  1.38 ms
+ 3  ix-syd.edge.as65100.net (198.51.100.1)  2.85 ms  2.92 ms  3.10 ms
+ 4  * * *
+ 5  edge-pop.${target} (${target})  4.62 ms  4.51 ms  4.78 ms
+"
+}
+
+priv fn demo_arista_ping(device: lg.core.DeviceConfig, cmd: str) -> str {
+    let target: str = extract_demo_target(cmd)
+    let src: str = device.source4 ?? "203.0.113.11"
+    "PING ${target} (${target}) from ${src} : 56(84) bytes of data.
+64 bytes from ${target}: icmp_seq=1 ttl=58 time=4.51 ms
+64 bytes from ${target}: icmp_seq=2 ttl=58 time=4.62 ms
+64 bytes from ${target}: icmp_seq=3 ttl=58 time=4.48 ms
+64 bytes from ${target}: icmp_seq=4 ttl=58 time=4.71 ms
+64 bytes from ${target}: icmp_seq=5 ttl=58 time=4.55 ms
+
+--- ${target} ping statistics ---
+5 packets transmitted, 5 received, 0% packet loss, time 4005ms
+rtt min/avg/max/mdev = 4.480/4.574/4.710/0.082 ms
+"
+}
+
+priv fn demo_arista_bgp_summary(vrf: str) -> str {
+    "BGP summary information for VRF ${vrf}
+Router identifier 203.0.113.12, local AS number 65000
+Neighbor         V  AS           MsgRcvd   MsgSent  InQ OutQ  Up/Down State   PfxRcd PfxAcc
+198.51.100.1     4  65100          98412     12041    0    0  42d07h  Estab   942110 942110
+198.51.100.2     4  3356          142809     11998    0    0  19d14h  Estab   958402 958402
+198.51.100.3     4  174            81203     10412    0    0   8d02h  Estab   911004 911004
+"
+}
+
+priv fn extract_demo_target(cmd: str) -> str {
+    let b: [u8] = cmd
+    let toks: Vec<str> = []
+    let i: u64 = 0u64
+    while i < b.len() {
+        while i < b.len() && b[i] == 0x20u8 { i += 1u64 }
+        let s: u64 = i
+        while i < b.len() && b[i] != 0x20u8 { i += 1u64 }
+        if i > s { toks.push(cmd[s..i].clone()) }
+    }
+    for j in 0..toks.len() {
+        if (try std.sys.IpAddr.parse(toks[j])).is_ok() {
+            return toks[j].clone()
+        }
+    }
+    "1.1.1.1"
+}

@@ -1,0 +1,221 @@
+/// Canonical JSON serialization for looking glass query responses, BGP tables, traceroutes,
+/// pings, and AS-path graphs (`namespace lg.store`).
+namespace lg.store
+
+/// Encodes a [[lg.core.QueryResponse]] into canonical JSON (used for HTTP replies, cache storage,
+/// and immutable share snapshots).
+pub fn encode_query_response_json(resp: lg.core.QueryResponse) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(1024u64)
+    w.begin_object()
+    w.field_str("cache_key", resp.cache_key)
+    w.field_str("location_id", resp.location_id)
+    w.field_str("location_name", resp.location_name)
+    w.field_str("vrf", resp.vrf)
+    w.field_str("query_type", resp.query_type)
+    w.field_str("query_name", resp.query_name)
+    w.field_str("target", resp.target)
+    w.field_str("data_source", resp.data_source)
+    w.field_bool("cached", resp.cached)
+    w.field_i64("cache_expires_in", resp.cache_expires_in)
+    w.field_i64("refresh_in", resp.refresh_in)
+    w.field_u64("runtime_ms", resp.runtime_ms)
+    w.field_i64("timestamp_unix", resp.timestamp_unix)
+    w.field_bool("retain", resp.retain)
+    match resp.payload {
+        .Bgp { table } => {
+            w.field_str("kind", "bgp")
+            w.key("bgp")
+            write_bgp_table(mut w, table)
+        },
+        .Traceroute { trace } => {
+            w.field_str("kind", "traceroute")
+            w.key("traceroute")
+            write_traceroute(mut w, trace)
+        },
+        .Ping { ping } => {
+            w.field_str("kind", "ping")
+            w.key("ping")
+            write_ping(mut w, ping)
+        },
+        .Text { text } => {
+            w.field_str("kind", "text")
+            w.field_str("text", text)
+        },
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn write_badges(mut w: std.json.Writer, badges: [lg.core.CommunityBadge]) {
+    w.begin_array()
+    for i in 0..badges.len() {
+        w.begin_object()
+        w.field_str("raw", badges[i].raw)
+        w.field_str("label", badges[i].label)
+        w.field_str("color", badges[i].color)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn write_bgp_table(mut w: std.json.Writer, table: lg.core.BgpTable) {
+    w.begin_object()
+    w.field_str("vrf", table.vrf)
+    w.field_str("router_id", table.router_id)
+    w.field_u64("local_asn", table.local_asn.to_u64())
+    w.field_str("source", table.source)
+    w.field_u64("total_paths", table.total_paths)
+    w.key("routes")
+    w.begin_array()
+    for i in 0..table.routes.len() {
+        let r: lg.core.BgpRoute = table.routes[i]
+        w.begin_object()
+        w.field_str("prefix", r.prefix)
+        w.field_bool("active", r.active)
+        w.field_bool("valid", r.valid)
+        w.field_bool("suppressed", r.suppressed)
+        w.field_str("next_hop", r.next_hop)
+        w.key("as_path")
+        w.begin_array()
+        for a in 0..r.as_path.len() {
+            w.u64(r.as_path[a].to_u64())
+        }
+        w.end_array()
+        w.field_str("as_path_display", r.as_path_display)
+        w.field_bool("as_set_origin", r.as_set_origin)
+        match r.origin_as {
+            .Some(asn) => w.field_u64("origin_as", asn.to_u64()),
+            .None => {
+                w.key("origin_as")
+                w.null()
+            },
+        }
+        w.field_str("origin", r.origin)
+        w.field_u64("local_pref", r.local_pref.to_u64())
+        w.field_u64("med", r.med.to_u64())
+        w.field_u64("weight", r.weight.to_u64())
+        w.key("communities")
+        write_badges(mut w, r.communities)
+        w.key("ext_communities")
+        write_badges(mut w, r.ext_communities)
+        w.field_str("peer_addr", r.peer_addr)
+        w.field_str("peer_rid", r.peer_rid)
+        w.field_i64("age_secs", r.age_secs)
+        w.field_str("reason_not_best", r.reason_not_best)
+        w.field_str("rov", r.rov.as_str())
+        w.field_str("aspa", r.aspa.as_str())
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("graph")
+    w.begin_object()
+    w.field_u64("local_asn", table.graph.local_asn.to_u64())
+    w.key("nodes")
+    w.begin_array()
+    for i in 0..table.graph.nodes.len() {
+        let n: lg.core.AsGraphNode = table.graph.nodes[i]
+        w.begin_object()
+        w.field_u64("asn", n.asn.to_u64())
+        w.field_str("label", n.label)
+        w.field_str("org", n.org)
+        w.field_str("role", n.role)
+        w.field_u64("layer", n.layer.to_u64())
+        w.field_u64("row", n.row.to_u64())
+        w.field_bool("active_path", n.active_path)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("edges")
+    w.begin_array()
+    for i in 0..table.graph.edges.len() {
+        let e: lg.core.AsGraphEdge = table.graph.edges[i]
+        w.begin_object()
+        w.field_u64("from_asn", e.from_asn.to_u64())
+        w.field_u64("to_asn", e.to_asn.to_u64())
+        w.field_bool("active_path", e.active_path)
+        w.field_u64("count", e.count.to_u64())
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+
+    w.end_object()
+}
+
+priv fn write_opt_i64(mut w: std.json.Writer, key: str, val: Option<i64>) {
+    match val {
+        .Some(n) => w.field_i64(key, n),
+        .None => {
+            w.key(key)
+            w.null()
+        },
+    }
+}
+
+priv fn write_traceroute(mut w: std.json.Writer, tr: lg.core.TracerouteResult) {
+    w.begin_object()
+    w.field_str("target", tr.target)
+    w.field_str("resolved_ip", tr.resolved_ip)
+    w.field_str("vrf", tr.vrf)
+    w.field_str("raw_text", tr.raw_text)
+    w.key("hops")
+    w.begin_array()
+    for i in 0..tr.hops.len() {
+        let h: lg.core.TracerouteHop = tr.hops[i]
+        w.begin_object()
+        w.field_u64("hop", h.hop.to_u64())
+        w.field_str("responder", h.responder)
+        w.field_str("hostname", h.hostname)
+        match h.asn {
+            .Some(a) => w.field_u64("asn", a.to_u64()),
+            .None => {
+                w.key("asn")
+                w.null()
+            },
+        }
+        w.field_str("org", h.org)
+        w.field_u64("sent", h.sent.to_u64())
+        w.field_u64("received", h.received.to_u64())
+        w.field_u64("loss_pct_x10", h.loss_pct_x10.to_u64())
+        write_opt_i64(mut w, "min_ms_x100", h.min_ms_x100)
+        write_opt_i64(mut w, "avg_ms_x100", h.avg_ms_x100)
+        write_opt_i64(mut w, "max_ms_x100", h.max_ms_x100)
+        write_opt_i64(mut w, "last_ms_x100", h.last_ms_x100)
+        w.key("mpls_labels")
+        w.begin_array()
+        for m in 0..h.mpls_labels.len() {
+            w.str(h.mpls_labels[m])
+        }
+        w.end_array()
+        w.key("probes")
+        w.begin_array()
+        for p in 0..h.probes.len() {
+            let pr: lg.core.TracerouteProbe = h.probes[p]
+            w.begin_object()
+            w.field_str("responder", pr.responder)
+            w.field_str("hostname", pr.hostname)
+            write_opt_i64(mut w, "rtt_ms_x100", pr.rtt_ms_x100)
+            w.field_bool("timeout", pr.timeout)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn write_ping(mut w: std.json.Writer, pr: lg.core.PingResult) {
+    w.begin_object()
+    w.field_str("target", pr.target)
+    w.field_str("vrf", pr.vrf)
+    w.field_u64("transmitted", pr.transmitted.to_u64())
+    w.field_u64("received", pr.received.to_u64())
+    w.field_u64("loss_pct_x10", pr.loss_pct_x10.to_u64())
+    write_opt_i64(mut w, "min_ms_x100", pr.min_ms_x100)
+    write_opt_i64(mut w, "avg_ms_x100", pr.avg_ms_x100)
+    write_opt_i64(mut w, "max_ms_x100", pr.max_ms_x100)
+    w.field_str("raw_text", pr.raw_text)
+    w.end_object()
+}

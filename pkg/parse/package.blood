@@ -1,0 +1,11 @@
+/// Structured parsers for Arista EOS BGP JSON, traceroute, ping, BGP community filtering/labeling,
+/// and AS-path DAG layout (`namespace lg.parse`). Zero FFI, zero `std.Unsafe`, zero host I/O calls.
+Package {
+    name: "lg.parse"
+    src: "."
+    caps: [.Env, .Fs]
+    deps: [
+        Dep { name: "lg.core", source: .Path { path: "../core" }, caps: [.Env, .Fs] }
+        Dep { name: "regex", source: .Blood }
+    ]
+}

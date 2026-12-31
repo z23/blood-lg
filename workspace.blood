@@ -1,0 +1,10 @@
+/// blood-lg — Modern, hardened network looking glass in Blood (Arista EOS + VRF, BMP v3 / BGP RIB, RPKI-RTR + ASPA).
+Workspace {
+    members: ["pkg/*", "cmd/*"]
+    toolchain: "0.0.28"
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["net.dns", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["net.dns", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

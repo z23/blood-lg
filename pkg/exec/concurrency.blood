@@ -1,0 +1,94 @@
+/// Per-device in-flight query concurrency limiter (`namespace lg.exec`).
+///
+/// Prevents slow or abusive queries from exhausting a router's SSH VTY session pool.
+namespace lg.exec
+
+/// Snapshot of current in-flight query count for one device.
+@derive(std.Eq, std.Show)
+pub struct DeviceInflight {
+    pub device_id: str,
+    pub count: u64,
+}
+
+priv struct ConcurrencyState {
+    priv counts: Map<str, u64>,
+}
+
+/// Thread-safe per-device in-flight query admission tracker.
+pub struct ConcurrencyLimiter {
+    priv state: std.sync.Mutex<ConcurrencyState>,
+}
+
+pub fn ConcurrencyLimiter.new() -> ConcurrencyLimiter {
+    ConcurrencyLimiter {
+        state: std.sync.Mutex.new(ConcurrencyState { counts: Map.new() }),
+    }
+}
+
+/// Releases the concurrency limiter's mutex.
+pub fn ConcurrencyLimiter.close(move limiter: ConcurrencyLimiter) {
+    let ConcurrencyLimiter { state } = move limiter
+    let _ = std.sync.Mutex.into_inner<ConcurrencyState>(move state)
+}
+
+/// Attempts to acquire one execution slot for `device_id` under `limit`.
+/// Fails with `lg.core.Error.DeviceBusy` when the device is already at capacity.
+pub fn ConcurrencyLimiter.acquire(
+    limiter: ConcurrencyLimiter,
+    device_id: str,
+    limit: u64,
+) fails { lg.core.Error } {
+    let ok: bool = std.sync.Mutex.with<ConcurrencyState, bool>(limiter.state, |mut st: ConcurrencyState| -> bool {
+        let cur: u64 = match st.counts.lookup(device_id) {
+            .Some(n) => n,
+            .None => 0u64,
+        }
+        if cur >= limit {
+            false
+        } else {
+            st.counts.insert(device_id.clone(), cur + 1u64)
+            true
+        }
+    })
+    if !ok {
+        fail .DeviceBusy { device: device_id.clone() }
+    }
+}
+
+/// Releases one previously acquired execution slot for `device_id`.
+pub fn ConcurrencyLimiter.release(limiter: ConcurrencyLimiter, device_id: str) {
+    let _ = std.sync.Mutex.with<ConcurrencyState, ()>(limiter.state, |mut st: ConcurrencyState| -> () {
+        if st.counts.lookup(device_id) is .Some(cur) {
+            if cur <= 1u64 {
+                let _ = st.counts.remove(device_id)
+            } else {
+                st.counts.insert(device_id.clone(), cur - 1u64)
+            }
+        }
+    })
+}
+
+/// Returns current in-flight count for `device_id`.
+pub fn ConcurrencyLimiter.in_flight(limiter: ConcurrencyLimiter, device_id: str) -> u64 {
+    std.sync.Mutex.with<ConcurrencyState, u64>(limiter.state, |mut st: ConcurrencyState| -> u64 {
+        match st.counts.lookup(device_id) {
+            .Some(n) => n,
+            .None => 0u64,
+        }
+    })
+}
+
+/// Returns a snapshot of all devices with active in-flight queries (for Prometheus metrics).
+pub fn ConcurrencyLimiter.snapshot(limiter: ConcurrencyLimiter) -> Vec<DeviceInflight> {
+    std.sync.Mutex.with<ConcurrencyState, Vec<DeviceInflight>>(limiter.state, |mut st: ConcurrencyState| -> Vec<DeviceInflight> {
+        let out: Vec<DeviceInflight> = []
+        let keys: Vec<str> = st.counts.keys_view().to_vec()
+        for i in 0..keys.len() {
+            let k: str = keys[i]
+            if st.counts.lookup(k) is .Some(c) {
+                out.push(DeviceInflight { device_id: k.clone(), count: c })
+            }
+        }
+        out
+    })
+}

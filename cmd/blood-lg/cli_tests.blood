@@ -1,0 +1,56 @@
+/// Unit tests for `blood-lg` CLI argument parsing and `check` subcommand (`namespace blood_lg`).
+namespace blood_lg
+
+test "parse_cli_args handles serve, demo, check, test, help, and version" {
+    assert parse_cli_args([]) == .Ok(.Help)
+    assert parse_cli_args(["--help"]) == .Ok(.Help)
+    assert parse_cli_args(["-v"]) == .Ok(.Version)
+
+    assert parse_cli_args(["serve", "--demo", "--bind", "127.0.0.1:9000"]) == .Ok(
+        .Serve {
+            config_path: .None,
+            bind_override: .Some("127.0.0.1:9000"),
+            demo: true,
+        },
+    )
+
+    assert parse_cli_args(["serve", "-c", "/etc/blood-lg.toml"]) == .Ok(
+        .Serve {
+            config_path: .Some("/etc/blood-lg.toml"),
+            bind_override: .None,
+            demo: false,
+        },
+    )
+
+    assert parse_cli_args(["check", "--config", "examples/blood-lg.toml"]) == .Ok(
+        .Check { config_path: "examples/blood-lg.toml" },
+    )
+
+    assert parse_cli_args(["test", "-c", "blood-lg.toml", "syd-edge01", "--target", "8.8.8.8"]) == .Ok(
+        .TestDevice {
+            config_path: "blood-lg.toml",
+            device_id: "syd-edge01",
+            target: "8.8.8.8",
+        },
+    )
+
+    // Invalid invocations return clean usage errors.
+    assert parse_cli_args(["serve"]).is_err()
+    assert parse_cli_args(["check"]).is_err()
+    assert parse_cli_args(["test", "-c", "a.toml"]).is_err()
+    assert parse_cli_args(["unknown"]).is_err()
+}
+
+test "run_cli help and version exit cleanly with 0" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.tasks.PoolTasks,
+        pty.PtySys,
+        net.dns.Dns.Mock([]),
+    } {
+        assert run_cli(["--version"]) == 0u8
+        assert run_cli(["--help"]) == 0u8
+        assert run_cli(["bogus-subcommand"]) == 2u8
+    }
+}

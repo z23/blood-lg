@@ -1,0 +1,280 @@
+/// Live RPKI-to-Router (RFC 6810 / RFC 8210) ROV + ASPA cache and route overlay
+/// (`namespace lg.exec`). Built on `net.bgp.VrpTable`, `net.bgp.AspaTable`, and `net.bgp.io.RtrClient`.
+namespace lg.exec
+
+/// Status summary for the RPKI-RTR cache (exported via `/api/v1/status` and `/metrics`).
+@derive(std.Eq, std.Show)
+pub struct RpkiStatus {
+    pub enabled: bool = false,
+    pub server: str = "",
+    pub synced: bool = false,
+    pub vrp_count: u64 = 0u64,
+    pub aspa_count: u64 = 0u64,
+    pub session_id: u16 = 0u16,
+    pub serial: u32 = 0u32,
+    pub last_sync_unix: i64 = 0i64,
+    pub last_error: str = "",
+}
+
+priv struct RpkiState {
+    priv enabled: bool = false,
+    priv aspa_enabled: bool = true,
+    priv server: str = "",
+    priv synced: bool = false,
+    priv session_id: u16 = 0u16,
+    priv serial: u32 = 0u32,
+    priv last_sync_unix: i64 = 0i64,
+    priv last_error: str = "",
+    priv vrps: net.bgp.VrpTable,
+    priv aspas: net.bgp.AspaTable,
+}
+
+/// Thread-safe RPKI ROV & ASPA validation cache.
+pub struct RpkiStore {
+    priv state: std.sync.Mutex<RpkiState>,
+}
+
+pub fn RpkiStore.new(config: lg.core.RpkiConfig) -> RpkiStore {
+    RpkiStore {
+        state: std.sync.Mutex.new(RpkiState {
+            enabled: config.enabled,
+            aspa_enabled: config.aspa_enabled,
+            server: config.rtr_server.clone(),
+            vrps: net.bgp.VrpTable.new(),
+            aspas: net.bgp.AspaTable.new(),
+        }),
+    }
+}
+
+/// Releases the RPKI store's mutex.
+pub fn RpkiStore.close(move store: RpkiStore) {
+    let RpkiStore { state } = move store
+    let _ = std.sync.Mutex.into_inner<RpkiState>(move state)
+}
+
+/// Seeds realistic VRP and ASPA entries for `--demo` and offline unit tests.
+pub fn RpkiStore.seed_demo(store: RpkiStore, now_unix: i64) {
+    let _ = std.sync.Mutex.with<RpkiState, ()>(store.state, |mut st: RpkiState| -> () {
+        st.enabled = true
+        st.aspa_enabled = true
+        st.synced = true
+        st.last_sync_unix = now_unix
+        st.last_error = ""
+
+        // Cloudflare 1.1.1.0/24 & 2606:4700::/32 -> AS13335 (VALID)
+        st.vrps.insert(net.bgp.VrpEntry {
+            prefix: net.bgp.Prefix.v4(1u8, 1u8, 1u8, 0u8, 24u8),
+            max_len: 24u8,
+            asn: 13335u32,
+        })
+        if (try std.sys.Ipv6Addr.parse("2606:4700::")) is .Ok(cf6) {
+            st.vrps.insert(net.bgp.VrpEntry {
+                prefix: .V6 { addr: cf6, len: 32u8 },
+                max_len: 48u8,
+                asn: 13335u32,
+            })
+        }
+        // Google 8.8.8.0/24 -> AS15169 (VALID)
+        st.vrps.insert(net.bgp.VrpEntry {
+            prefix: net.bgp.Prefix.v4(8u8, 8u8, 8u8, 0u8, 24u8),
+            max_len: 24u8,
+            asn: 15169u32,
+        })
+        // Quad9 9.9.9.0/24 -> AS19281 (VALID)
+        st.vrps.insert(net.bgp.VrpEntry {
+            prefix: net.bgp.Prefix.v4(9u8, 9u8, 9u8, 0u8, 24u8),
+            max_len: 24u8,
+            asn: 19281u32,
+        })
+        // Demo hijack prefix 198.51.100.0/24 authorized ONLY for AS65500 (so AS65999 is RPKI INVALID)
+        st.vrps.insert(net.bgp.VrpEntry {
+            prefix: net.bgp.Prefix.v4(198u8, 51u8, 100u8, 0u8, 24u8),
+            max_len: 24u8,
+            asn: 65500u32,
+        })
+        // Demo customer prefix 203.0.113.0/24 -> AS65300 (ROV VALID, ASPA leak demo)
+        st.vrps.insert(net.bgp.VrpEntry {
+            prefix: net.bgp.Prefix.v4(203u8, 0u8, 113u8, 0u8, 24u8),
+            max_len: 24u8,
+            asn: 65300u32,
+        })
+
+        // ASPA records:
+        // AS13335 -> provider AS3356 (Lumen), AS174 (Cogent), AS65100 (demo IXP/transit)
+        st.aspas.insert(13335u32, [3356u32, 174u32, 65100u32])
+        // AS15169 -> provider AS3356, AS65100
+        st.aspas.insert(15169u32, [3356u32, 65100u32])
+        // AS65300 -> provider AS65100 only (so a valley leak via AS65200 -> AS65400 fails ASPA!)
+        st.aspas.insert(65300u32, [65100u32])
+        st.aspas.insert(65200u32, [3356u32])
+    })
+}
+
+/// Inserts a single VRP entry (useful for unit tests and manual seeding).
+pub fn RpkiStore.insert_vrp(store: RpkiStore, entry: net.bgp.VrpEntry) {
+    let _ = std.sync.Mutex.with<RpkiState, ()>(store.state, |mut st: RpkiState| -> () {
+        st.enabled = true
+        st.synced = true
+        st.vrps.insert(entry)
+    })
+}
+
+/// Inserts a single ASPA customer -> providers record.
+pub fn RpkiStore.insert_aspa(store: RpkiStore, customer_asn: u32, providers: Vec<u32>) {
+    let _ = std.sync.Mutex.with<RpkiState, ()>(store.state, |mut st: RpkiState| -> () {
+        st.enabled = true
+        st.aspa_enabled = true
+        st.synced = true
+        st.aspas.insert(customer_asn, providers)
+    })
+}
+
+/// Performs one full RPKI-RTR synchronization (RFC 8210 v2 with fallback to v1) against `server`
+/// (e.g. `"127.0.0.1:3323"`), atomically swapping the validated VRP & ASPA tables on success.
+pub fn RpkiStore.sync_once(
+    store: RpkiStore,
+    server: str,
+    timeout_ms: u32,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { lg.core.Error } {
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.parse_bytes(server) catch {
+        std.Malformed { .. } => fail .Config { detail: "invalid RPKI-RTR server address '${server}'" }
+    }
+    let now_unix: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let vrps: net.bgp.VrpTable = net.bgp.VrpTable.new()
+    let aspas: net.bgp.AspaTable = net.bgp.AspaTable.new()
+
+    // Try RTR v2 (ASPA-capable), falling back to RTR v1 (Routinator / StayRTR).
+    let client_res = try net.bgp.io.RtrClient.connect(addr, 2u8, timeout_ms)
+    let client: net.bgp.io.RtrClient = match client_res {
+        .Ok(c) => move c,
+        .Err(e) => {
+            record_rpki_error(store, "RTR connect failed: ${std.text.show(e)}")
+            fail .Io { detail: "RPKI-RTR connect failed" }
+        },
+    }
+    let sync_res = try client.sync_reset(mut vrps, mut aspas, timeout_ms)
+    net.bgp.io.RtrClient.close(move client)
+
+    match sync_res {
+        .Ok((sid, serial)) => {
+            let _ = std.sync.Mutex.with<RpkiState, ()>(store.state, |mut st: RpkiState| -> () {
+                st.vrps = move vrps
+                st.aspas = move aspas
+                st.synced = true
+                st.session_id = sid
+                st.serial = serial
+                st.last_sync_unix = now_unix
+                st.last_error = ""
+            })
+        },
+        .Err(e) => {
+            // Retry with RTR v1 if cache does not support v2 yet.
+            let c1: net.bgp.io.RtrClient = net.bgp.io.RtrClient.connect(addr, 1u8, timeout_ms) catch {
+                e2 => {
+                    record_rpki_error(store, "RTR v2 failed (${std.text.show(e)}); v1 connect failed (${std.text.show(e2)})")
+                    fail .Io { detail: "RPKI-RTR sync failed" }
+                }
+            }
+            let vrps1: net.bgp.VrpTable = net.bgp.VrpTable.new()
+            let aspas1: net.bgp.AspaTable = net.bgp.AspaTable.new()
+            let r1 = try c1.sync_reset(mut vrps1, mut aspas1, timeout_ms)
+            net.bgp.io.RtrClient.close(move c1)
+            match r1 {
+                .Ok((sid, serial)) => {
+                    let _ = std.sync.Mutex.with<RpkiState, ()>(store.state, |mut st: RpkiState| -> () {
+                        st.vrps = move vrps1
+                        st.aspas = move aspas1
+                        st.synced = true
+                        st.session_id = sid
+                        st.serial = serial
+                        st.last_sync_unix = now_unix
+                        st.last_error = ""
+                    })
+                },
+                .Err(e2) => {
+                    record_rpki_error(store, "RTR sync failed: ${std.text.show(e2)}")
+                    fail .Io { detail: "RPKI-RTR sync failed" }
+                },
+            }
+        },
+    }
+}
+
+priv fn record_rpki_error(store: RpkiStore, msg: str) {
+    let _ = std.sync.Mutex.with<RpkiState, ()>(store.state, |mut st: RpkiState| -> () {
+        st.last_error = msg.clone()
+    })
+}
+
+/// Returns current RPKI status metrics.
+pub fn RpkiStore.status(store: RpkiStore) -> RpkiStatus {
+    std.sync.Mutex.with<RpkiState, RpkiStatus>(store.state, |mut st: RpkiState| -> RpkiStatus {
+        RpkiStatus {
+            enabled: st.enabled,
+            server: st.server.clone(),
+            synced: st.synced,
+            vrp_count: st.vrps.len(),
+            aspa_count: st.aspas.len(),
+            session_id: st.session_id,
+            serial: st.serial,
+            last_sync_unix: st.last_sync_unix,
+            last_error: st.last_error.clone(),
+        }
+    })
+}
+
+priv fn parse_bgp_prefix(raw: str) -> Option<net.bgp.Prefix> {
+    match try net.prefix.Ipv4Prefix.parse(raw) {
+        .Ok(p4) => return .Some(.V4 { addr: p4.network(), len: p4.len() }),
+        .Err(_) => (),
+    }
+    match try net.prefix.Ipv6Prefix.parse(raw) {
+        .Ok(p6) => return .Some(.V6 { addr: p6.network(), len: p6.len() }),
+        .Err(_) => (),
+    }
+    .None
+}
+
+priv fn map_rov(s: net.bgp.RovState) -> lg.core.RovStatus {
+    match s {
+        .Valid => .Valid,
+        .Invalid => .Invalid,
+        .NotFound => .Unknown,
+    }
+}
+
+priv fn map_aspa(s: net.bgp.AspaState) -> lg.core.AspaStatus {
+    match s {
+        .Valid => .Valid,
+        .Invalid => .Invalid,
+        .Unknown => .Unknown,
+    }
+}
+
+/// Overlays local RPKI-RTR ROV and ASPA validation onto every route in `table`.
+///
+/// Router-reported ROV states are preserved if the local RPKI store is disabled or unsynced.
+pub fn RpkiStore.overlay_table(store: RpkiStore, move table: lg.core.BgpTable) -> lg.core.BgpTable {
+    std.sync.Mutex.with<RpkiState, lg.core.BgpTable>(store.state, |mut st: RpkiState| -> lg.core.BgpTable {
+        if !st.enabled || !st.synced {
+            return move table
+        }
+        for i in 0..table.routes.len() {
+            if parse_bgp_prefix(table.routes[i].prefix) is .Some(pfx) {
+                if table.routes[i].origin_as is .Some(origin) {
+                    let rov: net.bgp.RovState = st.vrps.validate_origin(pfx, origin)
+                    table.routes[i].rov = map_rov(rov)
+                }
+            }
+            if st.aspa_enabled && !table.routes[i].as_path.is_empty() && !table.routes[i].as_set_origin {
+                let seg: net.bgp.AsSegment = net.bgp.AsSegment {
+                    kind: .AsSequence,
+                    asns: table.routes[i].as_path.clone(),
+                }
+                let aspa: net.bgp.AspaState = st.aspas.verify_upstream([seg])
+                table.routes[i].aspa = map_aspa(aspa)
+            }
+        }
+        move table
+    })
+}

@@ -1,0 +1,121 @@
+/// Pure unit tests for `lg.parse` (Arista EOS JSON + VRF, missing routeDetail, communities,
+/// traceroute with MPLS + timeouts, ping summary, and AS-path DAG layout).
+namespace lg.parse
+
+test "parse arista eos vrf json with communities and missing routeDetail" {
+    let sample: str = "{
+  \"vrfs\": {
+    \"INET\": {
+      \"vrf\": \"INET\",
+      \"routerId\": \"203.0.113.11\",
+      \"asn\": \"65000\",
+      \"bgpRouteEntries\": {
+        \"1.1.1.0/24\": {
+          \"maskLength\": 24,
+          \"totalPaths\": 2,
+          \"bgpRoutePaths\": [
+            {
+              \"asPathEntry\": { \"asPath\": \"65100 13335\" },
+              \"med\": 10,
+              \"localPreference\": 200,
+              \"weight\": 0,
+              \"peerEntry\": { \"peerRouterId\": \"198.51.100.1\", \"peerAddr\": \"198.51.100.1\" },
+              \"reasonNotBestpath\": \"\",
+              \"timestamp\": 1700000000,
+              \"nextHop\": \"198.51.100.1\",
+              \"routeType\": { \"origin\": \"IGP\", \"suppressed\": false, \"valid\": true, \"active\": true, \"originValidity\": \"valid\" },
+              \"routeDetail\": {
+                \"origin\": \"IGP\",
+                \"communityList\": [\"65000:200\", \"65535:0\"],
+                \"largeCommunityList\": [\"65000:1:200\"],
+                \"extCommunityList\": [\"target:65000:9999\", \"target:65000:10\"],
+                \"extCommunityListRaw\": [12345]
+              }
+            },
+            {
+              \"asPathEntry\": { \"asPath\": \"65200 65200 13335\" },
+              \"weight\": 0,
+              \"peerEntry\": { \"peerRouterId\": \"198.51.100.2\", \"peerAddr\": \"198.51.100.2\" },
+              \"reasonNotBestpath\": \"localPreference\",
+              \"timestamp\": 1700000100,
+              \"nextHop\": \"198.51.100.2\",
+              \"routeType\": { \"origin\": \"IGP\", \"suppressed\": false, \"valid\": true, \"active\": false, \"originValidity\": \"notFound\" }
+            }
+          ]
+        }
+      }
+    }
+  }
+}"
+    let filter: lg.core.CommunityFilterConfig = lg.core.CommunityFilterConfig {
+        mode: .Deny,
+        patterns: ["^target:65000:9999$"],
+        labels: [
+            lg.core.CommunityLabel { pattern: "^65000:200$", label: "IXP Peering", color: "emerald" },
+        ],
+    }
+    let table: lg.core.BgpTable = parse_arista_bgp_json([sample], 1700003600i64, "INET", filter)?
+    assert table.vrf == "INET"
+    assert table.local_asn == 65000u32
+    assert table.routes.len() == 2u64
+
+    let r0: lg.core.BgpRoute = table.routes[0]
+    assert r0.active
+    assert r0.rov == .Valid
+    assert r0.origin_as == .Some(13335u32)
+    assert r0.communities.len() == 3u64
+    assert r0.communities[0].label == "IXP Peering"
+    assert r0.communities[1].label == "GRACEFUL_SHUTDOWN"
+    // `target:65000:9999` denied, `target:65000:10` kept.
+    assert r0.ext_communities.len() == 1u64
+    assert r0.ext_communities[0].raw == "target:65000:10"
+
+    // Second path omits `routeDetail` and `localPreference` (defaults to 100).
+    let r1: lg.core.BgpRoute = table.routes[1]
+    assert !r1.active
+    assert r1.local_pref == 100u32
+    assert r1.rov == .Unknown
+
+    // AS-path DAG should have local AS 65000 -> 65100/65200 -> 13335 (prepends collapsed).
+    assert table.graph.nodes.len() == 4u64
+    assert table.graph.edges.len() == 4u64
+}
+
+test "parse arista traceroute with mpls and timeouts" {
+    let raw: str = "traceroute to 1.1.1.1 (1.1.1.1), 30 hops max, 60 byte packets
+ 1  ae1.core1.syd.example.net (203.0.113.1)  0.82 ms  0.91 ms  0.79 ms
+ 2  198.51.100.5 (198.51.100.5) [MPLS: Label 24010 Exp 0]  4.20 ms  *  4.50 ms
+ 3  * * *
+ 4  one.one.one.one (1.1.1.1)  5.10 ms  5.05 ms  5.20 ms
+"
+    let tr: lg.core.TracerouteResult = parse_traceroute("1.1.1.1", "INET", raw)
+    assert tr.resolved_ip == "1.1.1.1"
+    assert tr.vrf == "INET"
+    assert tr.hops.len() == 4u64
+    assert tr.hops[0].hostname == "ae1.core1.syd.example.net"
+    assert tr.hops[0].received == 3u32
+    assert tr.hops[0].min_ms_x100 == .Some(79i64)
+    assert tr.hops[1].mpls_labels.len() == 1u64
+    assert tr.hops[1].received == 2u32
+    assert tr.hops[1].loss_pct_x10 == 333u32
+    assert tr.hops[2].received == 0u32
+    assert tr.hops[2].loss_pct_x10 == 1000u32
+    assert tr.hops[3].responder == "1.1.1.1"
+}
+
+test "parse arista ping summary" {
+    let raw: str = "PING 1.1.1.1 (1.1.1.1) from 203.0.113.12 : 56(84) bytes of data.
+64 bytes from 1.1.1.1: icmp_seq=1 ttl=57 time=1.42 ms
+64 bytes from 1.1.1.1: icmp_seq=2 ttl=57 time=1.60 ms
+--- 1.1.1.1 ping statistics ---
+5 packets transmitted, 4 received, 20% packet loss, time 4012ms
+rtt min/avg/max/mdev = 1.420/1.550/1.800/0.120 ms
+"
+    let pr: lg.core.PingResult = parse_ping("1.1.1.1", "INET", raw)
+    assert pr.transmitted == 5u32
+    assert pr.received == 4u32
+    assert pr.loss_pct_x10 == 200u32
+    assert pr.min_ms_x100 == .Some(142i64)
+    assert pr.avg_ms_x100 == .Some(155i64)
+    assert pr.max_ms_x100 == .Some(180i64)
+}

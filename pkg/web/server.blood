@@ -1,0 +1,159 @@
+/// HTTP/1.1 looking glass server binding, `http.WorkerPool` structured concurrency lifecycle,
+/// and graceful shutdown ticker (`namespace lg.web`).
+namespace lg.web
+
+/// Periodic `http.Ticker` that triggers graceful drain when `stop` becomes `true`.
+pub layer LgStopTicker(stop: std.sync.Atomic<bool>): http.Ticker {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        if stop.load(.Acquire) { http.TickAction.Stop } else { http.TickAction.Continue }
+    }
+}
+
+priv fn ipv4_to_u32(v4: std.sys.Ipv4Addr) -> u32 {
+    let o: [u8; 4] = v4.octets()
+    (o[0].to_u32() << 24u32) | (o[1].to_u32() << 16u32) | (o[2].to_u32() << 8u32) | o[3].to_u32()
+}
+
+/// Binds the looking glass TCP listener on `bind_str` (supports IPv4, IPv6, and ephemeral port `0`).
+pub fn bind_server(
+    bind_str: str,
+) -> (http.BoundServer, http.ServerHandle, u16) needs { std.sys.Net } fails { lg.core.Error } {
+    let sa: std.sys.SocketAddr = std.sys.SocketAddr.parse_bytes(bind_str) catch {
+        std.Malformed { .. } => fail .Config { detail: "invalid server.bind address '${bind_str}'" }
+    }
+    let port: u16 = sa.port()
+    match sa.ip() {
+        .V4(v4) => {
+            let server_config: http.ServerConfig = http.ServerConfig {
+                addr: ipv4_to_u32(v4),
+                port,
+                tick_ms: .Some(200u64),
+                drain_ms: 3_000u64,
+            }
+            let (bound, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(move server_config) catch {
+                e => fail .Io { detail: "HTTP bind failed: ${std.text.show(e)}" }
+            }
+            let actual_port: u16 = match bound.addr() {
+                .Tcp { port: p, .. } => p,
+                _ => port,
+            }
+            (move bound, handle, actual_port)
+        },
+        .V6(_) => {
+            let fd: std.os.Fd = std.sys.Net.listen(sa, std.sys.ListenOptions { reuse_addr: true }) catch {
+                e => fail .Io { detail: "IPv6 listen failed: ${std.text.show(e)}" }
+            }
+            if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+                std.sys.Net.close_quiet(move fd)
+                fail .Io { detail: "set_nonblocking failed: ${std.text.show(e)}" }
+            }
+            let actual_port: u16 = if port == 0u16 {
+                match try std.sys.Net.local_port(fd) {
+                    .Ok(p) => p,
+                    .Err(e) => {
+                        std.sys.Net.close_quiet(move fd)
+                        fail .Io { detail: "local_port failed: ${std.text.show(e)}" }
+                    },
+                }
+            } else {
+                port
+            }
+            let server_config: http.ServerConfig = http.ServerConfig {
+                addr: 0u32,
+                port: actual_port,
+                tick_ms: .Some(200u64),
+                drain_ms: 3_000u64,
+            }
+            let (bound, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.from_listener(
+                move fd,
+                http.BoundAddr.Tcp { addr: 0u32, port: actual_port },
+                move server_config,
+            )
+            (move bound, handle, actual_port)
+        },
+    }
+}
+
+/// Runs the looking glass HTTP server with a bounded `http.WorkerPool` for concurrent query
+/// execution until `stop` is triggered.
+pub fn run_bound_server(
+    move bound: http.BoundServer,
+    rt: Runtime,
+    stop: std.sync.Atomic<bool>,
+) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random,
+    std.sys.Dns, std.tasks.Tasks, lg.exec.DeviceCli, net.dns.Dns
+} fails { lg.core.Error } {
+    let max_w: u64 = http.WorkerPool.max_workers()
+    let desired_w: u64 = rt.config.server.workers
+    let workers: u64 = if desired_w > max_w { max_w } else if desired_w == 0u64 { 1u64 } else { desired_w }
+    let wcfg: http.WorkerConfig = http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight: workers * 8u64 },
+        workers,
+    }
+    let pool: http.WorkerPool = http.WorkerPool.new(wcfg) catch {
+        e => {
+            http.BoundServer.close(move bound)
+            fail .Config { detail: "WorkerPool init failed: ${std.text.show(e)}" }
+        }
+    }
+    defer http.WorkerPool.release(move pool)
+
+    let ch: std.sync.Channel<http.BoundServer> = std.sync.Channel.new<http.BoundServer>(1u64)
+    defer std.sync.Channel.close_drain<http.BoundServer>(move ch, |move b: http.BoundServer| -> () {
+        http.BoundServer.close(move b)
+    })
+    match ch.try_send(move bound) {
+        .Ok(_) => (),
+        .Err(err) => {
+            match move err {
+                .Full { item } => http.BoundServer.close(move item),
+                .Closed { item } => http.BoundServer.close(move item),
+            }
+            fail .Io { detail: "internal server channel send failed" }
+        },
+    }
+
+    let srv_err: Option<lg.core.Error> = .None
+    provide {
+        http.SseHub.None,
+        http.PipeLane.None,
+        LgExchange(rt),
+        LgWorker(rt),
+        LgStopTicker(stop),
+        http.WorkerLane.FromPool(pool),
+    } {
+        scope {
+            let pool_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                pool.run()
+            }
+            let http_task: std.tasks.Task<Option<lg.core.Error>, std.tasks.NoError> = fork {
+                match ch.try_recv() {
+                    .Ok(b) => {
+                        let out_err: Option<lg.core.Error> = .None
+                        b.run() catch {
+                            std.sys.IoError { kind, .. } => {
+                                out_err = .Some(.Io { detail: "HTTP server I/O error: ${std.text.show(kind)}" })
+                            },
+                            e => {
+                                out_err = .Some(.Config { detail: "HTTP server route conflict: ${std.text.show(e)}" })
+                            },
+                        }
+                        pool.close()
+                        out_err
+                    },
+                    .Err(_) => {
+                        pool.close()
+                        Option<lg.core.Error>.Some(.Io { detail: "missing bound server" })
+                    },
+                }
+            }
+            srv_err = std.tasks.Task.join_ok<Option<lg.core.Error>>(move http_task)
+            pool.close()
+            std.tasks.Task.join_ok<()>(move pool_task)
+        }
+    }
+    if srv_err is .Some(e) {
+        fail e
+    }
+}

@@ -1,0 +1,32 @@
+/// CLI daemon entrypoint for `blood-lg` (`namespace blood_lg`):
+/// `serve` (live or `--demo`), `check` (config validator), and `test` (device onboarding probe).
+///
+/// `ffi: Ffi {}` compiles zero custom C files and declares zero custom symbols; it permits `main`
+/// to provide `std.os.Libc` and `pty.PtySys` for `net.cli` OpenSSH PTY sessions.
+Package {
+    name: "blood_lg"
+    entry: "blood_lg.main"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "lg.core", source: .Path { path: "../../pkg/core" }, caps: [.Env, .Fs] }
+        Dep { name: "lg.parse", source: .Path { path: "../../pkg/parse" }, caps: [.Env, .Fs] }
+        Dep { name: "lg.exec", source: .Path { path: "../../pkg/exec" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler], allow_ffi: true }
+        Dep { name: "lg.enrich", source: .Path { path: "../../pkg/enrich" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "lg.store", source: .Path { path: "../../pkg/store" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
+        Dep { name: "lg.web", source: .Path { path: "../../pkg/web" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep {
+            name: "net.dns"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.9.0"
+                path: "pkg/dns"
+            }
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi {}
+}

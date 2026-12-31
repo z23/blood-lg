@@ -1,0 +1,54 @@
+/// Offline unit tests for `lg.enrich` (public-only DNS filtering, ASN org annotations, and
+/// PTR enrichment skipping private/RFC1918 hops).
+namespace lg.enrich
+
+test "asn graph annotation populates known org names" {
+    let tbl: lg.core.BgpTable = lg.core.BgpTable {
+        local_asn: 65000u32,
+        graph: lg.core.AsPathGraph {
+            local_asn: 65000u32,
+            nodes: [
+                lg.core.AsGraphNode { asn: 65000u32, label: "AS65000", role: "local" },
+                lg.core.AsGraphNode { asn: 13335u32, label: "AS13335", role: "origin" },
+            ],
+            edges: [],
+        },
+    }
+    let out: lg.core.BgpTable = annotate_bgp_graph(move tbl)
+    assert out.graph.nodes[0].org == "Local Backbone (AS65000)"
+    assert out.graph.nodes[1].org == "Cloudflare, Inc."
+}
+
+test "dns resolver filters out private and loopback addresses" {
+    let res: DnsLookupResult = filter_public_addrs(
+        "mixed.example.net",
+        ["127.0.0.1", "10.0.0.5", "1.1.1.1", "fe80::1", "2606:4700:4700::1111"],
+    )
+    assert res.ipv4.len() == 1u64
+    assert res.ipv4[0] == "1.1.1.1"
+    assert res.ipv6.len() == 1u64
+    assert res.ipv6[0] == "2606:4700:4700::1111"
+}
+
+test "ptr enrichment preserves router hostnames and skips non-public hops" {
+    let enricher: Enricher = Enricher.new(lg.core.EnrichmentConfig {
+        ptr_enabled: true,
+        dns_server: "1.1.1.1:53",
+        timeout_ms: 1000u32,
+        max_concurrent: 4u64,
+    })
+    defer Enricher.close(move enricher)
+
+    let tr: lg.core.TracerouteResult = lg.core.TracerouteResult {
+        target: "1.1.1.1",
+        hops: [
+            lg.core.TracerouteHop { hop: 1u32, responder: "10.0.0.1", hostname: "" },
+            lg.core.TracerouteHop { hop: 2u32, responder: "1.1.1.1", hostname: "router-given.example" },
+        ],
+    }
+    provide { net.dns.Dns.Mock([]) } {
+        let out: lg.core.TracerouteResult = enricher.enrich_traceroute(move tr, 1000i64)
+        assert out.hops[0].hostname == ""
+        assert out.hops[1].hostname == "router-given.example"
+    }
+}

@@ -1,0 +1,243 @@
+/// Trusted-proxy client IP extraction, IPv4-mapped canonicalization, IPv6 `/64` quota bucketing,
+/// BLAKE3 identity hashing, and thread-safe per-client + global fixed-window rate limiting
+/// (`namespace lg.web`).
+namespace lg.web
+
+/// Returns `true` when `bind` (`host:port`) is a loopback address (`127.0.0.0/8` or `::1`),
+/// which guarantees any incoming TCP peer is local (e.g. a co-located reverse proxy).
+pub fn is_loopback_bind(bind: str) -> bool {
+    match try std.sys.SocketAddr.parse_bytes(bind) {
+        .Ok(sa) => match sa.ip() {
+            .V4(v4) => v4.octets()[0u64] == 127u8,
+            .V6(v6) => match try std.sys.Ipv6Addr.parse("::1") {
+                .Ok(lo6) => v6 == lo6,
+                .Err(_) => false,
+            },
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn unwrap_ip(raw: str) -> Option<std.sys.IpAddr> {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() { return .None }
+    match try std.sys.IpAddr.parse(trimmed) {
+        .Ok(.V4(v4)) => .Some(.V4(v4)),
+        .Ok(.V6(v6)) => {
+            // Canonicalize IPv4-mapped IPv6 (`::ffff:a.b.c.d`) to IPv4 so budgets are shared.
+            match try net.prefix.Ipv6Prefix.new(v6, 128u8) {
+                .Ok(p6) => {
+                    if p6.hi() == 0u64 && (p6.lo() >> 32u64) == 0xffffu64 {
+                        let bits: u32 = (p6.lo() & 0xffff_ffffu64).to_u32()
+                        match try net.prefix.Ipv4Prefix.from_bits(bits, 32u8) {
+                            .Ok(p4) => return .Some(.V4(p4.network())),
+                            .Err(_) => (),
+                        }
+                    }
+                    .Some(.V6(v6))
+                },
+                .Err(_) => .Some(.V6(v6)),
+            }
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn ip_in_trusted_list(ip: std.sys.IpAddr, trusted: [str]) -> bool {
+    for i in 0..trusted.len() {
+        let entry: str = trusted[i].trim()
+        match ip {
+            .V4(v4) => {
+                if (try net.prefix.Ipv4Prefix.parse(entry)) is .Ok(p4) {
+                    if p4.contains_ip(v4) { return true }
+                } else if (try std.sys.Ipv4Addr.parse(entry)) is .Ok(t4) {
+                    if t4 == v4 { return true }
+                }
+            },
+            .V6(v6) => {
+                if (try net.prefix.Ipv6Prefix.parse(entry)) is .Ok(p6) {
+                    if p6.contains_ip(v6) { return true }
+                } else if (try std.sys.Ipv6Addr.parse(entry)) is .Ok(t6) {
+                    if t6 == v6 { return true }
+                }
+            },
+        }
+    }
+    false
+}
+
+priv fn split_commas(raw: str) -> Vec<str> {
+    let b: [u8] = raw
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0..b.len() {
+        if b[i] == 0x2cu8 {
+            let seg: str = raw[start..i].trim()
+            if !seg.is_empty() { out.push(seg) }
+            start = i + 1u64
+        }
+    }
+    let tail: str = raw[start..b.len()].trim()
+    if !tail.is_empty() { out.push(tail) }
+    out
+}
+
+/// Resolves the client IP from request headers and socket `peer_ip`, honoring forwarding headers
+/// ONLY when `peer_ip` matches `trusted_proxies`. Walks `X-Forwarded-For` from the trusted right
+/// end so untrusted clients cannot spoof their quota identity.
+pub fn resolve_client_ip(
+    req: http.Request,
+    peer_ip: str,
+    trusted_proxies: [str],
+    header_name: str,
+) -> str {
+    let .Some(peer_parsed) = unwrap_ip(peer_ip) else {
+        return "anonymous"
+    }
+    let peer_canon: str = std.text.show(peer_parsed)
+    if !ip_in_trusted_list(peer_parsed, trusted_proxies) {
+        return peer_canon
+    }
+
+    let hdr_key: str = if header_name.is_empty() { "x-forwarded-for" } else { header_name }
+    if hdr_key != "x-forwarded-for" && hdr_key != "X-Forwarded-For" {
+        if req.header(hdr_key) is .Some(val) {
+            if unwrap_ip(val) is .Some(client) {
+                return std.text.show(client)
+            }
+        }
+        return peer_canon
+    }
+
+    if req.header("X-Forwarded-For") is .Some(xff) {
+        let entries: Vec<str> = split_commas(xff)
+        let idx: u64 = entries.len()
+        while idx > 0u64 {
+            idx -= 1u64
+            let .Some(addr) = unwrap_ip(entries[idx]) else {
+                return peer_canon
+            }
+            if !ip_in_trusted_list(addr, trusted_proxies) {
+                return std.text.show(addr)
+            }
+        }
+    }
+    peer_canon
+}
+
+/// Normalizes a client IP into its rate-limit quota bucket:
+/// - IPv4 (and IPv4-mapped IPv6): per `/32` address
+/// - IPv6: per `/64` prefix so one host cannot evade limits by rotating interface IDs
+pub fn quota_bucket(client_ip: str) -> str {
+    match unwrap_ip(client_ip) {
+        .Some(.V4(v4)) => std.text.show(v4),
+        .Some(.V6(v6)) => {
+            match try net.prefix.Ipv6Prefix.new(v6, 64u8) {
+                .Ok(p6) => std.text.show(p6),
+                .Err(_) => std.text.show(v6),
+            }
+        },
+        .None => "anonymous",
+    }
+}
+
+/// Computes a privacy-preserving BLAKE3 hex hash of the client's quota bucket for logs and maps.
+pub fn hash_client_bucket(bucket: str) -> str {
+    let digest: [u8; 32] = std.hash.blake3("blood-lg-client|${bucket}")
+    let hex_chars: [u8] = b"0123456789abcdef"
+    let out: str = ""
+    for i in 0..16u64 {
+        let byte: u8 = digest[i]
+        out.push_byte(hex_chars[((byte >> 4u8) & 0x0fu8).to_u64()] & 0x7fu8)
+        out.push_byte(hex_chars[(byte & 0x0fu8).to_u64()] & 0x7fu8)
+    }
+    out
+}
+
+@derive(Copy)
+priv struct WindowCounter {
+    priv count: u64 = 0u64,
+    priv window_start: i64 = 0i64,
+}
+
+priv struct RateLimitState {
+    priv global: WindowCounter,
+    priv clients: Map<str, WindowCounter>,
+}
+
+/// Thread-safe per-client (IPv4 /32, IPv6 /64) and global fixed-window rate limiter.
+pub struct RateLimiter {
+    priv config: lg.core.RateLimitConfig,
+    priv state: std.sync.Mutex<RateLimitState>,
+}
+
+pub fn RateLimiter.new(config: lg.core.RateLimitConfig) -> RateLimiter {
+    RateLimiter {
+        config,
+        state: std.sync.Mutex.new(RateLimitState {
+            global: WindowCounter {},
+            clients: Map.new(),
+        }),
+    }
+}
+
+/// Releases the rate limiter's mutex.
+pub fn RateLimiter.close(move limiter: RateLimiter) {
+    let RateLimiter { state, .. } = move limiter
+    let _ = std.sync.Mutex.into_inner<RateLimitState>(move state)
+}
+
+/// Atomically checks and consumes one quota unit for `client_hash` at `now_unix`.
+///
+/// Global budget is checked before inserting a new client key so source-address rotation cannot
+/// allocate unbounded map entries. Fails with `lg.core.Error.RateLimited` when over quota.
+pub fn RateLimiter.check_and_take(
+    limiter: RateLimiter,
+    client_hash: str,
+    now_unix: i64,
+) fails { lg.core.Error } {
+    if !limiter.config.enabled {
+        return
+    }
+    let win: i64 = limiter.config.window_secs.to_i64()
+    let c_lim: u64 = limiter.config.client_limit
+    let g_lim: u64 = limiter.config.global_limit
+
+    let retry_opt: Option<u64> = std.sync.Mutex.with<RateLimitState, Option<u64>>(
+        limiter.state,
+        |mut st: RateLimitState| -> Option<u64> {
+            // Reset global window if expired.
+            if st.global.window_start == 0i64 || now_unix - st.global.window_start >= win {
+                st.global = WindowCounter { count: 0u64, window_start: now_unix }
+            }
+            if st.global.count >= g_lim {
+                let rem: i64 = win - (now_unix - st.global.window_start)
+                return .Some(if rem > 0i64 { rem.to_u64() } else { 1u64 })
+            }
+
+            // Cap client map size against address-space flooding.
+            if st.clients.len() > 16_384u64 {
+                st.clients = Map.new()
+            }
+
+            let cur: WindowCounter = match st.clients.lookup(client_hash) {
+                .Some(existing) if now_unix - existing.window_start < win => existing,
+                _ => WindowCounter { count: 0u64, window_start: now_unix },
+            }
+            if cur.count >= c_lim {
+                let rem: i64 = win - (now_unix - cur.window_start)
+                return .Some(if rem > 0i64 { rem.to_u64() } else { 1u64 })
+            }
+
+            st.global.count += 1u64
+            st.clients.insert(client_hash.clone(), WindowCounter {
+                count: cur.count + 1u64,
+                window_start: cur.window_start,
+            })
+            .None
+        },
+    )
+    if retry_opt is .Some(retry_after) {
+        fail .RateLimited { retry_after }
+    }
+}

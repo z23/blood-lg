@@ -1,0 +1,95 @@
+/// BGP community filtering (`deny`/`permit` via linear-time `pkg/regex`) and well-known +
+/// operator-configured community badge labeling (`namespace lg.parse`). Pure (`caps: []`).
+namespace lg.parse
+
+priv fn matches_pattern(pattern: str, text: str) -> bool {
+    let m: regex.Matcher = match try regex.Matcher.compile(pattern, regex.CompileOptions {}) {
+        .Ok(compiled) => compiled,
+        .Err(_) => return false,
+    }
+    m.is_match_bytes_at(text, 0u64)
+}
+
+/// Returns `(label, color)` for standard RFC well-known BGP communities, or `.None`.
+priv fn well_known_community(raw: str) -> Option<(str, str)> {
+    if raw == "65535:0" || raw == "graceful-shutdown" { return .Some(("GRACEFUL_SHUTDOWN", "amber")) }
+    if raw == "65535:666" || raw == "blackhole" { return .Some(("BLACKHOLE", "rose")) }
+    if raw == "65535:65281" || raw == "no-export" || raw == "NO_EXPORT" { return .Some(("NO_EXPORT", "indigo")) }
+    if raw == "65535:65282" || raw == "no-advertise" || raw == "NO_ADVERTISE" { return .Some(("NO_ADVERTISE", "indigo")) }
+    if raw == "65535:65283" || raw == "local-as" || raw == "NO_EXPORT_SUBCONFED" { return .Some(("NO_EXPORT_SUBCONFED", "indigo")) }
+    if raw == "65535:65284" || raw == "no-peer" || raw == "NOPEER" { return .Some(("NOPEER", "indigo")) }
+    if raw == "65535:6" || raw == "llgr-stale" { return .Some(("LLGR_STALE", "amber")) }
+    .None
+}
+
+/// Applies `filter` (`Deny` or `Permit` mode + custom labels) to a raw list of community strings,
+/// deduplicating while preserving first-seen order.
+pub fn filter_and_label_communities(
+    raw_list: [str],
+    filter: lg.core.CommunityFilterConfig,
+) -> Vec<lg.core.CommunityBadge> {
+    let out: Vec<lg.core.CommunityBadge> = []
+    for i in 0..raw_list.len() {
+        let raw: str = raw_list[i].trim()
+        if raw.is_empty() { continue }
+        // Deduplicate preserving first-seen order.
+        let dup: bool = for j in 0..out.len() {
+            if out[j].raw == raw { break true }
+        } else {
+            false
+        }
+        if dup { continue }
+
+        let matched_filter: bool = for p in 0..filter.patterns.len() {
+            if matches_pattern(filter.patterns[p], raw) { break true }
+        } else {
+            false
+        }
+
+        let allowed: bool = match filter.mode {
+            .Deny => !matched_filter,
+            .Permit => matched_filter,
+        }
+        if !allowed { continue }
+
+        let label: str = ""
+        let color: str = "slate"
+        let custom_hit: bool = for k in 0..filter.labels.len() {
+            if matches_pattern(filter.labels[k].pattern, raw) {
+                label = filter.labels[k].label.clone()
+                color = filter.labels[k].color.clone()
+                break true
+            }
+        } else {
+            false
+        }
+        if !custom_hit {
+            if well_known_community(raw) is .Some((wk_label, wk_color)) {
+                label = wk_label
+                color = wk_color
+            }
+        }
+        out.push(lg.core.CommunityBadge { raw, label, color })
+    }
+    out
+}
+
+/// Applies `filter` to every route's `communities` and `ext_communities` in `table`.
+pub fn apply_community_filter(
+    move table: lg.core.BgpTable,
+    filter: lg.core.CommunityFilterConfig,
+) -> lg.core.BgpTable {
+    for i in 0..table.routes.len() {
+        let raw_c: Vec<str> = Vec.with_capacity(table.routes[i].communities.len())
+        for j in 0..table.routes[i].communities.len() {
+            raw_c.push(table.routes[i].communities[j].raw.clone())
+        }
+        let raw_e: Vec<str> = Vec.with_capacity(table.routes[i].ext_communities.len())
+        for j in 0..table.routes[i].ext_communities.len() {
+            raw_e.push(table.routes[i].ext_communities[j].raw.clone())
+        }
+        table.routes[i].communities = filter_and_label_communities(raw_c, filter)
+        table.routes[i].ext_communities = filter_and_label_communities(raw_e, filter)
+    }
+    move table
+}

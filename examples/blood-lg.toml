@@ -1,0 +1,208 @@
+# blood-lg production configuration example
+#
+# Secrets support `${ENV_VAR}` expansion so credentials never need to live in git.
+# Validate before deploying:
+#   blood-lg check --config /etc/blood-lg/blood-lg.toml
+#
+# Test live router connectivity before going public:
+#   blood-lg test --config /etc/blood-lg/blood-lg.toml syd-edge01-inet --target 1.1.1.1
+
+[site]
+title = "AS65000 Looking Glass"
+description = "Live BGP routing tables, RPKI ROV & ASPA validation, ping, and traceroute."
+org_name = "AS65000 Network Operations"
+primary_asn = 65000
+accent_color = "#e11d48"
+default_theme = "dark"
+
+[[site.link]]
+label = "PeeringDB"
+url = "https://www.peeringdb.com/"
+
+[[site.link]]
+label = "Network Status"
+url = "https://status.example.net/"
+
+[server]
+# Bind on loopback behind Caddy / NGINX / Envoy for TLS termination.
+bind = "127.0.0.1:8080"
+workers = 8
+request_timeout_secs = 20
+max_body_bytes = 16384
+# Only trust forwarded client-IP headers from your own reverse proxy CIDR(s).
+# Note: forwarding headers are honored only when `bind` is loopback (`127.0.0.0/8` or `::1`).
+trusted_proxies = ["127.0.0.1/32", "::1/128"]
+client_ip_header = "x-forwarded-for"
+# Optional cross-origin allowlist (empty disables CORS headers).
+cors_origins = []
+metrics_enabled = true
+metrics_path = "/metrics"
+# Persistent SQLite WAL store for query cache, share snapshots, and anonymized query audit log.
+db_path = "/var/lib/blood-lg/blood-lg.db"
+
+[cache]
+ttl_secs = 120
+renew_on_hit = false
+refresh_enabled = true
+refresh_min_interval_secs = 15
+
+[rate_limit]
+# Enforced per IPv4 /32, per IPv6 /64 (prevents single-subnet quota bypass), and globally.
+enabled = true
+client_limit = 60
+global_limit = 600
+window_secs = 60
+
+[share]
+enabled = true
+default_ttl_secs = 2592000   # 30 days
+max_ttl_secs = 7776000       # 90 days
+max_entries = 10000
+max_size_bytes = 262144
+
+[bmp]
+# Built-in BMP v3 collector (RFC 7854) serving sub-millisecond BGP queries from RAM.
+# Configure your Arista EOS routers with:
+#   router bgp 65000
+#      monitoring station blood-lg 10.0.0.50 port 11019
+enabled = true
+bind = "0.0.0.0:11019"
+max_routes_per_router = 250000
+
+[rpki]
+# Built-in RPKI-to-Router (RFC 6810 / RFC 8210 v2 + v1 fallback) for ROV and ASPA overlays.
+# Point at Routinator, StayRTR, or OctoRPKI.
+enabled = true
+rtr_server = "127.0.0.1:3323"
+refresh_secs = 300
+aspa_enabled = true
+
+[enrichment]
+dns_enabled = true
+ptr_enabled = true
+timeout_ms = 2000
+max_concurrent = 4
+
+[communities]
+# Filter internal/sensitive communities before displaying results (`deny` or `permit`).
+mode = "deny"
+patterns = ["^(RT|target):65000:9999$"]
+
+[[communities.label]]
+pattern = "^65000:100$"
+label = "Transit: Tier-1"
+color = "blue"
+
+[[communities.label]]
+pattern = "^65000:200$"
+label = "IXP Peering"
+color = "emerald"
+
+[[communities.label]]
+pattern = "^65000:300$"
+label = "Customer Route"
+color = "violet"
+
+[[communities.label]]
+pattern = "^65000:666$"
+label = "RTBH Blackhole"
+color = "rose"
+
+# ---------------------------------------------------------------------------
+# Vantage Points (`[[device]]`)
+# ---------------------------------------------------------------------------
+
+# 1. Arista EOS Global Table — hybrid BMP RIB (instant BGP) + SSH CLI (ping/traceroute/fallback)
+[[device]]
+id = "syd-edge01"
+name = "Sydney Edge 01"
+group = "Australia"
+description = "Arista 7280R3 — Global Table (BMP v3 + SSH)"
+platform = "arista_eos"
+address = "198.51.100.11"
+port = 22
+source4 = "203.0.113.11"
+source6 = "2001:db8:11::1"
+structured_output = true
+bmp_router_id = "198.51.100.11"
+bgp_source = "auto"                  # "auto" (BMP if synced, else CLI), "bmp", or "cli"
+host_key_policy = "strict"           # "strict" (recommended), "accept_new", or "ignore"
+known_hosts_file = "/etc/blood-lg/known_hosts"
+timeout_secs = 20
+max_concurrent_queries = 4
+directives = ["bgp_route", "bgp_community", "bgp_aspath", "ping", "traceroute", "bgp_summary"]
+
+[device.credential]
+username = "lg-ro"
+identity_file = "/etc/blood-lg/id_ed25519"
+# password = "${EOS_PASSWORD}"       # Optional if using password auth
+# enable_secret = "${EOS_ENABLE}"    # Optional if your EOS account needs `enable`
+
+# 2. Arista EOS VRF vantage point (same physical switch, scoped to VRF INET via bastion jump)
+[[device]]
+id = "syd-edge01-inet"
+name = "Sydney Edge 01 (VRF INET)"
+group = "Australia"
+description = "Arista 7280R3 — VRF INET (EOS JSON + VRF)"
+platform = "arista_eos"
+address = "198.51.100.11"
+port = 22
+vrf = "INET"
+source4 = "203.0.113.12"
+source6 = "2001:db8:12::1"
+source_in_vrf = true                 # Renders `ping vrf INET <dst> source <src>` cleanly on EOS
+structured_output = true
+bgp_source = "cli"
+host_key_policy = "strict"
+known_hosts_file = "/etc/blood-lg/known_hosts"
+timeout_secs = 20
+max_concurrent_queries = 4
+directives = ["bgp_route", "bgp_community", "bgp_aspath", "ping", "traceroute", "bgp_summary"]
+
+[device.credential]
+username = "lg-ro"
+identity_file = "/etc/blood-lg/id_ed25519"
+
+[device.proxy]
+address = "bastion.example.net"
+port = 22
+username = "lg-jump"
+
+# 3. Pure BMP v3 vantage point (zero SSH credentials, instant BGP lookups)
+[[device]]
+id = "mel-core01"
+name = "Melbourne Core 01"
+group = "Australia"
+description = "Arista 7800R3 — Live BMP v3 Collector RIB"
+platform = "bmp_only"
+address = "198.51.100.21"
+bmp_router_id = "198.51.100.21"
+bgp_source = "bmp"
+
+# ---------------------------------------------------------------------------
+# Custom Directives (`[[directive]]`) — server-validated Select / Text queries
+# ---------------------------------------------------------------------------
+
+[[directive]]
+id = "bgp_summary"
+name = "BGP Peer Table"
+description = "View BGP neighbor summary by address family"
+field = "select"
+retain = true
+
+[[directive.option]]
+name = "IPv4 Unicast"
+value = "ipv4"
+description = "IPv4 BGP peers"
+
+[[directive.option]]
+name = "IPv6 Unicast"
+value = "ipv6"
+description = "IPv6 BGP peers"
+
+[[directive.rule]]
+kind = "pattern"
+condition = "ipv[46]"
+action = "permit"
+commands = ["show bgp {target} unicast summary"]
+vrf_commands = ["show bgp {target} unicast summary vrf {vrf}"]

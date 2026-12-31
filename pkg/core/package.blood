@@ -1,0 +1,21 @@
+/// Core configuration, domain models, built-in Arista EOS (+VRF) directives, and strict
+/// target validation for `blood-lg` (`namespace lg.core`). Zero FFI, zero `std.Unsafe`.
+Package {
+    name: "lg.core"
+    src: "."
+    caps: [.Env, .Fs]
+    test_caps: [.Env, .Fs]
+    deps: [
+        Dep {
+            name: "net.prefix"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.9.0"
+                path: "pkg/prefix"
+            }
+            caps: []
+        }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+    ]
+}

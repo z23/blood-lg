@@ -1,0 +1,148 @@
+/// Unit tests for `lg.exec` (BMP RIB LPM/community/AS-path queries, RPKI ROV+ASPA overlay,
+/// Arista EOS + VRF CLI execution, concurrency limiting, and SSH option generation).
+namespace lg.exec
+
+test "bmp rib serves bgp route lpm, community, and as-path with rpki rov and aspa" {
+    let cfg: lg.core.Config = lg.core.demo_config("127.0.0.1:0")
+    let engine: Engine = Engine.new(cfg)
+    defer Engine.close(move engine)
+    let now: i64 = 1_760_000_000i64
+    engine.bmp.seed_demo(now)
+    engine.rpki.seed_demo(now)
+
+    provide { std.sys.Host, DeviceCli.Demo } {
+        // 1.1.1.1 resolves via LPM to 1.1.1.0/24 on BMP RIB (zero SSH!) with ROV Valid & ASPA Valid.
+        let r1: lg.core.QueryResponse = execute_query(engine, cfg, lg.core.QueryRequest {
+            location: "syd-edge01",
+            query_type: "bgp_route",
+            targets: ["1.1.1.1"],
+        })?
+        assert r1.data_source == "bmp_rib"
+        match r1.payload {
+            .Bgp { table } => {
+                assert table.routes.len() == 3u64
+                assert table.routes[0].active
+                assert table.routes[0].prefix == "1.1.1.0/24"
+                assert table.routes[0].rov == .Valid
+                assert table.routes[0].aspa == .Valid
+                assert table.routes[0].communities[0].label == "IXP Peering"
+                assert table.graph.nodes.len() >= 4u64
+            },
+            _ => assert false,
+        }
+
+        // Demo hijack 198.51.100.0/24 is marked ROV Invalid!
+        let r_bad: lg.core.QueryResponse = execute_query(engine, cfg, lg.core.QueryRequest {
+            location: "mel-core01",
+            query_type: "bgp_route",
+            targets: ["198.51.100.0/24"],
+        })?
+        match r_bad.payload {
+            .Bgp { table } => {
+                assert table.routes.len() == 1u64
+                assert table.routes[0].rov == .Invalid
+            },
+            _ => assert false,
+        }
+
+        // Community lookup on BMP RIB.
+        let r_comm: lg.core.QueryResponse = execute_query(engine, cfg, lg.core.QueryRequest {
+            location: "mel-core01",
+            query_type: "bgp_community",
+            targets: ["65000:200"],
+        })?
+        match r_comm.payload {
+            .Bgp { table } => assert table.routes.len() >= 3u64,
+            _ => assert false,
+        }
+
+        // AS-path regex lookup on BMP RIB.
+        let r_asp: lg.core.QueryResponse = execute_query(engine, cfg, lg.core.QueryRequest {
+            location: "mel-core01",
+            query_type: "bgp_aspath",
+            targets: ["_13335$"],
+        })?
+        match r_asp.payload {
+            .Bgp { table } => assert table.routes.len() >= 3u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "arista eos vrf device executes cli commands and overlays local rpki" {
+    let cfg: lg.core.Config = lg.core.demo_config("127.0.0.1:0")
+    let engine: Engine = Engine.new(cfg)
+    defer Engine.close(move engine)
+    engine.rpki.seed_demo(1_760_000_000i64)
+
+    provide { std.sys.Host, DeviceCli.Demo } {
+        let resp: lg.core.QueryResponse = execute_query(engine, cfg, lg.core.QueryRequest {
+            location: "syd-edge01-inet",
+            query_type: "bgp_route",
+            targets: ["1.1.1.0/24"],
+        })?
+        assert resp.data_source == "arista_cli"
+        assert resp.vrf == "INET"
+        match resp.payload {
+            .Bgp { table } => {
+                assert table.vrf == "INET"
+                assert table.routes.len() == 2u64
+                assert table.routes[0].rov == .Valid
+                assert table.routes[0].aspa == .Valid
+                // `target:65000:9999` must be filtered out by community deny policy.
+                assert table.routes[0].ext_communities.len() == 1u64
+                assert table.routes[0].ext_communities[0].raw == "target:65000:10"
+            },
+            _ => assert false,
+        }
+
+        let tr: lg.core.QueryResponse = execute_query(engine, cfg, lg.core.QueryRequest {
+            location: "syd-edge01-inet",
+            query_type: "traceroute",
+            targets: ["1.1.1.1"],
+        })?
+        match tr.payload {
+            .Traceroute { trace } => {
+                assert trace.vrf == "INET"
+                assert trace.hops.len() == 5u64
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "per-device concurrency limiter enforces ceiling and releases slots" {
+    let lim: ConcurrencyLimiter = ConcurrencyLimiter.new()
+    defer ConcurrencyLimiter.close(move lim)
+    lim.acquire("dev1", 2u64)?
+    lim.acquire("dev1", 2u64)?
+    assert lim.in_flight("dev1") == 2u64
+    assert (try lim.acquire("dev1", 2u64)).is_err()
+
+    lim.release("dev1")
+    assert lim.in_flight("dev1") == 1u64
+    lim.acquire("dev1", 2u64)?
+    lim.release("dev1")
+    lim.release("dev1")
+    assert lim.in_flight("dev1") == 0u64
+}
+
+test "arista ssh options configure strict known_hosts, proxyjump, and legacy kex" {
+    let dev: lg.core.DeviceConfig = lg.core.DeviceConfig {
+        id: "eos1",
+        name: "EOS 1",
+        address: "198.51.100.5",
+        port: 2222u16,
+        host_key_policy: .Strict,
+        known_hosts_file: .Some("/etc/blood-lg/known_hosts"),
+        legacy_ssh: true,
+        credential: lg.core.CredentialConfig { username: "lg", identity_file: .Some("/etc/blood-lg/id_ed25519") },
+        proxy: .Some(lg.core.ProxyConfig { address: "203.0.113.5", port: 2200u16, username: "jump" }),
+    }
+    let opts: net.cli.SshOptions = build_arista_ssh_options(dev)
+    assert opts.host == "198.51.100.5"
+    assert opts.port == 2222u16
+    assert opts.host_key_policy == .Strict
+    assert opts.proxy_jump == .Some("jump@203.0.113.5:2200")
+    assert opts.extra_args.len() >= 8u64
+}

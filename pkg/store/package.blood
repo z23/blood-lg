@@ -1,0 +1,13 @@
+/// Pure-Blood SQLite 3 WAL storage (`bsqlite`) for query result caching, immutable shareable
+/// snapshots (`/?share=<id>`), hashed-client audit logging, and canonical JSON encoding
+/// (`namespace lg.store`). Zero FFI, zero `std.Unsafe`, zero `pickle`.
+Package {
+    name: "lg.store"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "lg.core", source: .Path { path: "../core" }, caps: [.Env, .Fs] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

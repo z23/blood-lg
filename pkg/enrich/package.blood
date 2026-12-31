@@ -1,0 +1,20 @@
+/// Public-unicast-only DNS resolution, bounded PTR lookup, and cached ASN/org enrichment
+/// for `blood-lg` (`namespace lg.enrich`). Zero FFI, zero `std.Unsafe`.
+Package {
+    name: "lg.enrich"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "lg.core", source: .Path { path: "../core" }, caps: [.Env, .Fs] }
+        Dep {
+            name: "net.dns"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.9.0"
+                path: "pkg/dns"
+            }
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+    ]
+}

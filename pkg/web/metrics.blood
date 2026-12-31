@@ -1,0 +1,129 @@
+/// Prometheus exposition metrics collector for `blood-lg` (`namespace lg.web`).
+namespace lg.web
+
+priv struct MetricsState {
+    priv queries_total: u64 = 0u64,
+    priv cache_hits: u64 = 0u64,
+    priv cache_misses: u64 = 0u64,
+    priv cache_bypasses: u64 = 0u64,
+    priv bmp_queries: u64 = 0u64,
+    priv cli_queries: u64 = 0u64,
+    priv errors_total: u64 = 0u64,
+    priv rate_limited_total: u64 = 0u64,
+    priv shares_created: u64 = 0u64,
+}
+
+/// Thread-safe Prometheus counter registry.
+pub struct Metrics {
+    priv state: std.sync.Mutex<MetricsState>,
+}
+
+pub fn Metrics.new() -> Metrics {
+    Metrics {
+        state: std.sync.Mutex.new(MetricsState {}),
+    }
+}
+
+pub fn Metrics.close(move m: Metrics) {
+    let Metrics { state } = move m
+    let _ = std.sync.Mutex.into_inner<MetricsState>(move state)
+}
+
+pub fn Metrics.inc_cache_hit(m: Metrics) {
+    let _ = std.sync.Mutex.with<MetricsState, ()>(m.state, |mut st: MetricsState| -> () {
+        st.queries_total += 1u64
+        st.cache_hits += 1u64
+    })
+}
+
+pub fn Metrics.inc_exec(m: Metrics, data_source: str, forced_bypass: bool) {
+    let _ = std.sync.Mutex.with<MetricsState, ()>(m.state, |mut st: MetricsState| -> () {
+        st.queries_total += 1u64
+        if forced_bypass {
+            st.cache_bypasses += 1u64
+        } else {
+            st.cache_misses += 1u64
+        }
+        if data_source == "bmp_rib" {
+            st.bmp_queries += 1u64
+        } else {
+            st.cli_queries += 1u64
+        }
+    })
+}
+
+pub fn Metrics.inc_error(m: Metrics, is_rate_limited: bool) {
+    let _ = std.sync.Mutex.with<MetricsState, ()>(m.state, |mut st: MetricsState| -> () {
+        st.errors_total += 1u64
+        if is_rate_limited {
+            st.rate_limited_total += 1u64
+        }
+    })
+}
+
+pub fn Metrics.inc_share_created(m: Metrics) {
+    let _ = std.sync.Mutex.with<MetricsState, ()>(m.state, |mut st: MetricsState| -> () {
+        st.shares_created += 1u64
+    })
+}
+
+/// Renders Prometheus text exposition format (version 0.0.4) combining query counters with live
+/// BMP RIB, RPKI-RTR, and per-device concurrency gauges.
+pub fn render_prometheus_metrics(
+    m: Metrics,
+    engine: lg.exec.Engine,
+) -> str {
+    let snap: MetricsState = std.sync.Mutex.with<MetricsState, MetricsState>(
+        m.state,
+        |mut st: MetricsState| -> MetricsState {
+            MetricsState {
+                queries_total: st.queries_total,
+                cache_hits: st.cache_hits,
+                cache_misses: st.cache_misses,
+                cache_bypasses: st.cache_bypasses,
+                bmp_queries: st.bmp_queries,
+                cli_queries: st.cli_queries,
+                errors_total: st.errors_total,
+                rate_limited_total: st.rate_limited_total,
+                shares_created: st.shares_created,
+            }
+        },
+    )
+    let bmp: lg.exec.BmpStatus = engine.bmp.status()
+    let rpki: lg.exec.RpkiStatus = engine.rpki.status()
+    let inflight: Vec<lg.exec.DeviceInflight> = engine.concurrency.snapshot()
+
+    let out: str = "# HELP blood_lg_queries_total Total looking glass queries handled.\n"
+    out.push("# TYPE blood_lg_queries_total counter\n")
+    out.push("blood_lg_queries_total ${snap.queries_total}\n")
+    out.push("# HELP blood_lg_cache_events_total Query cache outcomes.\n")
+    out.push("# TYPE blood_lg_cache_events_total counter\n")
+    out.push("blood_lg_cache_events_total{result=\"hit\"} ${snap.cache_hits}\n")
+    out.push("blood_lg_cache_events_total{result=\"miss\"} ${snap.cache_misses}\n")
+    out.push("blood_lg_cache_events_total{result=\"bypass\"} ${snap.cache_bypasses}\n")
+    out.push("# HELP blood_lg_executions_total Live backend query executions by source.\n")
+    out.push("# TYPE blood_lg_executions_total counter\n")
+    out.push("blood_lg_executions_total{source=\"bmp_rib\"} ${snap.bmp_queries}\n")
+    out.push("blood_lg_executions_total{source=\"arista_cli\"} ${snap.cli_queries}\n")
+    out.push("# HELP blood_lg_errors_total Total query errors.\n")
+    out.push("# TYPE blood_lg_errors_total counter\n")
+    out.push("blood_lg_errors_total ${snap.errors_total}\n")
+    out.push("blood_lg_rate_limited_total ${snap.rate_limited_total}\n")
+    out.push("blood_lg_shares_created_total ${snap.shares_created}\n")
+    out.push("# HELP blood_lg_bmp_routers Connected BMP/BGP monitored routers.\n")
+    out.push("# TYPE blood_lg_bmp_routers gauge\n")
+    out.push("blood_lg_bmp_routers ${bmp.total_routers}\n")
+    out.push("blood_lg_bmp_routes ${bmp.total_routes}\n")
+    out.push("# HELP blood_lg_rpki_vrps Active RPKI ROV VRP entries.\n")
+    out.push("# TYPE blood_lg_rpki_vrps gauge\n")
+    out.push("blood_lg_rpki_vrps ${rpki.vrp_count}\n")
+    out.push("blood_lg_rpki_aspas ${rpki.aspa_count}\n")
+    let synced_num: u64 = if rpki.synced { 1u64 } else { 0u64 }
+    out.push("blood_lg_rpki_synced ${synced_num}\n")
+    out.push("# HELP blood_lg_device_inflight Current in-flight CLI sessions per device.\n")
+    out.push("# TYPE blood_lg_device_inflight gauge\n")
+    for i in 0..inflight.len() {
+        out.push("blood_lg_device_inflight{device=\"${inflight[i].device_id}\"} ${inflight[i].count}\n")
+    }
+    out
+}

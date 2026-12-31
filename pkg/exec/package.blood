@@ -1,0 +1,54 @@
+/// Query execution engine for `blood-lg`: Arista EOS (+VRF) SSH CLI via `net.cli`,
+/// live BMP v3 / passive BGP-4 in-memory RIB via `net.bgp` + `net.bgp.io`, live RPKI-RTR
+/// ROV + ASPA validation, and per-device concurrency limiting (`namespace lg.exec`).
+/// Zero custom C files, zero `std.Unsafe`.
+Package {
+    name: "lg.exec"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler]
+    deps: [
+        Dep { name: "lg.core", source: .Path { path: "../core" }, caps: [.Env, .Fs] }
+        Dep { name: "lg.parse", source: .Path { path: "../parse" }, caps: [.Env, .Fs] }
+        Dep {
+            name: "net.prefix"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.9.0"
+                path: "pkg/prefix"
+            }
+            caps: []
+        }
+        Dep {
+            name: "net.bgp"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.9.0"
+                path: "pkg/bgp"
+            }
+            caps: []
+        }
+        Dep {
+            name: "net.bgp.io"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.9.0"
+                path: "pkg/bgp/io"
+            }
+            caps: [.Clock, .Net]
+        }
+        Dep {
+            name: "net.cli"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.9.0"
+                path: "pkg/cli"
+            }
+            caps: [.Clock]
+            allow_ffi: true
+        }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "regex", source: .Blood }
+    ]
+    ffi: Ffi {}
+}

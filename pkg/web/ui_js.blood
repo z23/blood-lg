@@ -1,0 +1,1107 @@
+/// Embedded zero-build vanilla JS SPA for `blood-lg` (`namespace lg.web`).
+/// Uses safe DOM builders (no innerHTML XSS) and zero external runtime dependencies.
+namespace lg.web
+
+pub const UI_APP_JS: str = r"(function() {
+  'use strict';
+
+  var HISTORY_KEY = 'blood_lg_history_v1';
+  var SHARES_KEY = 'blood_lg_shares_v1';
+  var THEME_KEY = 'blood_lg_theme_v1';
+
+  var state = {
+    info: null,
+    devices: [],
+    status: null,
+    selectedLocations: [],
+    queryType: 'bgp_route',
+    results: [],
+    shareView: null
+  };
+
+  function byId(id) { return document.getElementById(id); }
+
+  function el(tag, attrs, children) {
+    var node = document.createElement(tag);
+    if (attrs) {
+      Object.keys(attrs).forEach(function(k) {
+        var v = attrs[k];
+        if (v === null || v === undefined) return;
+        if (k === 'class') node.className = v;
+        else if (k === 'text') node.textContent = String(v);
+        else if (k.indexOf('on') === 0 && typeof v === 'function') {
+          node.addEventListener(k.slice(2).toLowerCase(), v);
+        } else {
+          node.setAttribute(k, String(v));
+        }
+      });
+    }
+    if (children) {
+      (Array.isArray(children) ? children : [children]).forEach(function(c) {
+        if (c === null || c === undefined) return;
+        node.appendChild(typeof c === 'string' ? document.createTextNode(c) : c);
+      });
+    }
+    return node;
+  }
+
+  function svgEl(tag, attrs, children) {
+    var node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    if (attrs) {
+      Object.keys(attrs).forEach(function(k) {
+        if (attrs[k] !== null && attrs[k] !== undefined) node.setAttribute(k, String(attrs[k]));
+      });
+    }
+    if (children) {
+      (Array.isArray(children) ? children : [children]).forEach(function(c) {
+        if (c === null || c === undefined) return;
+        node.appendChild(typeof c === 'string' ? document.createTextNode(c) : c);
+      });
+    }
+    return node;
+  }
+
+  function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
+
+  function toast(msg) {
+    var stack = byId('toast-stack');
+    var t = el('div', { 'class': 'toast', text: msg });
+    stack.appendChild(t);
+    setTimeout(function() { if (t.parentNode) t.parentNode.removeChild(t); }, 3200);
+  }
+
+  function fmtMs(msX100) {
+    if (msX100 === null || msX100 === undefined) return '-';
+    return (msX100 / 100).toFixed(2) + ' ms';
+  }
+
+  function fmtAge(secs) {
+    if (!secs || secs <= 0) return '0s';
+    var d = Math.floor(secs / 86400);
+    var h = Math.floor((secs % 86400) / 3600);
+    var m = Math.floor((secs % 3600) / 60);
+    var s = secs % 60;
+    if (d > 0) return d + 'd ' + h + 'h';
+    if (h > 0) return h + 'h ' + m + 'm';
+    if (m > 0) return m + 'm ' + s + 's';
+    return s + 's';
+  }
+
+  function badge(text, tone) {
+    return el('span', { 'class': 'badge badge-' + (tone || 'slate'), text: text });
+  }
+
+  function rovTone(rov) {
+    if (rov === 'valid') return 'emerald';
+    if (rov === 'invalid') return 'rose';
+    if (rov === 'unknown') return 'amber';
+    return 'slate';
+  }
+
+  function apiFetch(url, opts) {
+    return fetch(url, opts || {}).then(function(res) {
+      return res.text().then(function(text) {
+        var data = null;
+        try { data = JSON.parse(text); } catch (_) { data = { message: text }; }
+        if (!res.ok) {
+          var err = new Error((data && data.message) ? data.message : ('HTTP ' + res.status));
+          err.status = res.status;
+          err.data = data;
+          throw err;
+        }
+        return data;
+      });
+    });
+  }
+
+  function applyTheme(theme) {
+    document.documentElement.setAttribute('data-theme', theme);
+    try { localStorage.setItem(THEME_KEY, theme); } catch (_) {}
+  }
+
+  function initTheme(defaultTheme) {
+    var saved = null;
+    try { saved = localStorage.getItem(THEME_KEY); } catch (_) {}
+    applyTheme(saved || defaultTheme || 'dark');
+  }
+
+  function commonDirectives() {
+    var chosen = state.devices.filter(function(d) { return state.selectedLocations.indexOf(d.id) !== -1; });
+    if (chosen.length === 0) return [];
+    var first = chosen[0].directives || [];
+    return first.filter(function(dir) {
+      return chosen.every(function(dev) {
+        return (dev.directives || []).some(function(other) { return other.id === dir.id; });
+      });
+    });
+  }
+
+  function activeDirective() {
+    var dirs = commonDirectives();
+    for (var i = 0; i < dirs.length; i++) {
+      if (dirs[i].id === state.queryType) return dirs[i];
+    }
+    return dirs.length > 0 ? dirs[0] : null;
+  }
+
+  function renderLocations() {
+    var grid = byId('locations-grid');
+    clear(grid);
+    state.devices.forEach(function(dev) {
+      var isSel = state.selectedLocations.indexOf(dev.id) !== -1;
+      var badges = [];
+      if (dev.vrf) badges.push(badge('VRF ' + dev.vrf, 'violet'));
+      if (dev.bgp_source === 'bmp' || (dev.bgp_source === 'auto' && dev.bmp_synced)) {
+        badges.push(badge('BMP RIB', 'emerald'));
+      }
+      if (dev.platform === 'arista_eos') {
+        badges.push(badge('Arista EOS', 'blue'));
+      }
+      if (dev.group) badges.push(badge(dev.group, 'slate'));
+
+      var card = el('button', {
+        type: 'button',
+        'class': 'loc-card' + (isSel ? ' selected' : ''),
+        'aria-pressed': isSel ? 'true' : 'false',
+        onClick: function() {
+          var idx = state.selectedLocations.indexOf(dev.id);
+          if (idx === -1) state.selectedLocations.push(dev.id);
+          else state.selectedLocations.splice(idx, 1);
+          renderLocations();
+          renderQueryTypes();
+        }
+      }, [
+        el('div', { 'class': 'loc-top' }, [
+          el('span', { 'class': 'loc-name', text: dev.name }),
+          el('span', { 'class': 'loc-check', text: isSel ? '✓' : '' })
+        ]),
+        dev.description ? el('div', { 'class': 'loc-desc', text: dev.description }) : null,
+        el('div', { 'class': 'loc-badges' }, badges)
+      ]);
+      grid.appendChild(card);
+    });
+  }
+
+  function renderQueryTypes() {
+    var container = byId('query-types');
+    clear(container);
+    var dirs = commonDirectives();
+    if (dirs.length === 0) {
+      byId('query-help').textContent = state.selectedLocations.length === 0
+        ? 'Select one or more locations above'
+        : 'Selected locations have no common query types';
+      byId('submit-btn').disabled = true;
+      return;
+    }
+    byId('submit-btn').disabled = false;
+    var found = dirs.some(function(d) { return d.id === state.queryType; });
+    if (!found) state.queryType = dirs[0].id;
+
+    dirs.forEach(function(dir) {
+      var btn = el('button', {
+        type: 'button',
+        'class': 'qtype-btn' + (dir.id === state.queryType ? ' active' : ''),
+        text: dir.name,
+        onClick: function() {
+          state.queryType = dir.id;
+          renderQueryTypes();
+          renderDemoPresets();
+        }
+      });
+      container.appendChild(btn);
+    });
+
+    var cur = activeDirective();
+    if (cur) {
+      byId('query-help').textContent = cur.description || '';
+      var textWrap = byId('target-text-wrap');
+      var sel = byId('target-select');
+      if (cur.field_kind === 'select') {
+        textWrap.classList.add('hidden');
+        sel.classList.remove('hidden');
+        clear(sel);
+        (cur.options || []).forEach(function(opt) {
+          sel.appendChild(el('option', { value: opt.value, text: opt.name + (opt.description ? ' — ' + opt.description : '') }));
+        });
+      } else {
+        sel.classList.add('hidden');
+        textWrap.classList.remove('hidden');
+        byId('target-input').placeholder = cur.description || 'Enter target';
+      }
+    }
+  }
+
+  function renderDemoPresets() {
+    var row = byId('demo-presets');
+    clear(row);
+    if (!state.info || !state.info.demo_mode) {
+      row.classList.add('hidden');
+      return;
+    }
+    var cur = activeDirective();
+    if (!cur || cur.field_kind === 'select') {
+      row.classList.add('hidden');
+      return;
+    }
+    var samples = [];
+    if (cur.id === 'bgp_route') {
+      samples = [
+        { label: '1.1.1.1 (Valid + ASPA)', val: '1.1.1.1' },
+        { label: '2606:4700:4700::1111 (IPv6)', val: '2606:4700:4700::1111' },
+        { label: '198.51.100.0/24 (RPKI Invalid)', val: '198.51.100.0/24' },
+        { label: '203.0.113.0/24 (ASPA Leak)', val: '203.0.113.0/24' }
+      ];
+    } else if (cur.id === 'bgp_community') {
+      samples = [
+        { label: '65000:200 (IXP)', val: '65000:200' },
+        { label: '65000:100 (Transit)', val: '65000:100' },
+        { label: '65535:0 (GRACEFUL_SHUTDOWN)', val: '65535:0' }
+      ];
+    } else if (cur.id === 'bgp_aspath') {
+      samples = [
+        { label: '_13335$ (Cloudflare)', val: '_13335$' },
+        { label: '_3356_', val: '_3356_' }
+      ];
+    } else if (cur.id === 'ping' || cur.id === 'traceroute') {
+      samples = [
+        { label: '1.1.1.1', val: '1.1.1.1' },
+        { label: '8.8.8.8', val: '8.8.8.8' }
+      ];
+    }
+    if (samples.length === 0) {
+      row.classList.add('hidden');
+      return;
+    }
+    row.classList.remove('hidden');
+    row.appendChild(el('span', { 'class': 'preset-label', text: 'Try:' }));
+    samples.forEach(function(s) {
+      row.appendChild(el('button', {
+        type: 'button',
+        'class': 'chip-btn',
+        text: s.label,
+        onClick: function() {
+          byId('target-input').value = s.val;
+          runQueries(false);
+        }
+      }));
+    });
+  }
+
+  function looksLikeHostname(v) {
+    return /^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+$/.test(v) && !/^\d+\.\d+\.\d+\.\d+$/.test(v);
+  }
+
+  function updateDnsButton() {
+    var val = byId('target-input').value.trim();
+    var btn = byId('dns-btn');
+    if (state.info && state.info.dns_enabled && looksLikeHostname(val)) {
+      btn.classList.remove('hidden');
+    } else {
+      btn.classList.add('hidden');
+    }
+  }
+
+  function renderStatusPills() {
+    if (!state.status) return;
+    var bmp = state.status.bmp;
+    var rpki = state.status.rpki;
+    var bmpDot = byId('bmp-dot');
+    var rpkiDot = byId('rpki-dot');
+
+    if (bmp && bmp.enabled) {
+      bmpDot.className = 'dot ' + (bmp.total_routes > 0 ? 'dot-ok' : 'dot-warn');
+      byId('bmp-label').textContent = 'BMP ' + bmp.total_routes + ' routes';
+    } else {
+      bmpDot.className = 'dot dot-muted';
+      byId('bmp-label').textContent = 'BMP off';
+    }
+    if (rpki && rpki.enabled) {
+      rpkiDot.className = 'dot ' + (rpki.synced ? 'dot-ok' : 'dot-warn');
+      byId('rpki-label').textContent = 'RPKI ' + rpki.vrp_count + ' VRPs · ' + rpki.aspa_count + ' ASPA';
+    } else {
+      rpkiDot.className = 'dot dot-muted';
+      byId('rpki-label').textContent = 'RPKI off';
+    }
+  }
+
+  function openModal(title, contentNode) {
+    byId('modal-title').textContent = title;
+    var body = byId('modal-body');
+    clear(body);
+    body.appendChild(contentNode);
+    byId('modal-backdrop').classList.remove('hidden');
+  }
+
+  function closeModal() { byId('modal-backdrop').classList.add('hidden'); }
+
+  function showStatusModal() {
+    var wrap = el('div', { style: 'display:flex;flex-direction:column;gap:0.9rem;' });
+    var bmp = state.status ? state.status.bmp : null;
+    var rpki = state.status ? state.status.rpki : null;
+
+    var rpkiCard = el('div', { 'class': 'kpi-card' }, [
+      el('div', { 'class': 'kpi-label', text: 'RPKI-RTR Cache (RFC 6810/8210)' }),
+      el('div', { 'class': 'kpi-val', text: rpki && rpki.enabled ? (rpki.vrp_count + ' VRPs · ' + rpki.aspa_count + ' ASPA') : 'Disabled' }),
+      el('div', { 'class': 'loc-desc', text: rpki && rpki.synced ? 'Synced · Serial ' + rpki.serial : 'Not synced' })
+    ]);
+    wrap.appendChild(rpkiCard);
+
+    if (bmp && bmp.routers && bmp.routers.length > 0) {
+      var tbl = el('table', { 'class': 'data-table' }, [
+        el('thead', null, el('tr', null, [
+          el('th', { text: 'Router' }),
+          el('th', { text: 'SysName' }),
+          el('th', { text: 'Prefixes' }),
+          el('th', { text: 'Paths' })
+        ])),
+        el('tbody', null, bmp.routers.map(function(r) {
+          return el('tr', null, [
+            el('td', { 'class': 'mono', text: r.router_id }),
+            el('td', { 'class': 'mono', text: r.sys_name || '-' }),
+            el('td', { 'class': 'mono', text: String(r.prefix_count) }),
+            el('td', { 'class': 'mono', text: String(r.route_count) })
+          ]);
+        }))
+      ]);
+      wrap.appendChild(el('div', { 'class': 'table-scroll' }, tbl));
+    } else {
+      wrap.appendChild(el('div', { 'class': 'loc-desc', text: 'No BMP v3 routers currently connected.' }));
+    }
+    openModal('Live Control-Plane Telemetry (BMP v3 & RPKI-RTR)', wrap);
+  }
+
+  function loadHistory() {
+    try { return JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]'); } catch (_) { return []; }
+  }
+
+  function saveHistoryEntry(entry) {
+    try {
+      var list = loadHistory().filter(function(h) {
+        return !(h.query_type === entry.query_type && h.target === entry.target && h.locations.join(',') === entry.locations.join(','));
+      });
+      list.unshift(entry);
+      localStorage.setItem(HISTORY_KEY, JSON.stringify(list.slice(0, 25)));
+    } catch (_) {}
+  }
+
+  function loadShares() {
+    try { return JSON.parse(localStorage.getItem(SHARES_KEY) || '[]'); } catch (_) { return []; }
+  }
+
+  function saveShareRecord(rec) {
+    try {
+      var list = loadShares();
+      list.unshift(rec);
+      localStorage.setItem(SHARES_KEY, JSON.stringify(list.slice(0, 25)));
+    } catch (_) {}
+  }
+
+  function showHistoryModal() {
+    var wrap = el('div', { style: 'display:flex;flex-direction:column;gap:1rem;' });
+    var hist = loadHistory();
+    var shares = loadShares();
+
+    wrap.appendChild(el('div', { 'class': 'section-label', text: 'Recent Queries (This Browser)' }));
+    if (hist.length === 0) {
+      wrap.appendChild(el('div', { 'class': 'loc-desc', text: 'No queries recorded yet.' }));
+    } else {
+      var listEl = el('div', { style: 'display:flex;flex-direction:column;gap:0.45rem;' });
+      hist.forEach(function(h) {
+        listEl.appendChild(el('div', { 'class': 'kpi-card', style: 'display:flex;align-items:center;justify-content:space-between;gap:0.6rem;' }, [
+          el('div', null, [
+            el('div', { 'class': 'mono', style: 'font-weight:650;font-size:0.86rem;', text: h.query_type + ' · ' + h.target }),
+            el('div', { 'class': 'loc-desc', text: h.locations.join(', ') })
+          ]),
+          el('button', {
+            type: 'button',
+            'class': 'action-btn',
+            text: 'Run again',
+            onClick: function() {
+              state.selectedLocations = h.locations.slice();
+              state.queryType = h.query_type;
+              byId('target-input').value = h.target;
+              renderLocations();
+              renderQueryTypes();
+              closeModal();
+              runQueries(false);
+            }
+          })
+        ]));
+      });
+      wrap.appendChild(listEl);
+    }
+
+    if (shares.length > 0) {
+      wrap.appendChild(el('div', { 'class': 'section-label', text: 'Links You Shared' }));
+      var sList = el('div', { style: 'display:flex;flex-direction:column;gap:0.45rem;' });
+      shares.forEach(function(s) {
+        var url = window.location.origin + '/?share=' + encodeURIComponent(s.id);
+        sList.appendChild(el('div', { 'class': 'kpi-card', style: 'display:flex;align-items:center;justify-content:space-between;gap:0.6rem;' }, [
+          el('div', null, [
+            el('a', { href: url, 'class': 'mono', style: 'color:var(--blue);font-size:0.83rem;', text: s.location + ' · ' + s.target }),
+            el('div', { 'class': 'loc-desc', text: 'Expires ' + new Date(s.expires_unix * 1000).toLocaleString() })
+          ]),
+          el('button', {
+            type: 'button',
+            'class': 'action-btn',
+            text: 'Copy URL',
+            onClick: function() {
+              navigator.clipboard.writeText(url).then(function() { toast('Share link copied'); });
+            }
+          })
+        ]));
+      });
+      wrap.appendChild(sList);
+    }
+
+    openModal('Query History & Shared Links', wrap);
+  }
+
+  function formatBgpAsText(res) {
+    var b = res.bgp;
+    var lines = ['Location: ' + res.location_name + ' (VRF: ' + b.vrf + ', Source: ' + res.data_source + ')'];
+    lines.push('Target:   ' + res.target);
+    lines.push('');
+    (b.routes || []).forEach(function(r) {
+      var mark = r.active ? '*>' : '  ';
+      lines.push(mark + ' ' + r.prefix + ' via ' + r.next_hop + '  LP=' + r.local_pref + ' MED=' + r.med + ' ROV=' + r.rov.toUpperCase() + ' ASPA=' + r.aspa.toUpperCase() + '  AS=' + (r.as_path_display || 'local'));
+      var comms = (r.communities || []).map(function(c) { return c.raw + (c.label ? '(' + c.label + ')' : ''); });
+      if (comms.length) lines.push('     Communities: ' + comms.join(' '));
+      var ext = (r.ext_communities || []).map(function(c) { return c.raw; });
+      if (ext.length) lines.push('     Ext-Communities: ' + ext.join(' '));
+    });
+    return lines.join('\n');
+  }
+
+  function renderAsPathGraph(graph) {
+    var nodes = (graph && graph.nodes) ? graph.nodes : [];
+    var edges = (graph && graph.edges) ? graph.edges : [];
+    if (nodes.length === 0) {
+      return el('div', { 'class': 'empty-state', text: 'No AS path hops to visualize.' });
+    }
+    var maxLayer = 0;
+    var maxRow = 0;
+    nodes.forEach(function(n) {
+      if (n.layer > maxLayer) maxLayer = n.layer;
+      if (n.row > maxRow) maxRow = n.row;
+    });
+    var colW = 190;
+    var rowH = 74;
+    var padX = 48;
+    var padY = 44;
+    var nodeW = 132;
+    var nodeH = 44;
+    var width = Math.max(580, (maxLayer + 1) * colW + padX * 2);
+    var height = Math.max(150, (maxRow + 1) * rowH + padY * 2);
+
+    var posByAsn = {};
+    nodes.forEach(function(n) {
+      posByAsn[n.asn] = {
+        x: padX + n.layer * colW,
+        y: padY + n.row * rowH,
+        node: n
+      };
+    });
+
+    var inspector = el('span', { 'class': 'graph-inspector', text: 'Hover or click an AS node to inspect' });
+    var svg = svgEl('svg', { 'class': 'graph-svg', viewBox: '0 0 ' + width + ' ' + height });
+
+    // Edges (smooth horizontal cubic Beziers)
+    edges.forEach(function(e) {
+      var a = posByAsn[e.from_asn];
+      var b = posByAsn[e.to_asn];
+      if (!a || !b) return;
+      var x1 = a.x + nodeW;
+      var y1 = a.y + nodeH / 2;
+      var x2 = b.x;
+      var y2 = b.y + nodeH / 2;
+      var cx = (x1 + x2) / 2;
+      var d = 'M ' + x1 + ' ' + y1 + ' C ' + cx + ' ' + y1 + ', ' + cx + ' ' + y2 + ', ' + x2 + ' ' + y2;
+      svg.appendChild(svgEl('path', {
+        d: d,
+        fill: 'none',
+        stroke: e.active_path ? '#e11d48' : 'rgba(148,163,184,0.38)',
+        'stroke-width': e.active_path ? '2.6' : '1.6',
+        'stroke-dasharray': e.active_path ? '' : '5 4'
+      }));
+    });
+
+    // Nodes
+    nodes.forEach(function(n) {
+      var p = posByAsn[n.asn];
+      var stroke = n.role === 'local' ? '#38bdf8' : (n.role === 'origin' ? '#10b981' : (n.active_path ? '#e11d48' : 'rgba(148,163,184,0.45)'));
+      var fill = n.active_path ? 'rgba(225,29,72,0.12)' : 'rgba(15,23,42,0.65)';
+      if (n.role === 'origin') fill = 'rgba(16,185,129,0.14)';
+      if (n.role === 'local') fill = 'rgba(56,189,248,0.14)';
+
+      var g = svgEl('g', { style: 'cursor:pointer;' }, [
+        svgEl('rect', {
+          x: p.x,
+          y: p.y,
+          width: nodeW,
+          height: nodeH,
+          rx: 10,
+          fill: fill,
+          stroke: stroke,
+          'stroke-width': n.active_path ? '2' : '1.3'
+        }),
+        svgEl('text', {
+          x: p.x + nodeW / 2,
+          y: p.y + (n.org ? 19 : 26),
+          'text-anchor': 'middle',
+          fill: 'currentColor',
+          'font-family': 'var(--mono)',
+          'font-size': '12.5',
+          'font-weight': '700'
+        }, n.label),
+        n.org ? svgEl('text', {
+          x: p.x + nodeW / 2,
+          y: p.y + 34,
+          'text-anchor': 'middle',
+          fill: '#94a3b8',
+          'font-family': 'var(--sans)',
+          'font-size': '9.8'
+        }, n.org.length > 18 ? n.org.slice(0, 17) + '…' : n.org) : null
+      ]);
+      var showInfo = function() {
+        inspector.textContent = n.label + (n.org ? ' · ' + n.org : '') + ' [' + n.role + (n.active_path ? ', best path' : '') + ']';
+      };
+      g.addEventListener('mouseenter', showInfo);
+      g.addEventListener('click', showInfo);
+      svg.appendChild(g);
+    });
+
+    return el('div', { 'class': 'graph-wrap' }, [
+      svg,
+      el('div', { 'class': 'graph-legend' }, [
+        el('div', { style: 'display:flex;gap:0.45rem;flex-wrap:wrap;' }, [
+          badge('Local AS', 'blue'),
+          badge('Best Path', 'rose'),
+          badge('Origin AS', 'emerald')
+        ]),
+        inspector
+      ])
+    ]);
+  }
+
+  function renderBgpBody(res) {
+    var table = res.bgp;
+    var routes = (table && table.routes) ? table.routes : [];
+    var container = el('div');
+    if (routes.length === 0) {
+      container.appendChild(el('div', { 'class': 'empty-state', text: 'No matching BGP routes found in VRF ' + (table ? table.vrf : res.vrf) + '.' }));
+      return container;
+    }
+
+    var activeTab = 'table';
+    var filterText = '';
+    var contentSlot = el('div');
+
+    function redrawContent() {
+      clear(contentSlot);
+      if (activeTab === 'graph') {
+        contentSlot.appendChild(renderAsPathGraph(table.graph));
+        return;
+      }
+      if (activeTab === 'raw') {
+        contentSlot.appendChild(el('pre', { 'class': 'raw-box', text: formatBgpAsText(res) }));
+        return;
+      }
+      var q = filterText.toLowerCase();
+      var shown = routes.filter(function(r) {
+        if (!q) return true;
+        var hay = (r.prefix + ' ' + r.next_hop + ' ' + r.as_path_display + ' ' + r.rov + ' ' + r.aspa + ' ' +
+          (r.communities || []).map(function(c) { return c.raw + ' ' + c.label; }).join(' ')).toLowerCase();
+        return hay.indexOf(q) !== -1;
+      });
+      var hasExt = shown.some(function(r) { return r.ext_communities && r.ext_communities.length > 0; });
+      var hdrs = ['State', 'Prefix', 'RPKI / ASPA', 'AS Path', 'Next Hop', 'LP / MED', 'Communities'];
+      if (hasExt) hdrs.push('Ext Communities');
+      hdrs.push('Age');
+
+      var tbody = el('tbody', null, shown.map(function(r) {
+        var rowCls = r.rov === 'invalid' ? 'invalid-row' : (r.active ? 'best-row' : '');
+        var commBadges = (r.communities || []).map(function(c) {
+          return badge(c.label ? (c.raw + ' · ' + c.label) : c.raw, c.color || 'slate');
+        });
+        var cells = [
+          el('td', null, r.active ? badge('BEST', 'emerald') : badge('ALT', 'slate')),
+          el('td', { 'class': 'mono', style: 'font-weight:650;', text: r.prefix }),
+          el('td', null, el('div', { style: 'display:flex;gap:0.28rem;flex-wrap:wrap;' }, [
+            badge('ROV ' + r.rov.toUpperCase(), rovTone(r.rov)),
+            r.aspa && r.aspa !== 'unverified' ? badge('ASPA ' + r.aspa.toUpperCase(), rovTone(r.aspa)) : null
+          ])),
+          el('td', { 'class': 'mono', text: r.as_path_display || '(local / iBGP)' }),
+          el('td', { 'class': 'mono', text: r.next_hop || '-' }),
+          el('td', { 'class': 'mono', text: r.local_pref + ' / ' + r.med }),
+          el('td', null, commBadges.length ? el('div', { 'class': 'comm-wrap' }, commBadges) : el('span', { 'class': 'loc-desc', text: '-' }))
+        ];
+        if (hasExt) {
+          var extBadges = (r.ext_communities || []).map(function(c) { return badge(c.raw, 'indigo'); });
+          cells.push(el('td', null, extBadges.length ? el('div', { 'class': 'comm-wrap' }, extBadges) : el('span', { 'class': 'loc-desc', text: '-' })));
+        }
+        cells.push(el('td', { 'class': 'mono', text: fmtAge(r.age_secs) }));
+        return el('tr', { 'class': rowCls }, cells);
+      }));
+
+      var tbl = el('table', { 'class': 'data-table' }, [
+        el('thead', null, el('tr', null, hdrs.map(function(h) { return el('th', { text: h }); }))),
+        tbody
+      ]);
+      contentSlot.appendChild(el('div', { 'class': 'table-scroll' }, tbl));
+    }
+
+    var tabBar = el('div', { 'class': 'subtabs' }, [
+      el('div', { 'class': 'subtab-group' }, [
+        el('button', { type: 'button', 'class': 'subtab-btn active', text: 'Route Table (' + routes.length + ')', onClick: function(ev) { activeTab = 'table'; setActive(ev.target); redrawContent(); } }),
+        el('button', { type: 'button', 'class': 'subtab-btn', text: 'AS Path Graph', onClick: function(ev) { activeTab = 'graph'; setActive(ev.target); redrawContent(); } }),
+        el('button', { type: 'button', 'class': 'subtab-btn', text: 'Raw View', onClick: function(ev) { activeTab = 'raw'; setActive(ev.target); redrawContent(); } })
+      ]),
+      el('input', {
+        type: 'text',
+        'class': 'table-filter',
+        placeholder: 'Filter prefix, ASN, community, RPKI…',
+        onInput: function(ev) { filterText = ev.target.value; if (activeTab === 'table') redrawContent(); }
+      })
+    ]);
+
+    function setActive(btn) {
+      var siblings = btn.parentNode.querySelectorAll('.subtab-btn');
+      for (var i = 0; i < siblings.length; i++) siblings[i].classList.remove('active');
+      btn.classList.add('active');
+    }
+
+    container.appendChild(tabBar);
+    container.appendChild(contentSlot);
+    redrawContent();
+    return container;
+  }
+
+  function renderTracerouteBody(res) {
+    var tr = res.traceroute;
+    var hops = (tr && tr.hops) ? tr.hops : [];
+    var container = el('div');
+    var showRaw = false;
+    var slot = el('div');
+
+    var maxAvg = 1;
+    hops.forEach(function(h) { if (h.avg_ms_x100 && h.avg_ms_x100 > maxAvg) maxAvg = h.avg_ms_x100; });
+
+    function redraw() {
+      clear(slot);
+      if (showRaw || hops.length === 0) {
+        slot.appendChild(el('pre', { 'class': 'raw-box', text: tr.raw_text || 'No output' }));
+        return;
+      }
+      var tbl = el('table', { 'class': 'data-table' }, [
+        el('thead', null, el('tr', null, [
+          el('th', { text: 'Hop' }),
+          el('th', { text: 'Host / Responder' }),
+          el('th', { text: 'MPLS' }),
+          el('th', { text: 'Loss' }),
+          el('th', { text: 'Min' }),
+          el('th', { text: 'Avg' }),
+          el('th', { text: 'Max' }),
+          el('th', { text: 'Latency' })
+        ])),
+        el('tbody', null, hops.map(function(h) {
+          var lossPct = (h.loss_pct_x10 / 10).toFixed(1) + '%';
+          var lossTone = h.loss_pct_x10 === 0 ? 'emerald' : (h.loss_pct_x10 >= 500 ? 'rose' : 'amber');
+          var avgMs = h.avg_ms_x100;
+          var pct = avgMs ? Math.max(6, Math.min(100, Math.round((avgMs / maxAvg) * 100))) : 0;
+          var barColor = !avgMs ? 'transparent' : (avgMs < 5000 ? 'var(--emerald)' : (avgMs < 15000 ? 'var(--amber)' : 'var(--rose)'));
+          var bar = el('span', { 'class': 'rtt-bar-track' }, [
+            el('span', { 'class': 'rtt-bar-fill', style: 'width:' + pct + '%;background:' + barColor + ';' })
+          ]);
+          var hostLabel = h.hostname ? (h.hostname + ' (' + h.responder + ')') : (h.responder || '* * *');
+          return el('tr', null, [
+            el('td', { 'class': 'mono', text: String(h.hop) }),
+            el('td', { 'class': 'mono', text: hostLabel }),
+            el('td', null, (h.mpls_labels && h.mpls_labels.length) ? el('div', { 'class': 'comm-wrap' }, h.mpls_labels.map(function(m) { return badge(m, 'violet'); })) : el('span', { 'class': 'loc-desc', text: '-' })),
+            el('td', null, badge(lossPct, lossTone)),
+            el('td', { 'class': 'mono', text: fmtMs(h.min_ms_x100) }),
+            el('td', { 'class': 'mono', text: fmtMs(h.avg_ms_x100) }),
+            el('td', { 'class': 'mono', text: fmtMs(h.max_ms_x100) }),
+            el('td', null, bar)
+          ]);
+        }))
+      ]);
+      slot.appendChild(el('div', { 'class': 'table-scroll' }, tbl));
+    }
+
+    container.appendChild(el('div', { 'class': 'subtabs' }, [
+      el('div', { 'class': 'subtab-group' }, [
+        el('button', { type: 'button', 'class': 'subtab-btn active', text: 'Structured Hops (' + hops.length + ')', onClick: function(ev) { showRaw = false; toggleSub(ev.target); redraw(); } }),
+        el('button', { type: 'button', 'class': 'subtab-btn', text: 'Raw Output', onClick: function(ev) { showRaw = true; toggleSub(ev.target); redraw(); } })
+      ])
+    ]));
+    function toggleSub(btn) {
+      var s = btn.parentNode.querySelectorAll('.subtab-btn');
+      for (var i = 0; i < s.length; i++) s[i].classList.remove('active');
+      btn.classList.add('active');
+    }
+    container.appendChild(slot);
+    redraw();
+    return container;
+  }
+
+  function renderPingBody(res) {
+    var p = res.ping;
+    var loss = (p.loss_pct_x10 / 10).toFixed(1) + '%';
+    return el('div', null, [
+      el('div', { 'class': 'kpi-grid' }, [
+        el('div', { 'class': 'kpi-card' }, [el('div', { 'class': 'kpi-label', text: 'Sent / Recv' }), el('div', { 'class': 'kpi-val', text: p.transmitted + ' / ' + p.received })]),
+        el('div', { 'class': 'kpi-card' }, [el('div', { 'class': 'kpi-label', text: 'Packet Loss' }), el('div', { 'class': 'kpi-val', text: loss })]),
+        el('div', { 'class': 'kpi-card' }, [el('div', { 'class': 'kpi-label', text: 'Min RTT' }), el('div', { 'class': 'kpi-val', text: fmtMs(p.min_ms_x100) })]),
+        el('div', { 'class': 'kpi-card' }, [el('div', { 'class': 'kpi-label', text: 'Avg RTT' }), el('div', { 'class': 'kpi-val', text: fmtMs(p.avg_ms_x100) })]),
+        el('div', { 'class': 'kpi-card' }, [el('div', { 'class': 'kpi-label', text: 'Max RTT' }), el('div', { 'class': 'kpi-val', text: fmtMs(p.max_ms_x100) })])
+      ]),
+      el('pre', { 'class': 'raw-box', text: p.raw_text || '' })
+    ]);
+  }
+
+  function renderResultCard(entry) {
+    if (entry.loading) {
+      return el('article', { 'class': 'result-card' }, [
+        el('div', { 'class': 'result-head' }, [
+          el('div', { 'class': 'result-title-group' }, [
+            el('span', { 'class': 'spinner' }),
+            el('span', { 'class': 'result-loc', text: entry.location_name }),
+            el('span', { 'class': 'result-target', text: 'Running ' + entry.query_type + ' for ' + entry.target + '…' })
+          ])
+        ])
+      ]);
+    }
+    if (entry.error) {
+      return el('article', { 'class': 'result-card' }, [
+        el('div', { 'class': 'result-head' }, [
+          el('div', { 'class': 'result-title-group' }, [
+            el('span', { 'class': 'result-loc', text: entry.location_name }),
+            badge('ERROR', 'rose')
+          ])
+        ]),
+        el('div', { 'class': 'result-body' }, [
+          el('div', { 'class': 'form-error', style: 'margin-top:0;', text: entry.error })
+        ])
+      ]);
+    }
+
+    var res = entry.data;
+    var srcLabel = (res.data_source === 'bmp_rib' ? 'BMP RIB' : 'Arista CLI') + ' · ' + res.runtime_ms + 'ms';
+    var actions = [];
+    if (state.info && state.info.refresh_enabled && !state.shareView) {
+      actions.push(el('button', {
+        type: 'button',
+        'class': 'action-btn',
+        text: 'Refresh',
+        onClick: function() { runSingleLocation(res.location_id, res.location_name, res.query_type, res.target, true, entry); }
+      }));
+    }
+    actions.push(el('button', {
+      type: 'button',
+      'class': 'action-btn',
+      text: 'Copy Text',
+      onClick: function() {
+        var txt = res.kind === 'bgp' ? formatBgpAsText(res)
+          : res.kind === 'traceroute' ? (res.traceroute.raw_text || '')
+          : res.kind === 'ping' ? (res.ping.raw_text || '')
+          : (res.text || '');
+        navigator.clipboard.writeText(txt).then(function() { toast('Result copied to clipboard'); });
+      }
+    }));
+    actions.push(el('button', {
+      type: 'button',
+      'class': 'action-btn',
+      text: 'Copy Link',
+      onClick: function() {
+        var u = window.location.origin + '/?loc=' + encodeURIComponent(res.location_id) + '&type=' + encodeURIComponent(res.query_type) + '&target=' + encodeURIComponent(res.target);
+        navigator.clipboard.writeText(u).then(function() { toast('Query link copied'); });
+      }
+    }));
+    if (state.info && state.info.share_enabled && res.retain && !state.shareView) {
+      actions.push(el('button', {
+        type: 'button',
+        'class': 'action-btn',
+        text: 'Share Snapshot',
+        onClick: function() {
+          apiFetch('/api/v1/share', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ cache_key: res.cache_key, ttl_secs: state.info.share_default_ttl_secs })
+          }).then(function(created) {
+            var shareUrl = window.location.origin + '/?share=' + encodeURIComponent(created.id);
+            saveShareRecord({
+              id: created.id,
+              delete_token: created.delete_token,
+              expires_unix: created.expires_unix,
+              location: res.location_name,
+              target: res.target
+            });
+            navigator.clipboard.writeText(shareUrl).catch(function() {});
+            toast('Snapshot created & URL copied: ?share=' + created.id);
+          }).catch(function(err) { toast('Share failed: ' + err.message); });
+        }
+      }));
+    }
+
+    var bodyNode = res.kind === 'bgp' ? renderBgpBody(res)
+      : res.kind === 'traceroute' ? renderTracerouteBody(res)
+      : res.kind === 'ping' ? renderPingBody(res)
+      : el('pre', { 'class': 'raw-box', text: res.text || '' });
+
+    return el('article', { 'class': 'result-card' }, [
+      el('div', { 'class': 'result-head' }, [
+        el('div', { 'class': 'result-title-group' }, [
+          el('span', { 'class': 'result-loc', text: res.location_name }),
+          res.vrf && res.vrf !== 'default' ? badge('VRF ' + res.vrf, 'violet') : null,
+          badge(res.query_name, 'blue'),
+          el('span', { 'class': 'result-target', text: res.target }),
+          badge(srcLabel, res.data_source === 'bmp_rib' ? 'emerald' : 'slate'),
+          res.cached ? badge('CACHED · ' + res.cache_expires_in + 's', 'amber') : null
+        ]),
+        el('div', { 'class': 'result-actions' }, actions)
+      ]),
+      el('div', { 'class': 'result-body' }, bodyNode)
+    ]);
+  }
+
+  function renderResults() {
+    var area = byId('results-area');
+    clear(area);
+    state.results.forEach(function(entry) {
+      area.appendChild(renderResultCard(entry));
+    });
+  }
+
+  function runSingleLocation(locId, locName, qtype, target, force, existingEntry) {
+    var entry = existingEntry || { location_id: locId, location_name: locName, query_type: qtype, target: target, loading: true, data: null, error: null };
+    entry.loading = true;
+    entry.error = null;
+    if (!existingEntry) state.results.push(entry);
+    renderResults();
+
+    return apiFetch('/api/v1/query', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ location: locId, query_type: qtype, target: target, force: !!force })
+    }).then(function(data) {
+      entry.loading = false;
+      entry.data = data;
+      renderResults();
+      return data;
+    }).catch(function(err) {
+      entry.loading = false;
+      entry.error = err.message;
+      renderResults();
+    });
+  }
+
+  function runQueries(force) {
+    var errEl = byId('form-error');
+    errEl.classList.add('hidden');
+    var cur = activeDirective();
+    if (!cur) {
+      errEl.textContent = 'Select at least one location.';
+      errEl.classList.remove('hidden');
+      return;
+    }
+    var target = cur.field_kind === 'select' ? byId('target-select').value : byId('target-input').value.trim();
+    if (!target) {
+      errEl.textContent = 'Enter a query target first.';
+      errEl.classList.remove('hidden');
+      return;
+    }
+    state.shareView = null;
+    byId('share-banner').classList.add('hidden');
+    state.results = [];
+
+    var locs = state.devices.filter(function(d) { return state.selectedLocations.indexOf(d.id) !== -1; });
+    if (cur.retain) {
+      saveHistoryEntry({ query_type: cur.id, target: target, locations: locs.map(function(l) { return l.id; }), ts: Date.now() });
+    }
+    locs.forEach(function(dev) {
+      runSingleLocation(dev.id, dev.name, cur.id, target, force, null);
+    });
+  }
+
+  function loadShareSnapshot(shareId) {
+    apiFetch('/api/v1/share/' + encodeURIComponent(shareId)).then(function(sh) {
+      state.shareView = sh;
+      state.results = [{
+        location_id: sh.result.location_id,
+        location_name: sh.result.location_name,
+        query_type: sh.query_type,
+        target: sh.target,
+        loading: false,
+        data: sh.result,
+        error: null
+      }];
+      var banner = byId('share-banner');
+      clear(banner);
+      var myShare = loadShares().filter(function(s) { return s.id === sh.id; })[0] || null;
+      var actions = [
+        el('button', {
+          type: 'button',
+          'class': 'action-btn',
+          text: 'Run Live Again',
+          onClick: function() {
+            state.selectedLocations = [sh.result.location_id];
+            state.queryType = sh.query_type;
+            byId('target-input').value = sh.target;
+            renderLocations();
+            renderQueryTypes();
+            window.history.replaceState({}, '', '/');
+            runQueries(false);
+          }
+        })
+      ];
+      if (myShare && myShare.delete_token) {
+        actions.push(el('button', {
+          type: 'button',
+          'class': 'action-btn',
+          text: 'Delete Snapshot',
+          onClick: function() {
+            apiFetch('/api/v1/share/' + encodeURIComponent(sh.id), {
+              method: 'DELETE',
+              headers: { 'X-Delete-Token': myShare.delete_token }
+            }).then(function() {
+              toast('Shared snapshot deleted');
+              window.location.href = '/';
+            }).catch(function(err) { toast('Delete failed: ' + err.message); });
+          }
+        }));
+      }
+      banner.appendChild(el('div', { 'class': 'share-banner-text', text: 'Viewing immutable shared snapshot (' + sh.id + ') · Captured ' + new Date(sh.created_unix * 1000).toLocaleString() + ' · Expires ' + new Date(sh.expires_unix * 1000).toLocaleString() }));
+      banner.appendChild(el('div', { 'class': 'share-banner-actions' }, actions));
+      banner.classList.remove('hidden');
+      renderResults();
+    }).catch(function(err) {
+      toast('Share snapshot not found or expired: ' + err.message);
+    });
+  }
+
+  function applyUrlParams() {
+    var params = new URLSearchParams(window.location.search);
+    var share = params.get('share');
+    if (share) {
+      loadShareSnapshot(share);
+      return;
+    }
+    var loc = params.get('loc');
+    var qtype = params.get('type');
+    var target = params.get('target');
+    if (loc) {
+      var wanted = loc.split(',').filter(function(id) {
+        return state.devices.some(function(d) { return d.id === id; });
+      });
+      if (wanted.length > 0) state.selectedLocations = wanted;
+    }
+    if (qtype) state.queryType = qtype;
+    renderLocations();
+    renderQueryTypes();
+    renderDemoPresets();
+    if (target) {
+      byId('target-input').value = target;
+      updateDnsButton();
+    }
+  }
+
+  function boot() {
+    byId('theme-btn').addEventListener('click', function() {
+      var cur = document.documentElement.getAttribute('data-theme') || 'dark';
+      applyTheme(cur === 'dark' ? 'light' : 'dark');
+    });
+    byId('status-pill-bmp').addEventListener('click', showStatusModal);
+    byId('status-pill-rpki').addEventListener('click', showStatusModal);
+    byId('history-btn').addEventListener('click', showHistoryModal);
+    byId('modal-close').addEventListener('click', closeModal);
+    byId('modal-backdrop').addEventListener('click', function(ev) { if (ev.target === byId('modal-backdrop')) closeModal(); });
+
+    byId('select-all-btn').addEventListener('click', function() {
+      state.selectedLocations = state.devices.map(function(d) { return d.id; });
+      renderLocations();
+      renderQueryTypes();
+    });
+    byId('clear-locs-btn').addEventListener('click', function() {
+      state.selectedLocations = [];
+      renderLocations();
+      renderQueryTypes();
+    });
+    byId('target-input').addEventListener('input', updateDnsButton);
+    byId('myip-btn').addEventListener('click', function() {
+      apiFetch('/api/v1/myip').then(function(data) {
+        if (data && data.ip) {
+          byId('target-input').value = data.ip;
+          toast('Inserted your IP: ' + data.ip);
+        }
+      }).catch(function(err) { toast('Could not detect IP: ' + err.message); });
+    });
+    byId('dns-btn').addEventListener('click', function() {
+      var host = byId('target-input').value.trim();
+      apiFetch('/api/v1/dns?q=' + encodeURIComponent(host)).then(function(data) {
+        var box = byId('dns-results');
+        clear(box);
+        var ips = (data.ipv4 || []).concat(data.ipv6 || []);
+        if (ips.length === 0) {
+          toast('No public A/AAAA records found for ' + host);
+          box.classList.add('hidden');
+          return;
+        }
+        box.classList.remove('hidden');
+        box.appendChild(el('span', { 'class': 'preset-label', text: 'DNS ' + data.hostname + ':' }));
+        ips.forEach(function(ip) {
+          box.appendChild(el('button', {
+            type: 'button',
+            'class': 'chip-btn',
+            text: ip,
+            onClick: function() {
+              byId('target-input').value = ip;
+              box.classList.add('hidden');
+              updateDnsButton();
+            }
+          }));
+        });
+      }).catch(function(err) { toast('DNS lookup failed: ' + err.message); });
+    });
+    byId('query-form').addEventListener('submit', function(ev) {
+      ev.preventDefault();
+      runQueries(false);
+    });
+
+    Promise.all([
+      apiFetch('/api/v1/info'),
+      apiFetch('/api/v1/devices'),
+      apiFetch('/api/v1/status')
+    ]).then(function(all) {
+      state.info = all[0];
+      state.devices = (all[1] && all[1].devices) ? all[1].devices : [];
+      state.status = all[2];
+
+      initTheme(state.info.default_theme);
+      document.title = state.info.title + ' · ' + state.info.org_name;
+      byId('site-title').textContent = state.info.title;
+      byId('site-asn').textContent = 'AS' + state.info.primary_asn;
+      byId('org-name').textContent = state.info.org_name + ' Looking Glass';
+      byId('site-desc').textContent = state.info.description;
+      if (state.info.demo_mode) byId('demo-badge').classList.remove('hidden');
+
+      var nav = byId('nav-links');
+      clear(nav);
+      (state.info.links || []).forEach(function(l) {
+        nav.appendChild(el('a', { href: l.url, target: '_blank', rel: 'noopener noreferrer', 'class': 'nav-link', text: l.label }));
+      });
+
+      if (state.devices.length > 0) {
+        state.selectedLocations = [state.devices[0].id];
+      }
+      renderStatusPills();
+      applyUrlParams();
+      renderDemoPresets();
+    }).catch(function(err) {
+      toast('Failed to initialize looking glass: ' + err.message);
+    });
+  }
+
+  document.addEventListener('DOMContentLoaded', boot);
+})();
+"

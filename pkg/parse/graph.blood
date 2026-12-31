@@ -1,0 +1,148 @@
+/// Structured AS-path DAG builder for inline SVG route-path visualization (`namespace lg.parse`).
+/// Pure (`caps: []`).
+namespace lg.parse
+
+priv fn find_node_idx(nodes: [lg.core.AsGraphNode], asn: u32) -> Option<u64> {
+    for i in 0..nodes.len() {
+        if nodes[i].asn == asn {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_edge_idx(edges: [lg.core.AsGraphEdge], from_asn: u32, to_asn: u32) -> Option<u64> {
+    for i in 0..edges.len() {
+        if edges[i].from_asn == from_asn && edges[i].to_asn == to_asn {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Builds a layered directed acyclic graph of AS-path hops from `table`, starting at
+/// `table.local_asn` (when non-zero), collapsing consecutive AS-path prepends, tagging
+/// origin/local/transit roles, and computing deterministic `(layer, row)` coordinates.
+pub fn build_as_path_graph(table: lg.core.BgpTable) -> lg.core.AsPathGraph {
+    let nodes: Vec<lg.core.AsGraphNode> = []
+    let edges: Vec<lg.core.AsGraphEdge> = []
+
+    if table.local_asn > 0u32 {
+        nodes.push(lg.core.AsGraphNode {
+            asn: table.local_asn,
+            label: "AS${table.local_asn}",
+            org: "",
+            role: "local",
+            layer: 0u32,
+            row: 0u32,
+            active_path: true,
+        })
+    }
+
+    for r in 0..table.routes.len() {
+        let route: lg.core.BgpRoute = table.routes[r]
+        let chain: Vec<u32> = []
+        if table.local_asn > 0u32 {
+            chain.push(table.local_asn)
+        }
+        // Deduplicate consecutive prepended ASNs so the graph stays crisp.
+        for a in 0..route.as_path.len() {
+            let asn: u32 = route.as_path[a]
+            if asn == 0u32 { continue }
+            if chain.is_empty() || chain[chain.len() - 1u64] != asn {
+                chain.push(asn)
+            }
+        }
+        if chain.is_empty() { continue }
+
+        for idx in 0..chain.len() {
+            let asn: u32 = chain[idx]
+            let is_origin: bool = idx + 1u64 == chain.len() && !route.as_set_origin && (table.local_asn == 0u32 || idx > 0u64 || route.as_path.is_empty())
+            let role: str = if table.local_asn > 0u32 && asn == table.local_asn {
+                "local"
+            } else if is_origin {
+                "origin"
+            } else {
+                "transit"
+            }
+            let depth: u32 = idx.to_u32()
+            match find_node_idx(nodes, asn) {
+                .Some(ni) => {
+                    if route.active {
+                        nodes[ni].active_path = true
+                    }
+                    if is_origin && nodes[ni].role != "local" {
+                        nodes[ni].role = "origin"
+                    }
+                    // Place node at its maximum observed hop depth so edges flow left-to-right.
+                    if depth > nodes[ni].layer && nodes[ni].role != "local" {
+                        nodes[ni].layer = depth
+                    }
+                },
+                .None => {
+                    nodes.push(lg.core.AsGraphNode {
+                        asn,
+                        label: "AS${asn}",
+                        org: "",
+                        role,
+                        layer: depth,
+                        row: 0u32,
+                        active_path: route.active,
+                    })
+                },
+            }
+
+            if idx > 0u64 {
+                let prev: u32 = chain[idx - 1u64]
+                if prev != asn {
+                    match find_edge_idx(edges, prev, asn) {
+                        .Some(ei) => {
+                            edges[ei].count += 1u32
+                            if route.active {
+                                edges[ei].active_path = true
+                            }
+                        },
+                        .None => {
+                            edges.push(lg.core.AsGraphEdge {
+                                from_asn: prev,
+                                to_asn: asn,
+                                active_path: route.active,
+                                count: 1u32,
+                            })
+                        },
+                    }
+                }
+            }
+        }
+    }
+
+    // Assign deterministic vertical row slots within each layer (active nodes on top).
+    let max_layer: u32 = 0u32
+    for i in 0..nodes.len() {
+        if nodes[i].layer > max_layer {
+            max_layer = nodes[i].layer
+        }
+    }
+    for layer in 0u32..max_layer + 1u32 {
+        let row: u32 = 0u32
+        // Active-path nodes first for cleaner straight horizontal primary path.
+        for i in 0..nodes.len() {
+            if nodes[i].layer == layer && nodes[i].active_path {
+                nodes[i].row = row
+                row += 1u32
+            }
+        }
+        for i in 0..nodes.len() {
+            if nodes[i].layer == layer && !nodes[i].active_path {
+                nodes[i].row = row
+                row += 1u32
+            }
+        }
+    }
+
+    lg.core.AsPathGraph {
+        local_asn: table.local_asn,
+        nodes,
+        edges,
+    }
+}

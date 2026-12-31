@@ -1,0 +1,66 @@
+/// In-memory SQLite tests for `lg.store` (cache TTL, renew-on-hit, share snapshot lifecycle,
+/// `retain: false` enforcement, delete-token auth, and JSON encoding).
+namespace lg.store
+
+test "cache ttl, renew-on-hit, and share snapshot lifecycle" {
+    provide { std.sys.Host } {
+        let store: Store = Store.open(":memory:")?
+        defer Store.close(move store)
+
+        let resp: lg.core.QueryResponse = lg.core.QueryResponse {
+            cache_key: "abc123def456",
+            location_id: "syd-edge01",
+            location_name: "Sydney Edge 01",
+            vrf: "INET",
+            query_type: "bgp_route",
+            query_name: "BGP Route",
+            target: "1.1.1.0/24",
+            data_source: "bmp_rib",
+            timestamp_unix: 1000i64,
+            retain: true,
+            payload: .Text { text: "route ok" },
+        }
+        let encoded: str = encode_query_response_json(resp)
+        assert encoded.contains("\"vrf\":\"INET\"")
+        assert encoded.contains("\"data_source\":\"bmp_rib\"")
+
+        store.put_cached(resp, encoded, 1000i64, 120u64)?
+        let hit: Option<CachedQuery> = store.get_cached("abc123def456", 1050i64, false, 120u64)?
+        assert hit.is_some()
+
+        // Expired after 1120.
+        let miss: Option<CachedQuery> = store.get_cached("abc123def456", 1125i64, false, 120u64)?
+        assert miss.is_none()
+
+        // Re-populate and test share create / read / wrong-token delete / valid delete.
+        store.put_cached(resp, encoded, 2000i64, 120u64)?
+        let created: CreatedShare = store.create_share_from_cache(
+            "abc123def456",
+            3600u64,
+            lg.core.ShareConfig {},
+            2010i64,
+        )?
+        assert !created.id.is_empty()
+        assert !created.delete_token.is_empty()
+
+        let loaded: Option<StoredShare> = store.get_share(created.id, 2020i64)?
+        assert loaded.is_some()
+        assert !store.delete_share(created.id, "wrong-token")?
+        assert store.delete_share(created.id, created.delete_token)?
+        assert store.get_share(created.id, 2020i64)?.is_none()
+
+        // Non-retainable query must be rejected for sharing.
+        let no_retain: lg.core.QueryResponse = lg.core.QueryResponse {
+            cache_key: "secret-key",
+            location_id: "syd-edge01",
+            location_name: "Sydney Edge 01",
+            query_type: "custom_priv",
+            query_name: "Private",
+            target: "x",
+            retain: false,
+            payload: .Text { text: "private" },
+        }
+        store.put_cached(no_retain, "{}", 2000i64, 120u64)?
+        assert (try store.create_share_from_cache("secret-key", 3600u64, lg.core.ShareConfig {}, 2010i64)).is_err()
+    }
+}

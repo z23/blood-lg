@@ -1,0 +1,35 @@
+/// Embedded Web UI, REST API, trusted-proxy IPv6 /64 rate limiter, Prometheus `/metrics`,
+/// and non-blocking `http.WorkerPool` query server for `blood-lg` (`namespace lg.web`).
+/// Zero Node/npm build step, zero FFI, zero `std.Unsafe`.
+Package {
+    name: "lg.web"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "lg.core", source: .Path { path: "../core" }, caps: [.Env, .Fs] }
+        Dep { name: "lg.parse", source: .Path { path: "../parse" }, caps: [.Env, .Fs] }
+        Dep { name: "lg.exec", source: .Path { path: "../exec" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler], allow_ffi: true }
+        Dep { name: "lg.enrich", source: .Path { path: "../enrich" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "lg.store", source: .Path { path: "../store" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
+        Dep {
+            name: "net.prefix"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.9.0"
+                path: "pkg/prefix"
+            }
+            caps: []
+        }
+        Dep {
+            name: "net.dns"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.9.0"
+                path: "pkg/dns"
+            }
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

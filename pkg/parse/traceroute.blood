@@ -1,0 +1,345 @@
+/// Arista EOS and standard IPv4/IPv6 traceroute & ping output parsers (`namespace lg.parse`).
+///
+/// Computes per-hop sent/received/loss and min/avg/max/last RTT in fixed-point hundredths of a
+/// millisecond (`ms_x100`), preserves multi-responder probes and MPLS labels, and retains raw text.
+/// Pure (`caps: []`).
+namespace lg.parse
+
+priv fn split_lines(text: str) -> Vec<str> {
+    let b: [u8] = text
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0..b.len() {
+        if b[i] == 0x0au8 {
+            let end: u64 = if i > start && b[i - 1u64] == 0x0du8 { i - 1u64 } else { i }
+            out.push(text[start..end].clone())
+            start = i + 1u64
+        }
+    }
+    if start < b.len() {
+        let end: u64 = if b[b.len() - 1u64] == 0x0du8 { b.len() - 1u64 } else { b.len() }
+        out.push(text[start..end].clone())
+    }
+    out
+}
+
+priv fn split_ws(line: str) -> Vec<str> {
+    let b: [u8] = line
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < b.len() {
+        while i < b.len() && (b[i] == 0x20u8 || b[i] == 0x09u8) { i += 1u64 }
+        let start: u64 = i
+        while i < b.len() && b[i] != 0x20u8 && b[i] != 0x09u8 { i += 1u64 }
+        if i > start { out.push(line[start..i].clone()) }
+    }
+    out
+}
+
+priv fn parse_u32_simple(s: str) -> Option<u32> {
+    let b: [u8] = s
+    if b.is_empty() || b.len() > 9u64 { return .None }
+    let acc: u32 = 0u32
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c < 0x30u8 || c > 0x39u8 { return .None }
+        acc = acc * 10u32 + (c - 0x30u8).to_u32()
+    }
+    .Some(acc)
+}
+
+/// Parses a decimal millisecond string (e.g. `"12.345"`, `"0.8"`, `"4"`) into `ms * 100` (`i64`).
+pub fn parse_ms_x100(raw: str) -> Option<i64> {
+    let s: str = raw.trim()
+    let b: [u8] = s
+    if b.is_empty() { return .None }
+    let whole: i64 = 0i64
+    let frac: i64 = 0i64
+    let frac_digits: u64 = 0u64
+    let seen_dot: bool = false
+    let seen_digit: bool = false
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c == 0x2eu8 && !seen_dot {
+            seen_dot = true
+        } else if c >= 0x30u8 && c <= 0x39u8 {
+            seen_digit = true
+            let d: i64 = (c - 0x30u8).to_i64()
+            if !seen_dot {
+                whole = whole * 10i64 + d
+            } else if frac_digits < 2u64 {
+                frac = frac * 10i64 + d
+                frac_digits += 1u64
+            }
+        } else {
+            return .None
+        }
+    }
+    if !seen_digit { return .None }
+    if frac_digits == 1u64 { frac = frac * 10i64 }
+    .Some(whole * 100i64 + frac)
+}
+
+priv fn strip_parens(tok: str) -> Option<str> {
+    if tok.starts_with("(") && tok.ends_with(")") && tok.len() >= 3u64 {
+        return .Some(tok[1u64..tok.len() - 1u64].clone())
+    }
+    .None
+}
+
+priv fn looks_like_ip(s: str) -> bool {
+    (try std.sys.IpAddr.parse(s)).is_ok()
+}
+
+/// Parses Arista EOS / standard Linux-style traceroute output into structured hops & probe stats.
+pub fn parse_traceroute(target: str, vrf: str, raw_text: str) -> lg.core.TracerouteResult {
+    let lines: Vec<str> = split_lines(raw_text)
+    let resolved_ip: str = ""
+    let hops: Vec<lg.core.TracerouteHop> = []
+
+    for li in 0..lines.len() {
+        let line: str = lines[li].trim()
+        if line.is_empty() { continue }
+        let tokens: Vec<str> = split_ws(line)
+        if tokens.is_empty() { continue }
+
+        // Header line: `traceroute to 1.1.1.1 (1.1.1.1), 30 hops max, ...`
+        if tokens[0] == "traceroute" || tokens[0] == "Tracing" {
+            for ti in 0..tokens.len() {
+                let clean: str = if tokens[ti].ends_with(",") {
+                    tokens[ti][0u64..tokens[ti].len() - 1u64].clone()
+                } else {
+                    tokens[ti].clone()
+                }
+                if strip_parens(clean) is .Some(inner) {
+                    if looks_like_ip(inner) {
+                        resolved_ip = inner
+                    }
+                }
+            }
+            continue
+        }
+
+        // Hop line starts with a hop number (`1..64`), or continuation line for previous hop.
+        let hop_num_opt: Option<u32> = parse_u32_simple(tokens[0])
+        let start_idx: u64 = 0u64
+        let current_idx: u64 = 0u64
+        match hop_num_opt {
+            .Some(hn) if hn >= 1u32 && hn <= 64u32 => {
+                hops.push(lg.core.TracerouteHop { hop: hn })
+                current_idx = hops.len() - 1u64
+                start_idx = 1u64
+            },
+            _ => {
+                if hops.is_empty() { continue }
+                current_idx = hops.len() - 1u64
+                start_idx = 0u64
+            },
+        }
+
+        let cur_host: str = ""
+        let cur_ip: str = ""
+        let cur_mpls: Vec<str> = []
+        let ti: u64 = start_idx
+        while ti < tokens.len() {
+            let tok: str = tokens[ti]
+            if tok == "*" {
+                hops[current_idx].probes.push(lg.core.TracerouteProbe {
+                    responder: cur_ip.clone(),
+                    hostname: cur_host.clone(),
+                    rtt_ms_x100: .None,
+                    timeout: true,
+                    mpls_labels: cur_mpls.clone(),
+                })
+                ti += 1u64
+                continue
+            }
+            // MPLS tag e.g. `[MPLS: Label 24001 Exp 0]`
+            if tok.starts_with("[MPLS:") {
+                let mpls_str: str = tok.clone()
+                ti += 1u64
+                while ti < tokens.len() && !mpls_str.ends_with("]") {
+                    mpls_str.push(" ")
+                    mpls_str.push(tokens[ti])
+                    ti += 1u64
+                }
+                cur_mpls.push(mpls_str.clone())
+                hops[current_idx].mpls_labels.push(mpls_str)
+                continue
+            }
+            // RTT pair: `<num> ms`
+            if ti + 1u64 < tokens.len() && tokens[ti + 1u64] == "ms" {
+                if parse_ms_x100(tok) is .Some(ms_val) {
+                    hops[current_idx].probes.push(lg.core.TracerouteProbe {
+                        responder: cur_ip.clone(),
+                        hostname: cur_host.clone(),
+                        rtt_ms_x100: .Some(ms_val),
+                        timeout: false,
+                        mpls_labels: cur_mpls.clone(),
+                    })
+                    ti += 2u64
+                    continue
+                }
+            }
+            // `(ip)` parenthesized responder IP following a hostname or standalone.
+            if strip_parens(tok) is .Some(inner) && looks_like_ip(inner) {
+                cur_ip = inner.clone()
+                if hops[current_idx].responder.is_empty() {
+                    hops[current_idx].responder = inner
+                }
+                ti += 1u64
+                continue
+            }
+            // Bare IP responder (e.g. `1.1.1.1  2.31 ms` or `1.1.1.1 (1.1.1.1)`).
+            if looks_like_ip(tok) {
+                cur_ip = tok.clone()
+                if hops[current_idx].responder.is_empty() {
+                    hops[current_idx].responder = tok.clone()
+                }
+                ti += 1u64
+                continue
+            }
+            // Hostname followed by `(ip)`
+            if ti + 1u64 < tokens.len() {
+                if strip_parens(tokens[ti + 1u64]) is .Some(next_ip) && looks_like_ip(next_ip) {
+                    cur_host = if tok == next_ip { "" } else { tok.clone() }
+                    cur_ip = next_ip.clone()
+                    if hops[current_idx].responder.is_empty() {
+                        hops[current_idx].responder = next_ip
+                    }
+                    if hops[current_idx].hostname.is_empty() && !cur_host.is_empty() {
+                        hops[current_idx].hostname = cur_host.clone()
+                    }
+                    ti += 2u64
+                    continue
+                }
+            }
+            ti += 1u64
+        }
+    }
+
+    // Aggregate per-hop probe statistics.
+    for i in 0..hops.len() {
+        let sent: u32 = hops[i].probes.len().to_u32()
+        let recv: u32 = 0u32
+        let sum: i64 = 0i64
+        let min_v: Option<i64> = .None
+        let max_v: Option<i64> = .None
+        let last_v: Option<i64> = .None
+        for p in 0..hops[i].probes.len() {
+            if hops[i].probes[p].rtt_ms_x100 is .Some(ms) {
+                recv += 1u32
+                sum += ms
+                last_v = .Some(ms)
+                min_v = match min_v {
+                    .Some(cur) if cur <= ms => .Some(cur),
+                    _ => .Some(ms),
+                }
+                max_v = match max_v {
+                    .Some(cur) if cur >= ms => .Some(cur),
+                    _ => .Some(ms),
+                }
+            }
+        }
+        hops[i].sent = sent
+        hops[i].received = recv
+        hops[i].loss_pct_x10 = if sent == 0u32 {
+            1000u32
+        } else {
+            ((sent - recv) * 1000u32) / sent
+        }
+        hops[i].min_ms_x100 = min_v
+        hops[i].max_ms_x100 = max_v
+        hops[i].last_ms_x100 = last_v
+        hops[i].avg_ms_x100 = if recv > 0u32 { .Some(sum / recv.to_i64()) } else { .None }
+    }
+
+    lg.core.TracerouteResult {
+        target: target.clone(),
+        resolved_ip,
+        vrf: if vrf.is_empty() { "default" } else { vrf.clone() },
+        hops,
+        raw_text: raw_text.clone(),
+    }
+}
+
+/// Parses Arista EOS / iputils `ping` output into packet-loss and RTT summary metrics.
+pub fn parse_ping(target: str, vrf: str, raw_text: str) -> lg.core.PingResult {
+    let lines: Vec<str> = split_lines(raw_text)
+    let transmitted: u32 = 0u32
+    let received: u32 = 0u32
+    let min_v: Option<i64> = .None
+    let avg_v: Option<i64> = .None
+    let max_v: Option<i64> = .None
+
+    for li in 0..lines.len() {
+        let line: str = lines[li].trim()
+        // Example: `5 packets transmitted, 5 received, 0% packet loss, time 42ms`
+        if line.contains("packets transmitted") {
+            let toks: Vec<str> = split_ws(line)
+            if !toks.is_empty() {
+                if parse_u32_simple(toks[0]) is .Some(tx) { transmitted = tx }
+            }
+            for ti in 1u64..toks.len() {
+                if toks[ti].starts_with("received") {
+                    if parse_u32_simple(toks[ti - 1u64]) is .Some(rx) { received = rx }
+                }
+            }
+        }
+        // Example: `rtt min/avg/max/mdev = 1.234/1.500/2.001/0.210 ms`
+        if line.contains("min/avg/max") && line.contains("=") {
+            let eq_pos: u64 = {
+                let b: [u8] = line
+                for i in 0..b.len() {
+                    if b[i] == 0x3du8 { break i }
+                } else {
+                    0u64
+                }
+            }
+            let rhs: str = line[eq_pos + 1u64..line.len()].trim()
+            let toks: Vec<str> = split_ws(rhs)
+            if !toks.is_empty() {
+                let parts: Vec<str> = split_slash(toks[0])
+                if parts.len() >= 3u64 {
+                    min_v = parse_ms_x100(parts[0])
+                    avg_v = parse_ms_x100(parts[1])
+                    max_v = parse_ms_x100(parts[2])
+                }
+            }
+        }
+    }
+
+    let loss_pct_x10: u32 = if transmitted == 0u32 {
+        0u32
+    } else if received >= transmitted {
+        0u32
+    } else {
+        ((transmitted - received) * 1000u32) / transmitted
+    }
+
+    lg.core.PingResult {
+        target: target.clone(),
+        vrf: if vrf.is_empty() { "default" } else { vrf.clone() },
+        transmitted,
+        received,
+        loss_pct_x10,
+        min_ms_x100: min_v,
+        avg_ms_x100: avg_v,
+        max_ms_x100: max_v,
+        raw_text: raw_text.clone(),
+    }
+}
+
+priv fn split_slash(s: str) -> Vec<str> {
+    let b: [u8] = s
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0..b.len() {
+        if b[i] == 0x2fu8 {
+            out.push(s[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    out.push(s[start..b.len()].clone())
+    out
+}

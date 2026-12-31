@@ -1,0 +1,203 @@
+/// Bounded, public-unicast-only DNS A/AAAA resolution, reverse PTR lookup, and ASN organization
+/// labeling (`namespace lg.enrich`).
+///
+/// Strictly refuses private, CGNAT, loopback, link-local, ULA, multicast, documentation, and
+/// reserved addresses so visitors cannot use the looking glass to probe internal networks.
+namespace lg.enrich
+
+/// Resolved public IP addresses for a hostname lookup (`/api/v1/dns`).
+@derive(std.Eq, std.Show)
+pub struct DnsLookupResult {
+    pub hostname: str,
+    pub ipv4: Vec<str> = [],
+    pub ipv6: Vec<str> = [],
+}
+
+priv struct CachedPtr {
+    priv hostname: str,
+    priv expires_unix: i64,
+}
+
+priv struct EnrichState {
+    priv ptr_cache: Map<str, CachedPtr>,
+}
+
+/// Thread-safe enrichment helper with bounded in-memory PTR TTL cache.
+pub struct Enricher {
+    priv config: lg.core.EnrichmentConfig,
+    priv state: std.sync.Mutex<EnrichState>,
+}
+
+pub fn Enricher.new(config: lg.core.EnrichmentConfig) -> Enricher {
+    Enricher {
+        config: config.clone(),
+        state: std.sync.Mutex.new(EnrichState { ptr_cache: Map.new() }),
+    }
+}
+
+/// Releases the enricher's mutex.
+pub fn Enricher.close(move enricher: Enricher) {
+    let Enricher { state, .. } = move enricher
+    let _ = std.sync.Mutex.into_inner<EnrichState>(move state)
+}
+
+/// Filters a raw list of resolved IP strings down to unique, publicly routable unicast IPv4/IPv6.
+pub fn filter_public_addrs(hostname: str, raw_addrs: [str]) -> DnsLookupResult {
+    let ipv4: Vec<str> = []
+    let ipv6: Vec<str> = []
+    for i in 0..raw_addrs.len() {
+        let ip_s: str = raw_addrs[i].trim()
+        if !lg.core.is_public_unicast_str(ip_s) {
+            continue
+        }
+        match try std.sys.IpAddr.parse(ip_s) {
+            .Ok(.V4(_)) => {
+                let dup: bool = for j in 0..ipv4.len() { if ipv4[j] == ip_s { break true } } else { false }
+                if !dup { ipv4.push(ip_s) }
+            },
+            .Ok(.V6(_)) => {
+                let dup: bool = for j in 0..ipv6.len() { if ipv6[j] == ip_s { break true } } else { false }
+                if !dup { ipv6.push(ip_s) }
+            },
+            .Err(_) => (),
+        }
+    }
+    DnsLookupResult { hostname: hostname.clone(), ipv4, ipv6 }
+}
+
+/// Resolves `hostname` via `std.sys.Dns.resolve` and returns ONLY publicly routable unicast
+/// IPv4 and IPv6 addresses.
+pub fn resolve_hostname_public(
+    hostname: str,
+) -> DnsLookupResult needs { std.sys.Dns } fails { lg.core.Error } {
+    let valid_host: str = lg.core.validate_hostname(hostname)?
+    let raw_addrs: Vec<str> = std.sys.Dns.resolve(valid_host) catch {
+        _ => fail .Io { detail: "DNS resolution failed" }
+    }
+    filter_public_addrs(valid_host, raw_addrs.view_of())
+}
+
+/// Returns a human-readable organization label for common global transit/cloud/DNS/demo ASNs
+/// (zero network I/O; instant UI tooltips for AS-path graphs).
+pub fn well_known_asn_org(asn: u32) -> str {
+    match asn {
+        174u32 => "Cogent Communications",
+        1299u32 => "Arelion (Twelve99)",
+        2914u32 => "NTT Global IP Network",
+        3257u32 => "GTT Communications",
+        3356u32 => "Lumen / Level 3",
+        4637u32 => "Telstra Global",
+        6453u32 => "TATA Communications",
+        6762u32 => "Telecom Italia Sparkle",
+        6939u32 => "Hurricane Electric",
+        7018u32 => "AT&T Services",
+        7474u32 => "Singtel Optus",
+        7545u32 => "TPG Telecom",
+        9498u32 => "Bharti Airtel",
+        13335u32 => "Cloudflare, Inc.",
+        15169u32 => "Google LLC",
+        16509u32 => "Amazon.com (AWS)",
+        19281u32 => "Quad9 DNS",
+        20940u32 => "Akamai Technologies",
+        32934u32 => "Meta Platforms",
+        36692u32 => "Cisco OpenDNS",
+        54113u32 => "Fastly, Inc.",
+        65000u32 => "Local Backbone (AS65000)",
+        65100u32 => "IXP Peering Fabric",
+        65200u32 => "Regional Transit",
+        65300u32 => "Customer Edge",
+        65999u32 => "Unverified Origin (Hijack Demo)",
+        _ => "",
+    }
+}
+
+/// Annotates every node in `table.graph` with organization labels where known.
+pub fn annotate_bgp_graph(move table: lg.core.BgpTable) -> lg.core.BgpTable {
+    for i in 0..table.graph.nodes.len() {
+        if table.graph.nodes[i].org.is_empty() {
+            let org: str = well_known_asn_org(table.graph.nodes[i].asn)
+            if !org.is_empty() {
+                table.graph.nodes[i].org = org
+            }
+        }
+    }
+    move table
+}
+
+/// Enriches missing traceroute hop hostnames via bounded PTR lookups over `net.dns`, strictly
+/// skipping non-public addresses and preserving router-provided hostnames.
+pub fn Enricher.enrich_traceroute(
+    enricher: Enricher,
+    move trace: lg.core.TracerouteResult,
+    now_unix: i64,
+) -> lg.core.TracerouteResult needs { net.dns.Dns } {
+    if !enricher.config.ptr_enabled {
+        return move trace
+    }
+    let server_opt: Option<std.sys.SocketAddr> = if enricher.config.dns_server.is_empty() {
+        .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([1u8, 1u8, 1u8, 1u8]), 53u16))
+    } else {
+        match try std.sys.SocketAddr.parse_bytes(enricher.config.dns_server) {
+            .Ok(sa) => .Some(sa),
+            .Err(_) => .None,
+        }
+    }
+    let .Some(dns_addr) = server_opt else { return move trace }
+    let opts: net.dns.QueryOptions = net.dns.QueryOptions {
+        server: dns_addr,
+        timeout_ms: enricher.config.timeout_ms,
+    }
+
+    let lookups_done: u64 = 0u64
+    let max_lookups: u64 = if enricher.config.max_concurrent == 0u64 { 8u64 } else { enricher.config.max_concurrent * 2u64 }
+
+    for i in 0..trace.hops.len() {
+        if !trace.hops[i].hostname.is_empty() { continue }
+        let ip_s: str = trace.hops[i].responder.clone()
+        if !lg.core.is_public_unicast_str(ip_s) { continue }
+
+        // Check in-memory PTR cache first.
+        let cached_opt: Option<str> = std.sync.Mutex.with<EnrichState, Option<str>>(
+            enricher.state,
+            |mut st: EnrichState| -> Option<str> {
+                match st.ptr_cache.lookup(ip_s) {
+                    .Some(entry) if entry.expires_unix > now_unix => .Some(entry.hostname.clone()),
+                    _ => .None,
+                }
+            },
+        )
+        if cached_opt is .Some(h) {
+            trace.hops[i].hostname = h
+            continue
+        }
+
+        if lookups_done >= max_lookups { break }
+        lookups_done += 1u64
+
+        let ptr_opt: Option<str> = match try std.sys.IpAddr.parse(ip_s) {
+            .Ok(.V4(v4)) => match try net.dns.lookup_ptr_v4(opts, v4) {
+                .Ok(res) => res,
+                .Err(_) => .None,
+            },
+            .Ok(.V6(v6)) => match try net.dns.lookup_ptr_v6(opts, v6) {
+                .Ok(res) => res,
+                .Err(_) => .None,
+            },
+            .Err(_) => .None,
+        }
+        let resolved: str = ptr_opt ?? ""
+        if !resolved.is_empty() {
+            trace.hops[i].hostname = resolved.clone()
+        }
+        let _ = std.sync.Mutex.with<EnrichState, ()>(enricher.state, |mut st: EnrichState| -> () {
+            if st.ptr_cache.len() > 4096u64 {
+                st.ptr_cache = Map.new()
+            }
+            st.ptr_cache.insert(ip_s, CachedPtr {
+                hostname: resolved,
+                expires_unix: now_unix + 300i64,
+            })
+        })
+    }
+    move trace
+}

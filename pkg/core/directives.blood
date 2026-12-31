@@ -1,0 +1,426 @@
+/// Built-in Arista EOS (+VRF) and BMP RIB directive catalog and safe command renderer
+/// (`namespace lg.core`). Zero FFI, zero `std.Unsafe`.
+namespace lg.core
+
+/// Built-in directive descriptor for a device, respecting platform capabilities (`AristaEos` vs `BmpOnly`).
+pub fn device_directives(config: Config, device: DeviceConfig) -> Vec<DirectiveDescriptor> {
+    let builtins: Vec<DirectiveDescriptor> = match device.platform {
+        .AristaEos => [
+            DirectiveDescriptor {
+                id: "bgp_route",
+                name: "BGP Route",
+                kind: .BgpRoute,
+                description: "IPv4/IPv6 Address or Prefix",
+            },
+            DirectiveDescriptor {
+                id: "bgp_community",
+                name: "BGP Community",
+                kind: .BgpCommunity,
+                description: "Standard (ASN:VAL), Large (ASN:D1:D2), or Extended Community",
+            },
+            DirectiveDescriptor {
+                id: "bgp_aspath",
+                name: "BGP AS Path",
+                kind: .BgpAsPath,
+                description: "AS Path Regular Expression (e.g. _65001$)",
+            },
+            DirectiveDescriptor {
+                id: "ping",
+                name: "Ping",
+                kind: .Ping,
+                description: "IPv4 or IPv6 Address",
+            },
+            DirectiveDescriptor {
+                id: "traceroute",
+                name: "Traceroute",
+                kind: .Traceroute,
+                description: "IPv4 or IPv6 Address",
+            },
+        ],
+        .BmpOnly => [
+            DirectiveDescriptor {
+                id: "bgp_route",
+                name: "BGP Route",
+                kind: .BgpRoute,
+                description: "IPv4/IPv6 Address or Prefix (BMP/BGP RIB)",
+            },
+            DirectiveDescriptor {
+                id: "bgp_community",
+                name: "BGP Community",
+                kind: .BgpCommunity,
+                description: "Standard, Large, or Extended Community (BMP/BGP RIB)",
+            },
+            DirectiveDescriptor {
+                id: "bgp_aspath",
+                name: "BGP AS Path",
+                kind: .BgpAsPath,
+                description: "AS Path Regular Expression (BMP/BGP RIB)",
+            },
+        ],
+    }
+
+    let out: Vec<DirectiveDescriptor> = []
+    if device.directives.is_empty() {
+        for i in 0..builtins.len() {
+            out.push(builtins[i].clone())
+        }
+        return out
+    }
+
+    // Exact directive ID matching in operator-configured order (never substring regex).
+    for i in 0..device.directives.len() {
+        let wanted: str = device.directives[i]
+        let found: bool = for j in 0..builtins.len() {
+            if builtins[j].id == wanted {
+                out.push(builtins[j].clone())
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            for k in 0..config.custom_directives.len() {
+                let cd: CustomDirectiveConfig = config.custom_directives[k]
+                if cd.id == wanted {
+                    out.push(DirectiveDescriptor {
+                        id: cd.id.clone(),
+                        name: cd.name.clone(),
+                        kind: .Custom,
+                        description: cd.description.clone(),
+                        field_kind: cd.field_kind,
+                        options: cd.options.clone(),
+                        multiple: cd.multiple,
+                        retain: cd.retain,
+                    })
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Looks up a directive on `device` by exact ID.
+pub fn find_device_directive(
+    config: Config,
+    device: DeviceConfig,
+    directive_id: str,
+) -> Option<DirectiveDescriptor> {
+    let dirs: Vec<DirectiveDescriptor> = device_directives(config, device)
+    for i in 0..dirs.len() {
+        if dirs[i].id == directive_id {
+            return .Some(dirs[i].clone())
+        }
+    }
+    .None
+}
+
+/// Looks up a custom directive definition by exact ID.
+pub fn find_custom_directive(config: Config, id: str) -> Option<CustomDirectiveConfig> {
+    for i in 0..config.custom_directives.len() {
+        if config.custom_directives[i].id == id {
+            return .Some(config.custom_directives[i].clone())
+        }
+    }
+    .None
+}
+
+/// Looks up a device by exact `id` or exact `name`.
+pub fn find_device(config: Config, location: str) -> Option<DeviceConfig> {
+    for i in 0..config.devices.len() {
+        if config.devices[i].id == location || config.devices[i].name == location {
+            return .Some(config.devices[i].clone())
+        }
+    }
+    .None
+}
+
+/// Validated, canonicalized command plan ready for Arista EOS CLI execution.
+@derive(std.Eq, std.Show)
+pub struct CommandPlan {
+    pub kind: QueryKind,
+    pub directive_id: str,
+    pub directive_name: str,
+    pub canonical_target: str,
+    pub commands: Vec<str>,
+    pub expect_json: bool = false,
+    pub retain: bool = true,
+}
+
+/// Safely substitutes `{target}`, `{vrf}`, `{source4}`, `{source6}` placeholders in a template.
+priv fn render_template(
+    template: str,
+    target: str,
+    vrf: Option<str>,
+    source4: Option<str>,
+    source6: Option<str>,
+) -> str fails { Error } {
+    let out: str = template.clone()
+    out = replace_token(out, "{target}", target)
+    match vrf {
+        .Some(v) => out = replace_token(out, "{vrf}", v),
+        .None => if out.contains("{vrf}") {
+            fail .Config { detail: "command template requires '{vrf}' but device has no VRF configured" }
+        },
+    }
+    match source4 {
+        .Some(s4) => out = replace_token(out, "{source4}", s4),
+        .None => if out.contains("{source4}") {
+            fail .Config { detail: "command template requires '{source4}' but device has no source4 configured" }
+        },
+    }
+    match source6 {
+        .Some(s6) => out = replace_token(out, "{source6}", s6),
+        .None => if out.contains("{source6}") {
+            fail .Config { detail: "command template requires '{source6}' but device has no source6 configured" }
+        },
+    }
+    out
+}
+
+priv fn replace_token(haystack: str, needle: str, replacement: str) -> str {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    let nlen: u64 = nb.len()
+    if nlen == 0u64 || hb.len() < nlen {
+        return haystack.clone()
+    }
+    let out: str = ""
+    let i: u64 = 0u64
+    let seg_start: u64 = 0u64
+    while i + nlen <= hb.len() {
+        let matched: bool = for j in 0..nlen {
+            if hb[i + j] != nb[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            if i > seg_start { out.push(haystack[seg_start..i]) }
+            out.push(replacement)
+            i += nlen
+            seg_start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if seg_start < hb.len() {
+        out.push(haystack[seg_start..hb.len()])
+    }
+    out
+}
+
+/// Validates a query request against `device` and constructs the exact Arista EOS (+VRF) CLI
+/// commands to run.
+///
+/// Built-in Arista EOS rules:
+/// - `bgp_route`: validates IPv4/IPv6 address or prefix; emits `show ip[v6] bgp <target> [vrf <vrf>] [| json]`.
+/// - `bgp_community`: validates standard/large/extended community grammar; emits Arista's address-family
+///   `show bgp ipv4/ipv6 unicast community <target> detail [vrf <vrf>] | json` (which carries full
+///   community lists and matches IPv6 routes cleanly on EOS).
+/// - `bgp_aspath`: validates AS-path regex; emits `show ip/ipv6 bgp regexp <target> [vrf <vrf>] [| json]`.
+/// - `ping`: validates single IPv4/IPv6 host (no reserved/loopback/unspecified/link-local/multicast);
+///   emits `ping [vrf <vrf>] ip[v6] <target> [source <src>]` (respecting `device.source_in_vrf`).
+/// - `traceroute`: validates single IPv4/IPv6 host; emits `traceroute [vrf <vrf>] ip[v6] <target> [source <src>]`.
+pub fn build_command_plan(
+    config: Config,
+    device: DeviceConfig,
+    req: QueryRequest,
+) -> CommandPlan fails { Error } {
+    let .Some(desc) = find_device_directive(config, device, req.query_type) else {
+        fail .NotFound { kind: "Query type", name: req.query_type.clone() }
+    }
+    if req.targets.is_empty() {
+        fail .Validation { field: "target", message: "At least one target is required." }
+    }
+    if !desc.multiple && req.targets.len() > 1u64 {
+        fail .Validation { field: "target", message: "This query type accepts only a single target." }
+    }
+
+    let vrf_suffix: str = match device.vrf {
+        .Some(v) => " vrf ${v}",
+        .None => "",
+    }
+    let json_suffix: str = if device.structured_output { " | json" } else { "" }
+
+    match desc.kind {
+        .BgpRoute => {
+            let ip_policy: IpClassPolicy = IpClassPolicy {
+                allow_reserved: false,
+                allow_unspecified: false,
+                allow_loopback: false,
+                allow_link_local: false,
+                allow_private: true,
+                allow_multicast: false,
+                allow_prefix: true,
+                ge: 0u8,
+                le: 128u8,
+            }
+            let validated: ValidatedIpTarget = validate_ip_target(req.targets[0], ip_policy)?
+            let canon: str = validated.canonical()
+            let cmd: str = if validated.is_v6() {
+                "show ipv6 bgp ${canon}${vrf_suffix}${json_suffix}"
+            } else {
+                "show ip bgp ${canon}${vrf_suffix}${json_suffix}"
+            }
+            CommandPlan {
+                kind: .BgpRoute,
+                directive_id: desc.id,
+                directive_name: desc.name,
+                canonical_target: canon,
+                commands: [cmd],
+                expect_json: device.structured_output,
+                retain: desc.retain,
+            }
+        },
+        .BgpCommunity => {
+            let canon: str = validate_bgp_community(req.targets[0])?
+            let cmds: Vec<str> = if device.structured_output {
+                [
+                    "show bgp ipv4 unicast community ${canon} detail${vrf_suffix} | json",
+                    "show bgp ipv6 unicast community ${canon} detail${vrf_suffix} | json",
+                ]
+            } else {
+                [
+                    "show ip bgp community ${canon}${vrf_suffix}",
+                    "show bgp ipv6 unicast community ${canon}${vrf_suffix}",
+                ]
+            }
+            CommandPlan {
+                kind: .BgpCommunity,
+                directive_id: desc.id,
+                directive_name: desc.name,
+                canonical_target: canon,
+                commands: cmds,
+                expect_json: device.structured_output,
+                retain: desc.retain,
+            }
+        },
+        .BgpAsPath => {
+            let canon: str = validate_bgp_aspath(req.targets[0])?
+            let cmds: Vec<str> = [
+                "show ip bgp regexp ${canon}${vrf_suffix}${json_suffix}",
+                "show ipv6 bgp regexp ${canon}${vrf_suffix}${json_suffix}",
+            ]
+            CommandPlan {
+                kind: .BgpAsPath,
+                directive_id: desc.id,
+                directive_name: desc.name,
+                canonical_target: canon,
+                commands: cmds,
+                expect_json: device.structured_output,
+                retain: desc.retain,
+            }
+        },
+        .Ping => {
+            let ip_policy: IpClassPolicy = IpClassPolicy {
+                allow_reserved: false,
+                allow_unspecified: false,
+                allow_loopback: false,
+                allow_link_local: false,
+                allow_private: false,
+                allow_multicast: false,
+                allow_prefix: false,
+                ge: 32u8,
+                le: 128u8,
+            }
+            let validated: ValidatedIpTarget = validate_ip_target(req.targets[0], ip_policy)?
+            let canon: str = validated.canonical()
+            let cmd: str = build_arista_diag_cmd("ping", device, validated)
+            CommandPlan {
+                kind: .Ping,
+                directive_id: desc.id,
+                directive_name: desc.name,
+                canonical_target: canon,
+                commands: [cmd],
+                expect_json: false,
+                retain: desc.retain,
+            }
+        },
+        .Traceroute => {
+            let ip_policy: IpClassPolicy = IpClassPolicy {
+                allow_reserved: false,
+                allow_unspecified: false,
+                allow_loopback: false,
+                allow_link_local: false,
+                allow_private: false,
+                allow_multicast: false,
+                allow_prefix: false,
+                ge: 32u8,
+                le: 128u8,
+            }
+            let validated: ValidatedIpTarget = validate_ip_target(req.targets[0], ip_policy)?
+            let canon: str = validated.canonical()
+            let cmd: str = build_arista_diag_cmd("traceroute", device, validated)
+            CommandPlan {
+                kind: .Traceroute,
+                directive_id: desc.id,
+                directive_name: desc.name,
+                canonical_target: canon,
+                commands: [cmd],
+                expect_json: false,
+                retain: desc.retain,
+            }
+        },
+        .Custom => {
+            let .Some(cd) = find_custom_directive(config, desc.id) else {
+                fail .NotFound { kind: "Query type", name: desc.id }
+            }
+            let (rule_idx, canon_list): (u64, Vec<str>) = validate_custom_targets(cd, req.targets)?
+            let joined: str = join_strings(canon_list, cd.multiple_separator)
+            let rule: DirectiveRule = cd.rules[rule_idx]
+            let templates: Vec<str> = match device.vrf {
+                .Some(_) if !rule.vrf_commands.is_empty() => rule.vrf_commands.clone(),
+                _ => rule.commands.clone(),
+            }
+            if templates.is_empty() {
+                fail .Config { detail: "custom directive '${cd.id}' rule has no commands" }
+            }
+            let cmds: Vec<str> = Vec.with_capacity(templates.len())
+            for i in 0..templates.len() {
+                cmds.push(render_template(templates[i], joined, device.vrf, device.source4, device.source6)?)
+            }
+            CommandPlan {
+                kind: .Custom,
+                directive_id: cd.id,
+                directive_name: cd.name,
+                canonical_target: joined,
+                commands: cmds,
+                expect_json: false,
+                retain: cd.retain,
+            }
+        },
+    }
+}
+
+priv fn build_arista_diag_cmd(verb: str, device: DeviceConfig, target: ValidatedIpTarget) -> str {
+    let af: str = if target.is_v6() { "ipv6" } else { "ip" }
+    let canon: str = target.canonical()
+    let include_source: bool = match device.vrf {
+        .Some(_) => device.source_in_vrf,
+        .None => true,
+    }
+    let src_opt: Option<str> = if include_source {
+        if target.is_v6() { device.source6.clone() } else { device.source4.clone() }
+    } else {
+        .None
+    }
+    let src_clause: str = match src_opt {
+        .Some(s) if !s.is_empty() => " source ${s}",
+        _ => "",
+    }
+    match device.vrf {
+        .Some(v) => "${verb} vrf ${v} ${af} ${canon}${src_clause}",
+        .None => "${verb} ${af} ${canon}${src_clause}",
+    }
+}
+
+priv fn join_strings(items: [str], sep: str) -> str {
+    let out: str = ""
+    for i in 0..items.len() {
+        if i > 0u64 { out.push(sep) }
+        out.push(items[i])
+    }
+    out
+}

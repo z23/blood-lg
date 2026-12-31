@@ -1,0 +1,710 @@
+/// Strict, defense-in-depth input validation for looking glass targets, VRFs, IP address classes,
+/// BGP communities (standard/large/extended), AS-path expressions, select options, and linear-time
+/// custom regex rules (`namespace lg.core`). Zero FFI, zero `std.Unsafe`.
+namespace lg.core
+
+/// Maximum allowed length for a single BGP AS-path or community expression.
+pub const MAX_BGP_TARGET_LEN: u64 = 128u64
+
+/// Maximum allowed length for a general query target string.
+pub const MAX_TARGET_LEN: u64 = 256u64
+
+/// Maximum number of targets in a single query request across all directives.
+pub const MAX_TARGETS_HARD_CAP: u64 = 32u64
+
+/// Validates a VRF identifier (`^[A-Za-z0-9_.:-]{1,64}$`).
+pub fn validate_vrf_name(vrf: str) -> str fails { Error } {
+    let b: [u8] = vrf
+    if b.is_empty() || b.len() > 64u64 {
+        fail .Validation { field: "vrf", message: "VRF name must be 1 to 64 characters." }
+    }
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        let ok: bool =
+            (c >= 0x41u8 && c <= 0x5au8) ||
+            (c >= 0x61u8 && c <= 0x7au8) ||
+            (c >= 0x30u8 && c <= 0x39u8) ||
+            c == 0x5fu8 || c == 0x2eu8 || c == 0x3au8 || c == 0x2du8
+        if !ok {
+            fail .Validation { field: "vrf", message: "VRF name contains invalid characters." }
+        }
+    }
+    vrf.clone()
+}
+
+/// Character allowlist policy for `validate_target_chars`.
+@derive(std.Eq, std.Show, Copy)
+pub struct TargetCharPolicy {
+    pub reject_help_key: bool = true,
+    pub reject_pipe: bool = true,
+}
+
+/// Checks for forbidden control, format, line/paragraph separator, CLI-help (`?`), and shell
+/// injection characters in any target string.
+pub fn validate_target_chars(target: str, policy: TargetCharPolicy) fails { Error } {
+    let trimmed: str = target.trim()
+    if trimmed.is_empty() {
+        fail .Validation { field: "target", message: "Target must not be empty." }
+    }
+    let b: [u8] = trimmed
+    if b.len() > MAX_TARGET_LEN {
+        fail .Validation { field: "target", message: "Target exceeds maximum allowed length." }
+    }
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c: u8 = b[i]
+        // ASCII control chars & DEL.
+        if c < 0x20u8 || c == 0x7fu8 {
+            fail .Validation { field: "target", message: "Target must not contain control characters." }
+        }
+        // Interactive CLI help key `?`.
+        if policy.reject_help_key && c == 0x3fu8 {
+            fail .Validation { field: "target", message: "Target must not contain '?'." }
+        }
+        // Shell metacharacters / command separators (`;`, `&`, `` ` ``, `<`, `>`, `\`).
+        if c == 0x3bu8 || c == 0x26u8 || c == 0x60u8 || c == 0x3cu8 || c == 0x3eu8 || c == 0x5cu8 {
+            fail .Validation { field: "target", message: "Target contains forbidden command characters." }
+        }
+        // Pipe `|` is blocked except where explicitly permitted (e.g. AS-path alternation).
+        if policy.reject_pipe && c == 0x7cu8 {
+            fail .Validation { field: "target", message: "Target contains forbidden pipe character." }
+        }
+        // Block `$(` and `${` shell command/parameter substitution everywhere.
+        if c == 0x24u8 && i + 1u64 < b.len() && (b[i + 1u64] == 0x28u8 || b[i + 1u64] == 0x7bu8) {
+            fail .Validation { field: "target", message: "Target must not contain shell substitution syntax." }
+        }
+        // Multi-byte UTF-8 control/format/separator checks.
+        if c == 0xc2u8 && i + 1u64 < b.len() {
+            let c1: u8 = b[i + 1u64]
+            // U+0080..U+009F (C1 controls) and U+00A0 (NBSP) and U+00AD (SHY).
+            if (c1 >= 0x80u8 && c1 <= 0x9fu8) || c1 == 0xa0u8 || c1 == 0xadu8 {
+                fail .Validation { field: "target", message: "Target contains forbidden Unicode control or separator characters." }
+            }
+        }
+        if c == 0xe2u8 && i + 2u64 < b.len() {
+            let c1: u8 = b[i + 1u64]
+            let c2: u8 = b[i + 2u64]
+            // U+200B..U+200F (ZWSP/ZWNJ/ZWJ/LRM/RLM), U+2028..U+202E (LS/PS/bidi), U+2060..U+206F.
+            if c1 == 0x80u8 && ((c2 >= 0x8bu8 && c2 <= 0x8fu8) || (c2 >= 0xa8u8 && c2 <= 0xaeu8)) {
+                fail .Validation { field: "target", message: "Target contains forbidden Unicode format or separator characters." }
+            }
+            if c1 == 0x81u8 && c2 >= 0xa0u8 && c2 <= 0xafu8 {
+                fail .Validation { field: "target", message: "Target contains forbidden Unicode format characters." }
+            }
+        }
+        if c == 0xefu8 && i + 2u64 < b.len() && b[i + 1u64] == 0xbbu8 && b[i + 2u64] == 0xbfu8 {
+            // U+FEFF BOM / ZWNBSP.
+            fail .Validation { field: "target", message: "Target contains forbidden Unicode BOM character." }
+        }
+        i += 1u64
+    }
+}
+
+/// Parsed and canonicalized IPv4 or IPv6 host/prefix target.
+@derive(std.Eq, std.Show)
+pub enum ValidatedIpTarget {
+    V4 { prefix: net.prefix.Ipv4Prefix, is_host: bool, canonical: str },
+    V6 { prefix: net.prefix.Ipv6Prefix, is_host: bool, canonical: str },
+}
+
+pub fn ValidatedIpTarget.canonical(t: ValidatedIpTarget) -> str {
+    match t {
+        .V4 { canonical, .. } => canonical.clone(),
+        .V6 { canonical, .. } => canonical.clone(),
+    }
+}
+
+pub fn ValidatedIpTarget.is_v6(t: ValidatedIpTarget) -> bool {
+    match t {
+        .V4 { .. } => false,
+        .V6 { .. } => true,
+    }
+}
+
+/// Address-class policy applied to IPv4/IPv6 targets.
+@derive(std.Eq, std.Show, Copy)
+pub struct IpClassPolicy {
+    pub allow_reserved: bool = false,
+    pub allow_unspecified: bool = false,
+    pub allow_loopback: bool = false,
+    pub allow_link_local: bool = false,
+    pub allow_private: bool = true,
+    pub allow_multicast: bool = false,
+    pub allow_prefix: bool = true,
+    pub ge: u8 = 0u8,
+    pub le: u8 = 128u8,
+}
+
+priv fn v4_is_unspecified(p: net.prefix.Ipv4Prefix) -> bool {
+    p.bits() == 0u32 && p.len() >= 8u8
+}
+
+priv fn v4_is_reserved(p: net.prefix.Ipv4Prefix) -> bool {
+    // 240.0.0.0/4 (Class E / reserved, incl. 255.255.255.255) and 0.0.0.0/8 ("this network").
+    let hi: u8 = (p.bits() >> 24u32).to_u8()
+    (hi >= 240u8 && p.len() >= 4u8) || (hi == 0u8 && p.len() >= 8u8 && !v4_is_unspecified(p))
+}
+
+priv fn v6_is_unspecified(p: net.prefix.Ipv6Prefix) -> bool {
+    p.hi() == 0u64 && p.lo() == 0u64 && p.len() == 128u8
+}
+
+priv fn v6_is_loopback(p: net.prefix.Ipv6Prefix) -> bool {
+    p.hi() == 0u64 && p.lo() == 1u64 && p.len() == 128u8
+}
+
+priv fn v6_is_link_local(p: net.prefix.Ipv6Prefix) -> bool {
+    // fe80::/10
+    p.len() >= 10u8 && (p.hi() >> 54u64) == 0x3fau64
+}
+
+priv fn v6_is_multicast(p: net.prefix.Ipv6Prefix) -> bool {
+    // ff00::/8
+    p.len() >= 8u8 && (p.hi() >> 56u64) == 0xffu64
+}
+
+priv fn v6_is_ula(p: net.prefix.Ipv6Prefix) -> bool {
+    // fc00::/7
+    p.len() >= 7u8 && (p.hi() >> 57u64) == 0x7eu64
+}
+
+priv fn v6_is_reserved(p: net.prefix.Ipv6Prefix) -> bool {
+    // ::/8 (except ::1 and :: which are checked separately) and 100::/64 (discard-only).
+    let top8: u64 = p.hi() >> 56u64
+    if p.len() >= 8u8 && top8 == 0u64 {
+        return true
+    }
+    if p.len() >= 64u8 && p.hi() == 0x0100_0000_0000_0000u64 {
+        return true
+    }
+    false
+}
+
+/// Returns `true` when `ip` is a publicly routable unicast address (safe for external DNS/WHOIS/PTR).
+pub fn is_public_unicast_str(raw: str) -> bool {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() || trimmed.contains("%") || trimmed.contains("/") {
+        return false
+    }
+    match try std.sys.IpAddr.parse(trimmed) {
+        .Ok(.V4(v4)) => {
+            let p: net.prefix.Ipv4Prefix = match try net.prefix.Ipv4Prefix.new(v4, 32u8) {
+                .Ok(px) => px,
+                .Err(_) => return false,
+            }
+            !p.is_private()
+                && !p.is_cgnat()
+                && !p.is_loopback()
+                && !p.is_link_local()
+                && !p.is_multicast()
+                && !p.is_documentation()
+                && !v4_is_unspecified(p)
+                && !v4_is_reserved(p)
+        },
+        .Ok(.V6(v6)) => {
+            // Unwrap IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`).
+            let p: net.prefix.Ipv6Prefix = match try net.prefix.Ipv6Prefix.new(v6, 128u8) {
+                .Ok(px) => px,
+                .Err(_) => return false,
+            }
+            if p.hi() == 0u64 && (p.lo() >> 32u64) == 0xffffu64 {
+                let v4_bits: u32 = (p.lo() & 0xffff_ffffu64).to_u32()
+                let v4p: net.prefix.Ipv4Prefix = match try net.prefix.Ipv4Prefix.from_bits(v4_bits, 32u8) {
+                    .Ok(px) => px,
+                    .Err(_) => return false,
+                }
+                return !v4p.is_private()
+                    && !v4p.is_cgnat()
+                    && !v4p.is_loopback()
+                    && !v4p.is_link_local()
+                    && !v4p.is_multicast()
+                    && !v4p.is_documentation()
+                    && !v4_is_unspecified(v4p)
+                    && !v4_is_reserved(v4p)
+            }
+            // Documentation 2001:db8::/32.
+            if (p.hi() >> 32u64) == 0x2001_0db8u64 {
+                return false
+            }
+            !v6_is_unspecified(p)
+                && !v6_is_loopback(p)
+                && !v6_is_link_local(p)
+                && !v6_is_multicast(p)
+                && !v6_is_ula(p)
+                && !v6_is_reserved(p)
+        },
+        .Err(_) => false,
+    }
+}
+
+/// Parses, canonicalizes, and enforces address-class and prefix-length rules on an IP/CIDR target.
+///
+/// IPv6 zone identifiers (`%eth0`, `%1`, etc.) are always rejected to prevent interface selection
+/// or command-separator smuggling.
+pub fn validate_ip_target(raw: str, policy: IpClassPolicy) -> ValidatedIpTarget fails { Error } {
+    validate_target_chars(raw, TargetCharPolicy {})?
+    let trimmed: str = raw.trim()
+    if trimmed.contains("%") {
+        fail .Validation { field: "target", message: "IPv6 zone identifiers are not allowed." }
+    }
+    let has_slash: bool = trimmed.contains("/")
+    if has_slash && !policy.allow_prefix {
+        fail .Validation { field: "target", message: "A single IP address (without prefix length) is required." }
+    }
+    if has_slash {
+        match try net.prefix.Ipv4Prefix.parse(trimmed) {
+            .Ok(p4) => {
+                check_v4_policy(p4, policy)?
+                return .V4 { prefix: p4, is_host: false, canonical: std.text.show(p4) }
+            },
+            .Err(_) => (),
+        }
+        match try net.prefix.Ipv6Prefix.parse(trimmed) {
+            .Ok(p6) => {
+                check_v6_policy(p6, policy)?
+                return .V6 { prefix: p6, is_host: false, canonical: std.text.show(p6) }
+            },
+            .Err(_) => fail .Validation { field: "target", message: "Target is not a valid IPv4 or IPv6 prefix." },
+        }
+    }
+    match try std.sys.IpAddr.parse(trimmed) {
+        .Ok(.V4(v4)) => {
+            let p4: net.prefix.Ipv4Prefix = net.prefix.Ipv4Prefix.new(v4, 32u8) catch {
+                _ => fail .Validation { field: "target", message: "Invalid IPv4 address." }
+            }
+            check_v4_policy(p4, policy)?
+            .V4 { prefix: p4, is_host: true, canonical: std.text.show(v4) }
+        },
+        .Ok(.V6(v6)) => {
+            let p6: net.prefix.Ipv6Prefix = net.prefix.Ipv6Prefix.new(v6, 128u8) catch {
+                _ => fail .Validation { field: "target", message: "Invalid IPv6 address." }
+            }
+            check_v6_policy(p6, policy)?
+            .V6 { prefix: p6, is_host: true, canonical: std.text.show(v6) }
+        },
+        .Err(_) => fail .Validation { field: "target", message: "Target is not a valid IPv4 or IPv6 address." },
+    }
+}
+
+priv fn check_v4_policy(p: net.prefix.Ipv4Prefix, policy: IpClassPolicy) fails { Error } {
+    let max_le: u8 = if policy.le > 32u8 { 32u8 } else { policy.le }
+    if p.len() < policy.ge || p.len() > max_le {
+        fail .Validation {
+            field: "target",
+            message: "IPv4 prefix length /${p.len()} is outside the allowed range /${policy.ge}-/${max_le}.",
+        }
+    }
+    if p.is_loopback() && !policy.allow_loopback {
+        fail .Validation { field: "target", message: "Loopback targets are not allowed." }
+    }
+    if v4_is_unspecified(p) && !policy.allow_unspecified {
+        fail .Validation { field: "target", message: "Unspecified targets are not allowed." }
+    }
+    if p.is_link_local() && !policy.allow_link_local {
+        fail .Validation { field: "target", message: "Link-local targets are not allowed." }
+    }
+    if p.is_multicast() && !policy.allow_multicast {
+        fail .Validation { field: "target", message: "Multicast targets are not allowed." }
+    }
+    if p.is_private() && !policy.allow_private {
+        fail .Validation { field: "target", message: "Private targets are not allowed." }
+    }
+    if v4_is_reserved(p) && !policy.allow_reserved {
+        fail .Validation { field: "target", message: "Reserved targets are not allowed." }
+    }
+}
+
+priv fn check_v6_policy(p: net.prefix.Ipv6Prefix, policy: IpClassPolicy) fails { Error } {
+    if p.len() < policy.ge || p.len() > policy.le {
+        fail .Validation {
+            field: "target",
+            message: "IPv6 prefix length /${p.len()} is outside the allowed range /${policy.ge}-/${policy.le}.",
+        }
+    }
+    if v6_is_loopback(p) && !policy.allow_loopback {
+        fail .Validation { field: "target", message: "Loopback targets are not allowed." }
+    }
+    if v6_is_unspecified(p) && !policy.allow_unspecified {
+        fail .Validation { field: "target", message: "Unspecified targets are not allowed." }
+    }
+    if v6_is_link_local(p) && !policy.allow_link_local {
+        fail .Validation { field: "target", message: "Link-local targets are not allowed." }
+    }
+    if v6_is_multicast(p) && !policy.allow_multicast {
+        fail .Validation { field: "target", message: "Multicast targets are not allowed." }
+    }
+    if v6_is_ula(p) && !policy.allow_private {
+        fail .Validation { field: "target", message: "Private ULA targets are not allowed." }
+    }
+    if v6_is_reserved(p) && !policy.allow_reserved {
+        fail .Validation { field: "target", message: "Reserved targets are not allowed." }
+    }
+}
+
+priv fn parse_decimal_u64(s: str, max_val: u64) -> Option<u64> {
+    let b: [u8] = s
+    if b.is_empty() || b.len() > 10u64 {
+        return .None
+    }
+    // Reject leading zeros (e.g. `065000`).
+    if b.len() > 1u64 && b[0] == 0x30u8 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c < 0x30u8 || c > 0x39u8 {
+            return .None
+        }
+        acc = acc * 10u64 + (c - 0x30u8).to_u64()
+        if acc > max_val {
+            return .None
+        }
+    }
+    .Some(acc)
+}
+
+priv fn split_char(s: str, sep: u8) -> Vec<str> {
+    let b: [u8] = s
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0..b.len() {
+        if b[i] == sep {
+            out.push(s[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    out.push(s[start..b.len()].clone())
+    out
+}
+
+/// Validates a BGP community query target against standard (`ASN16:VAL16`), large
+/// (`ASN32:VAL32:VAL32`), raw 32-bit unsigned, and extended (`target:`/`origin:` RFC 4360/5668)
+/// grammars. Rejects trailing keywords, leading zeros, and out-of-range integers.
+pub fn validate_bgp_community(raw: str) -> str fails { Error } {
+    validate_target_chars(raw, TargetCharPolicy {})?
+    let trimmed: str = raw.trim()
+    if trimmed.len() > MAX_BGP_TARGET_LEN {
+        fail .Validation { field: "target", message: "BGP community target is too long." }
+    }
+    // Well-known RFC 1997 community keywords.
+    if trimmed == "no-export" || trimmed == "no-advertise" || trimmed == "local-as" || trimmed == "internet" {
+        return trimmed.clone()
+    }
+    // Extended community (`target:ADMIN:VAL` or `origin:ADMIN:VAL`).
+    let is_ext: bool = trimmed.starts_with("target:") || trimmed.starts_with("origin:")
+    if is_ext {
+        let rest: str = if trimmed.starts_with("target:") {
+            trimmed[7u64..trimmed.len()].clone()
+        } else {
+            trimmed[7u64..trimmed.len()].clone()
+        }
+        let parts: Vec<str> = split_char(rest, 0x3au8)
+        if parts.len() != 2u64 {
+            fail .Validation { field: "target", message: "Extended community must have format target:ADMIN:VALUE or origin:ADMIN:VALUE." }
+        }
+        let admin: str = parts[0]
+        let val_s: str = parts[1]
+        let dots: Vec<str> = split_char(admin, 0x2eu8)
+        let max_v: u64 = if dots.len() == 4u64 {
+            match try std.sys.Ipv4Addr.parse(admin) {
+                .Ok(_) => 65_535u64,
+                .Err(_) => fail .Validation { field: "target", message: "Extended community IPv4 administrator is invalid." },
+            }
+        } else if dots.len() == 2u64 {
+            if parse_decimal_u64(dots[0], 65_535u64).is_none() || parse_decimal_u64(dots[1], 65_535u64).is_none() {
+                fail .Validation { field: "target", message: "Extended community asdot ASN halves must be 0-65535." }
+            }
+            65_535u64
+        } else if parse_decimal_u64(admin, 65_535u64).is_some() {
+            4_294_967_295u64
+        } else if parse_decimal_u64(admin, 4_294_967_295u64).is_some() {
+            65_535u64
+        } else {
+            fail .Validation { field: "target", message: "Extended community administrator must be an ASN or IPv4 address." }
+        }
+        if parse_decimal_u64(val_s, max_v).is_none() {
+            fail .Validation { field: "target", message: "Extended community value must be 0-${max_v}." }
+        }
+        return trimmed.clone()
+    }
+
+    let parts: Vec<str> = split_char(trimmed, 0x3au8)
+    if parts.len() == 1u64 {
+        if parse_decimal_u64(parts[0], 4_294_967_295u64).is_none() {
+            fail .Validation { field: "target", message: "BGP community must be ASN:VALUE, ASN:DATA1:DATA2, or a 32-bit integer." }
+        }
+        return trimmed.clone()
+    }
+    if parts.len() == 2u64 {
+        if parse_decimal_u64(parts[0], 65_535u64).is_none() || parse_decimal_u64(parts[1], 65_535u64).is_none() {
+            fail .Validation { field: "target", message: "Standard BGP community parts must be integers between 0 and 65535." }
+        }
+        return trimmed.clone()
+    }
+    if parts.len() == 3u64 {
+        if parse_decimal_u64(parts[0], 4_294_967_295u64).is_none()
+            || parse_decimal_u64(parts[1], 4_294_967_295u64).is_none()
+            || parse_decimal_u64(parts[2], 4_294_967_295u64).is_none()
+        {
+            fail .Validation { field: "target", message: "Large BGP community parts must be 32-bit unsigned integers." }
+        }
+        return trimmed.clone()
+    }
+    fail .Validation { field: "target", message: "BGP community has too many colon-separated parts." }
+}
+
+/// Validates a BGP AS-path regular expression target.
+///
+/// Permits only Cisco/Arista/standard AS-path regex characters (`0-9`, `_`, `^`, `$`, `.`, `[`, `]`,
+/// `(`, `)`, `+`, `*`, `|`, `{`, `}`, `,`, `-`, space), rejects `?` (CLI help key), enforces a
+/// 128-character bound, requires at least one digit, and validates regex syntax via Blood's
+/// linear-time `pkg/regex` compiler.
+pub fn validate_bgp_aspath(raw: str) -> str fails { Error } {
+    validate_target_chars(raw, TargetCharPolicy { reject_help_key: true, reject_pipe: false })?
+    let trimmed: str = raw.trim()
+    if trimmed.len() > MAX_BGP_TARGET_LEN {
+        fail .Validation { field: "target", message: "AS-path expression exceeds maximum length (${MAX_BGP_TARGET_LEN})." }
+    }
+    let b: [u8] = trimmed
+    let has_digit: bool = false
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        let is_digit: bool = c >= 0x30u8 && c <= 0x39u8
+        if is_digit { has_digit = true }
+        let ok: bool =
+            is_digit
+            || c == 0x5fu8 // _
+            || c == 0x5eu8 // ^
+            || c == 0x24u8 // $
+            || c == 0x2eu8 // .
+            || c == 0x5bu8 // [
+            || c == 0x5du8 // ]
+            || c == 0x28u8 // (
+            || c == 0x29u8 // )
+            || c == 0x2bu8 // +
+            || c == 0x2au8 // *
+            || c == 0x7cu8 // |
+            || c == 0x7bu8 // {
+            || c == 0x7du8 // }
+            || c == 0x2cu8 // ,
+            || c == 0x2du8 // -
+            || c == 0x20u8 // space
+        if !ok {
+            fail .Validation { field: "target", message: "AS-path expression contains disallowed characters." }
+        }
+    }
+    if !has_digit {
+        fail .Validation { field: "target", message: "AS-path expression must include at least one ASN digit." }
+    }
+    // Verify the expression compiles under linear-time regex when `_` is normalized to space/boundary.
+    let probe: str = aspath_to_linear_regex(trimmed)
+    let _ = regex.Matcher.compile(probe, regex.CompileOptions {}) catch {
+        _ => fail .Validation { field: "target", message: "AS-path regular expression has invalid syntax." }
+    }
+    trimmed.clone()
+}
+
+/// Converts a Cisco/Arista `_`-delimited AS-path regex into a standard linear-time `pkg/regex`
+/// pattern for matching space-separated AS paths (e.g. `_65001_` -> `(^| )65001($| )`).
+pub fn aspath_to_linear_regex(expr: str) -> str {
+    let b: [u8] = expr
+    let out: str = ""
+    for i in 0..b.len() {
+        if b[i] == 0x5fu8 {
+            out.push("(^| |$)")
+        } else {
+            out.push_byte(b[i] & 0x7fu8)
+        }
+    }
+    out
+}
+
+/// Validates a custom directive target list against its field type (`Select` options), `multiple`
+/// flag, `max_targets`, and ordered `DirectiveRule` list.
+///
+/// Returns the matched `DirectiveRule` index alongside the validated canonical targets.
+pub fn validate_custom_targets(
+    directive: CustomDirectiveConfig,
+    raw_targets: [str],
+) -> (u64, Vec<str>) fails { Error } {
+    if raw_targets.is_empty() {
+        fail .Validation { field: "target", message: "At least one target is required." }
+    }
+    let effective_max: u64 = if directive.max_targets == 0u64 || directive.max_targets > MAX_TARGETS_HARD_CAP {
+        MAX_TARGETS_HARD_CAP
+    } else {
+        directive.max_targets
+    }
+    if !directive.multiple && raw_targets.len() > 1u64 {
+        fail .Validation { field: "target", message: "This query type accepts only a single target." }
+    }
+    if raw_targets.len() > effective_max {
+        fail .Validation { field: "target", message: "At most ${effective_max} targets may be submitted." }
+    }
+
+    let cleaned: Vec<str> = Vec.with_capacity(raw_targets.len())
+    for i in 0..raw_targets.len() {
+        let t: str = raw_targets[i].trim()
+        validate_target_chars(t, TargetCharPolicy {})?
+        // Server-side enforcement for Select fields so direct API callers cannot bypass options.
+        if directive.field_kind == .Select {
+            let allowed: bool = false
+            for k in 0..directive.options.len() {
+                if directive.options[k].value == t {
+                    allowed = true
+                }
+            }
+            if !allowed {
+                fail .Validation { field: "target", message: "Target '${t}' is not an allowed option." }
+            }
+        }
+        cleaned.push(t)
+    }
+
+    if directive.rules.is_empty() {
+        fail .Validation { field: "target", message: "No validation rules are configured for this directive." }
+    }
+
+    let matched_rule_idx: Option<u64> = .None
+    let canonical_out: Vec<str> = Vec.with_capacity(cleaned.len())
+    for i in 0..cleaned.len() {
+        let (r_idx, canon): (u64, str) = match_directive_rules(directive.rules, cleaned[i])?
+        match matched_rule_idx {
+            .None => matched_rule_idx = .Some(r_idx),
+            .Some(first_idx) => if first_idx != r_idx {
+                fail .Validation { field: "target", message: "All targets in a multi-target query must match the same rule." }
+            },
+        }
+        canonical_out.push(canon)
+    }
+    match matched_rule_idx {
+        .Some(idx) => (idx, canonical_out),
+        .None => fail .Validation { field: "target", message: "No validation rule matched." },
+    }
+}
+
+priv fn match_directive_rules(rules: [DirectiveRule], target: str) -> (u64, str) fails { Error } {
+    for idx in 0..rules.len() {
+        let r: DirectiveRule = rules[idx]
+        match r.match_kind {
+            .Ipv4 => {
+                let cond: net.prefix.Ipv4Prefix = match try net.prefix.Ipv4Prefix.parse(r.condition) {
+                    .Ok(c) => c,
+                    .Err(_) => continue,
+                }
+                let policy: IpClassPolicy = IpClassPolicy {
+                    allow_reserved: r.allow_reserved,
+                    allow_unspecified: r.allow_unspecified,
+                    allow_loopback: r.allow_loopback,
+                    allow_link_local: r.allow_link_local,
+                    allow_private: r.allow_private,
+                    allow_multicast: r.allow_multicast,
+                    allow_prefix: true,
+                    ge: r.ge,
+                    le: r.le,
+                }
+                match try validate_ip_target(target, policy) {
+                    .Ok(.V4 { prefix, canonical, .. }) => {
+                        if cond.contains_prefix(prefix) {
+                            if r.action == .Deny {
+                                fail .Validation { field: "target", message: "Target is within a denied IPv4 network." }
+                            }
+                            return (idx, canonical)
+                        }
+                    },
+                    .Ok(.V6 { .. }) => (),
+                    .Err(_) => (),
+                }
+            },
+            .Ipv6 => {
+                let cond: net.prefix.Ipv6Prefix = match try net.prefix.Ipv6Prefix.parse(r.condition) {
+                    .Ok(c) => c,
+                    .Err(_) => continue,
+                }
+                let policy: IpClassPolicy = IpClassPolicy {
+                    allow_reserved: r.allow_reserved,
+                    allow_unspecified: r.allow_unspecified,
+                    allow_loopback: r.allow_loopback,
+                    allow_link_local: r.allow_link_local,
+                    allow_private: r.allow_private,
+                    allow_multicast: r.allow_multicast,
+                    allow_prefix: true,
+                    ge: r.ge,
+                    le: r.le,
+                }
+                match try validate_ip_target(target, policy) {
+                    .Ok(.V6 { prefix, canonical, .. }) => {
+                        if cond.contains_prefix(prefix) {
+                            if r.action == .Deny {
+                                fail .Validation { field: "target", message: "Target is within a denied IPv6 network." }
+                            }
+                            return (idx, canonical)
+                        }
+                    },
+                    .Ok(.V4 { .. }) => (),
+                    .Err(_) => (),
+                }
+            },
+            .Pattern => {
+                let pat: str = if r.condition == "*" { "^.+$" } else { "^(?:${r.condition})$" }
+                let m: regex.Matcher = regex.Matcher.compile(pat, regex.CompileOptions {}) catch {
+                    _ => fail .Config { detail: "invalid directive rule regex '${r.condition}'" }
+                }
+                if m.is_match_bytes_at(target, 0u64) {
+                    if r.action == .Deny {
+                        fail .Validation { field: "target", message: "Target is denied by policy." }
+                    }
+                    return (idx, target.clone())
+                }
+            },
+            .Any => {
+                if r.action == .Deny {
+                    fail .Validation { field: "target", message: "Target is denied by policy." }
+                }
+                return (idx, target.clone())
+            },
+        }
+    }
+    fail .Validation { field: "target", message: "Target did not match any permitted validation rule." }
+}
+
+/// Validates a hostname (RFC 1123) for server-side DNS lookup or ping/traceroute resolution.
+pub fn validate_hostname(raw: str) -> str fails { Error } {
+    validate_target_chars(raw, TargetCharPolicy {})?
+    let trimmed: str = raw.trim()
+    let b: [u8] = trimmed
+    if b.is_empty() || b.len() > 253u64 {
+        fail .Validation { field: "hostname", message: "Hostname must be 1 to 253 characters." }
+    }
+    let label_len: u64 = 0u64
+    let has_alpha: bool = false
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c == 0x2eu8 {
+            if label_len == 0u64 || label_len > 63u64 {
+                fail .Validation { field: "hostname", message: "Invalid hostname label." }
+            }
+            if b[i - 1u64] == 0x2du8 {
+                fail .Validation { field: "hostname", message: "Hostname label cannot end with '-'." }
+            }
+            label_len = 0u64
+        } else {
+            let is_alpha: bool = (c >= 0x41u8 && c <= 0x5au8) || (c >= 0x61u8 && c <= 0x7au8)
+            let is_digit: bool = c >= 0x30u8 && c <= 0x39u8
+            let is_dash: bool = c == 0x2du8
+            if is_alpha { has_alpha = true }
+            if !is_alpha && !is_digit && !is_dash {
+                fail .Validation { field: "hostname", message: "Hostname contains invalid characters." }
+            }
+            if label_len == 0u64 && is_dash {
+                fail .Validation { field: "hostname", message: "Hostname label cannot start with '-'." }
+            }
+            label_len += 1u64
+        }
+    }
+    if label_len > 63u64 || (label_len > 0u64 && b[b.len() - 1u64] == 0x2du8) || !has_alpha {
+        fail .Validation { field: "hostname", message: "Invalid hostname." }
+    }
+    trimmed.clone()
+}

@@ -1,0 +1,328 @@
+/// Arista EOS `| json` BGP route, community, and AS-path parser (`namespace lg.parse`).
+///
+/// Handles real-world EOS JSON shapes including VRF tables (`vrfs.<vrf>`), omitted `routeDetail`
+/// blocks on community/AS-path queries, `asplain`/`asdot` local ASNs, `AS_SET` paths, standard +
+/// large + extended communities, and empty tables. Pure (`caps: []`).
+namespace lg.parse
+
+priv fn parse_u32_decimal(s: str) -> Option<u32> {
+    let t: str = s.trim()
+    let b: [u8] = t
+    if b.is_empty() || b.len() > 10u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c < 0x30u8 || c > 0x39u8 { return .None }
+        acc = acc * 10u64 + (c - 0x30u8).to_u64()
+        if acc > 4_294_967_295u64 { return .None }
+    }
+    .Some(acc.to_u32())
+}
+
+/// Parses an ASN in `asplain` (`"65000"`) or `asdot` (`"1.100"`) notation.
+pub fn parse_asn_str(raw: str) -> Option<u32> {
+    let t: str = raw.trim()
+    if t.contains(".") {
+        let b: [u8] = t
+        let dot: u64 = for i in 0..b.len() {
+            if b[i] == 0x2eu8 { break i }
+        } else {
+            return .None
+        }
+        let .Some(hi) = parse_u32_decimal(t[0u64..dot]) else { return .None }
+        let .Some(lo) = parse_u32_decimal(t[dot + 1u64..b.len()]) else { return .None }
+        if hi > 65_535u32 || lo > 65_535u32 { return .None }
+        return .Some((hi << 16u32) | lo)
+    }
+    parse_u32_decimal(t)
+}
+
+/// Parses an Arista EOS `asPath` string (e.g. `"65001 65002 {65003 65004}"`) into `(asns, ends_in_as_set)`.
+pub fn parse_as_path_str(raw: str) -> (Vec<u32>, bool) {
+    let trimmed: str = raw.trim()
+    let ends_set: bool = trimmed.ends_with("}")
+    let b: [u8] = trimmed
+    let out: Vec<u32> = []
+    let i: u64 = 0u64
+    while i < b.len() {
+        while i < b.len() && (b[i] < 0x30u8 || b[i] > 0x39u8) {
+            i += 1u64
+        }
+        let start: u64 = i
+        while i < b.len() && ((b[i] >= 0x30u8 && b[i] <= 0x39u8) || b[i] == 0x2eu8) {
+            i += 1u64
+        }
+        if i > start {
+            if parse_asn_str(trimmed[start..i]) is .Some(asn) {
+                out.push(asn)
+            }
+        }
+    }
+    (out, ends_set)
+}
+
+priv fn map_eos_rpki(validity: str) -> lg.core.RovStatus {
+    if validity == "valid" { return .Valid }
+    if validity == "invalid" { return .Invalid }
+    if validity == "notFound" || validity == "unknown" { return .Unknown }
+    .Unverified
+}
+
+priv fn json_str_or(obj: std.json.Value, key: str, fallback: str) -> str {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str() ?? fallback.clone(),
+        .None => fallback.clone(),
+    }
+}
+
+priv fn json_u32_or(obj: std.json.Value, key: str, fallback: u32) -> u32 {
+    match obj.get_view(key) {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => if n <= 4_294_967_295u64 { n.to_u32() } else { fallback },
+            .None => match v.as_i64() {
+                .Some(n) if n >= 0i64 && n <= 4_294_967_295i64 => n.to_u32(),
+                _ => match v.as_str() {
+                    .Some(s) => parse_asn_str(s) ?? fallback,
+                    .None => fallback,
+                },
+            },
+        },
+        .None => fallback,
+    }
+}
+
+priv fn json_i64_or(obj: std.json.Value, key: str, fallback: i64) -> i64 {
+    match obj.get_view(key) {
+        .Some(v) => v.as_i64() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn json_bool_or(obj: std.json.Value, key: str, fallback: bool) -> bool {
+    match obj.get_view(key) {
+        .Some(v) => v.as_bool() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn json_object_keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                out.push(keys.get(i).clone())
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn extract_string_array(obj: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(arr) = obj.get_view(key) else { return out }
+    let n: u64 = arr.len()
+    for i in 0..n {
+        if arr.at_view(i) is .Some(elem) {
+            if elem.as_str() is .Some(s) {
+                out.push(s)
+            } else if elem.as_i64() is .Some(num) {
+                out.push(std.text.show(num))
+            }
+        }
+    }
+    out
+}
+
+priv fn format_as_path_display(asns: [u32], raw: str) -> str {
+    let trimmed: str = raw.trim()
+    if !trimmed.is_empty() {
+        return trimmed
+    }
+    let out: str = ""
+    for i in 0..asns.len() {
+        if i > 0u64 { out.push(" ") }
+        out.push(std.text.show(asns[i]))
+    }
+    out
+}
+
+/// Parses one or more Arista EOS `| json` BGP outputs (e.g. IPv4 + IPv6 responses) into a
+/// unified [[lg.core.BgpTable]], applying community filtering/labeling and computing the AS-path DAG.
+pub fn parse_arista_bgp_json(
+    responses: [str],
+    now_unix: i64,
+    fallback_vrf: str,
+    community_filter: lg.core.CommunityFilterConfig,
+) -> lg.core.BgpTable fails { lg.core.Error } {
+    let merged: lg.core.BgpTable = lg.core.BgpTable {
+        vrf: if fallback_vrf.is_empty() { "default" } else { fallback_vrf.clone() },
+        router_id: "",
+        local_asn: 0u32,
+        source: "arista_cli",
+        total_paths: 0u64,
+        routes: [],
+        graph: lg.core.AsPathGraph {},
+    }
+
+    for r in 0..responses.len() {
+        let trimmed: str = responses[r].trim()
+        if trimmed.is_empty() { continue }
+        // Locate leading JSON object brace in case EOS printed a banner line before `{`.
+        let json_slice: str = extract_json_object(trimmed)
+        let root: std.json.Value = std.json.Value.parse(json_slice) catch {
+            std.json.Bad { .. } => fail .Parse { detail: "Arista EOS BGP output was not valid JSON" }
+        }
+        let .Some(vrfs_obj) = root.get_view("vrfs") else {
+            fail .Parse { detail: "Arista EOS JSON missing 'vrfs' object" }
+        }
+        let vrf_keys: Vec<str> = json_object_keys(vrfs_obj)
+        if vrf_keys.is_empty() { continue }
+
+        // Select the requested VRF when present, otherwise the first VRF key EOS returned.
+        let chosen_vrf: str = for k in 0..vrf_keys.len() {
+            if vrf_keys[k] == fallback_vrf { break vrf_keys[k].clone() }
+        } else {
+            vrf_keys[0].clone()
+        }
+        let .Some(vrf_obj) = vrfs_obj.get_view(chosen_vrf) else { continue }
+
+        let vrf_name: str = json_str_or(vrf_obj, "vrf", chosen_vrf)
+        if !vrf_name.is_empty() { merged.vrf = vrf_name }
+        let rid: str = json_str_or(vrf_obj, "routerId", "")
+        if !rid.is_empty() && merged.router_id.is_empty() { merged.router_id = rid }
+        let local_asn: u32 = json_u32_or(vrf_obj, "asn", 0u32)
+        if local_asn > 0u32 && merged.local_asn == 0u32 { merged.local_asn = local_asn }
+
+        let .Some(entries_obj) = vrf_obj.get_view("bgpRouteEntries") else { continue }
+        let prefixes: Vec<str> = json_object_keys(entries_obj)
+        for pi in 0..prefixes.len() {
+            let pfx: str = prefixes[pi]
+            let .Some(entry) = entries_obj.get_view(pfx) else { continue }
+            let .Some(paths_arr) = entry.get_view("bgpRoutePaths") else { continue }
+            let pcount: u64 = paths_arr.len()
+            for j in 0..pcount {
+                let .Some(path_obj) = paths_arr.at_view(j) else { continue }
+                let route: lg.core.BgpRoute = parse_eos_path(
+                    pfx,
+                    path_obj,
+                    merged.local_asn,
+                    now_unix,
+                    community_filter,
+                )
+                merged.routes.push(route)
+                merged.total_paths += 1u64
+            }
+        }
+    }
+
+    merged.graph = build_as_path_graph(merged)
+    merged
+}
+
+priv fn parse_eos_path(
+    prefix: str,
+    path_obj: std.json.Value,
+    local_asn: u32,
+    now_unix: i64,
+    community_filter: lg.core.CommunityFilterConfig,
+) -> lg.core.BgpRoute {
+    let as_path_raw: str = match path_obj.get_view("asPathEntry") {
+        .Some(ape) => json_str_or(ape, "asPath", ""),
+        .None => "",
+    }
+    let (as_path, as_set_origin): (Vec<u32>, bool) = parse_as_path_str(as_path_raw)
+    let origin_as: Option<u32> = if as_set_origin {
+        .None
+    } else if !as_path.is_empty() {
+        .Some(as_path[as_path.len() - 1u64])
+    } else if local_asn > 0u32 {
+        .Some(local_asn)
+    } else {
+        .None
+    }
+
+    let active: bool = match path_obj.get_view("routeType") {
+        .Some(rt) => json_bool_or(rt, "active", false),
+        .None => false,
+    }
+    let valid: bool = match path_obj.get_view("routeType") {
+        .Some(rt) => json_bool_or(rt, "valid", true),
+        .None => true,
+    }
+    let suppressed: bool = match path_obj.get_view("routeType") {
+        .Some(rt) => json_bool_or(rt, "suppressed", false),
+        .None => false,
+    }
+    let origin_str: str = match path_obj.get_view("routeType") {
+        .Some(rt) => json_str_or(rt, "origin", "IGP"),
+        .None => "IGP",
+    }
+    let rov: lg.core.RovStatus = match path_obj.get_view("routeType") {
+        .Some(rt) => map_eos_rpki(json_str_or(rt, "originValidity", "notVerified")),
+        .None => .Unverified,
+    }
+
+    let peer_addr: str = match path_obj.get_view("peerEntry") {
+        .Some(pe) => json_str_or(pe, "peerAddr", ""),
+        .None => "",
+    }
+    let peer_rid: str = match path_obj.get_view("peerEntry") {
+        .Some(pe) => json_str_or(pe, "peerRouterId", ""),
+        .None => "",
+    }
+
+    let raw_comms: Vec<str> = []
+    let raw_ext_comms: Vec<str> = []
+    if path_obj.get_view("routeDetail") is .Some(rd) {
+        if !rd.is_null() {
+            let std_c: Vec<str> = extract_string_array(rd, "communityList")
+            for c in 0..std_c.len() { raw_comms.push(std_c[c].clone()) }
+            let lg_c: Vec<str> = extract_string_array(rd, "largeCommunityList")
+            for c in 0..lg_c.len() { raw_comms.push(lg_c[c].clone()) }
+            let ext_c: Vec<str> = extract_string_array(rd, "extCommunityList")
+            for c in 0..ext_c.len() { raw_ext_comms.push(ext_c[c].clone()) }
+        }
+    }
+
+    let ts: i64 = json_i64_or(path_obj, "timestamp", now_unix)
+    let age_secs: i64 = if now_unix > ts && ts > 0i64 { now_unix - ts } else { 0i64 }
+
+    lg.core.BgpRoute {
+        prefix: prefix.clone(),
+        active,
+        valid,
+        suppressed,
+        next_hop: json_str_or(path_obj, "nextHop", ""),
+        as_path: as_path.clone(),
+        as_path_display: format_as_path_display(as_path, as_path_raw),
+        as_set_origin,
+        origin_as,
+        origin: origin_str,
+        local_pref: json_u32_or(path_obj, "localPreference", 100u32),
+        med: json_u32_or(path_obj, "med", 0u32),
+        weight: json_u32_or(path_obj, "weight", 0u32),
+        communities: filter_and_label_communities(raw_comms, community_filter),
+        ext_communities: filter_and_label_communities(raw_ext_comms, community_filter),
+        peer_addr,
+        peer_rid,
+        age_secs,
+        reason_not_best: json_str_or(path_obj, "reasonNotBestpath", ""),
+        rov,
+        aspa: .Unverified,
+    }
+}
+
+priv fn extract_json_object(raw: str) -> str {
+    let b: [u8] = raw
+    let start: u64 = for i in 0..b.len() {
+        if b[i] == 0x7bu8 { break i }
+    } else {
+        return raw.clone()
+    }
+    let end: u64 = b.len()
+    while end > start && b[end - 1u64] != 0x7du8 {
+        end -= 1u64
+    }
+    if end > start { raw[start..end].clone() } else { raw.clone() }
+}
