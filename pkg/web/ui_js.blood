@@ -219,6 +219,7 @@ pub const UI_APP_JS: str = r"(function() {
       if (cur.field_kind === 'select') {
         textWrap.classList.add('hidden');
         sel.classList.remove('hidden');
+        sel.multiple = !!cur.multiple;
         clear(sel);
         (cur.options || []).forEach(function(opt) {
           sel.appendChild(el('option', { value: opt.value, text: opt.name + (opt.description ? ' — ' + opt.description : '') }));
@@ -226,9 +227,53 @@ pub const UI_APP_JS: str = r"(function() {
       } else {
         sel.classList.add('hidden');
         textWrap.classList.remove('hidden');
-        byId('target-input').placeholder = cur.description || 'Enter target';
+        var hint = cur.description || 'Enter target';
+        if (cur.multiple) hint += ' (comma or space separated)';
+        byId('target-input').placeholder = hint;
       }
     }
+  }
+
+  function setTargetControlValue(val) {
+    var cur = activeDirective();
+    if (cur && cur.field_kind === 'select') {
+      var sel = byId('target-select');
+      var parts = Array.isArray(val) ? val : String(val || '').split(/[\s,]+/).filter(Boolean);
+      if (cur.multiple) {
+        for (var i = 0; i < sel.options.length; i++) {
+          sel.options[i].selected = parts.indexOf(sel.options[i].value) !== -1;
+        }
+      } else if (parts.length > 0) {
+        for (var j = 0; j < sel.options.length; j++) {
+          if (sel.options[j].value === parts[0]) {
+            sel.value = parts[0];
+            break;
+          }
+        }
+      }
+    } else {
+      byId('target-input').value = Array.isArray(val) ? val.join(', ') : String(val || '');
+      updateDnsButton();
+    }
+  }
+
+  function readTargetPayload(cur) {
+    if (cur.field_kind === 'select') {
+      var sel = byId('target-select');
+      if (cur.multiple) {
+        var chosen = [];
+        for (var i = 0; i < sel.options.length; i++) {
+          if (sel.options[i].selected) chosen.push(sel.options[i].value);
+        }
+        return chosen;
+      }
+      return sel.value;
+    }
+    var raw = byId('target-input').value.trim();
+    if (cur.multiple) {
+      return raw ? raw.split(/[\s,]+/).filter(Boolean) : [];
+    }
+    return raw;
   }
 
   function renderDemoPresets() {
@@ -334,7 +379,7 @@ pub const UI_APP_JS: str = r"(function() {
 
   function closeModal() { byId('modal-backdrop').classList.add('hidden'); }
 
-  function showStatusModal() {
+  function buildStatusModalBody() {
     var wrap = el('div', { style: 'display:flex;flex-direction:column;gap:0.9rem;' });
     var bmp = state.status ? state.status.bmp : null;
     var rpki = state.status ? state.status.rpki : null;
@@ -367,7 +412,20 @@ pub const UI_APP_JS: str = r"(function() {
     } else {
       wrap.appendChild(el('div', { 'class': 'loc-desc', text: 'No BMP v3 routers currently connected.' }));
     }
-    openModal('Live Control-Plane Telemetry (BMP v3 & RPKI-RTR)', wrap);
+    return wrap;
+  }
+
+  function showStatusModal() {
+    openModal('Live Control-Plane Telemetry (BMP v3 & RPKI-RTR)', buildStatusModalBody());
+    apiFetch('/api/v1/status').then(function(fresh) {
+      state.status = fresh;
+      renderStatusPills();
+      if (!byId('modal-backdrop').classList.contains('hidden')) {
+        var body = byId('modal-body');
+        clear(body);
+        body.appendChild(buildStatusModalBody());
+      }
+    }).catch(function() {});
   }
 
   function loadHistory() {
@@ -419,9 +477,9 @@ pub const UI_APP_JS: str = r"(function() {
             onClick: function() {
               state.selectedLocations = h.locations.slice();
               state.queryType = h.query_type;
-              byId('target-input').value = h.target;
               renderLocations();
               renderQueryTypes();
+              setTargetControlValue(h.target);
               closeModal();
               runQueries(false);
             }
@@ -520,7 +578,7 @@ pub const UI_APP_JS: str = r"(function() {
       svg.appendChild(svgEl('path', {
         d: d,
         fill: 'none',
-        stroke: e.active_path ? '#e11d48' : 'rgba(148,163,184,0.38)',
+        stroke: e.active_path ? 'var(--accent)' : 'var(--border-strong)',
         'stroke-width': e.active_path ? '2.6' : '1.6',
         'stroke-dasharray': e.active_path ? '' : '5 4'
       }));
@@ -529,10 +587,10 @@ pub const UI_APP_JS: str = r"(function() {
     // Nodes
     nodes.forEach(function(n) {
       var p = posByAsn[n.asn];
-      var stroke = n.role === 'local' ? '#38bdf8' : (n.role === 'origin' ? '#10b981' : (n.active_path ? '#e11d48' : 'rgba(148,163,184,0.45)'));
-      var fill = n.active_path ? 'rgba(225,29,72,0.12)' : 'rgba(15,23,42,0.65)';
-      if (n.role === 'origin') fill = 'rgba(16,185,129,0.14)';
-      if (n.role === 'local') fill = 'rgba(56,189,248,0.14)';
+      var stroke = n.role === 'local' ? 'var(--blue)' : (n.role === 'origin' ? 'var(--emerald)' : (n.active_path ? 'var(--accent)' : 'var(--border-strong)'));
+      var fill = n.active_path ? 'var(--accent-soft)' : 'var(--bg-subtle)';
+      if (n.role === 'origin') fill = 'var(--emerald-soft)';
+      if (n.role === 'local') fill = 'var(--blue-soft)';
 
       var g = svgEl('g', { style: 'cursor:pointer;' }, [
         svgEl('rect', {
@@ -558,7 +616,7 @@ pub const UI_APP_JS: str = r"(function() {
           x: p.x + nodeW / 2,
           y: p.y + 34,
           'text-anchor': 'middle',
-          fill: '#94a3b8',
+          fill: 'var(--text-muted)',
           'font-family': 'var(--sans)',
           'font-size': '9.8'
         }, n.org.length > 18 ? n.org.slice(0, 17) + '…' : n.org) : null
@@ -697,7 +755,8 @@ pub const UI_APP_JS: str = r"(function() {
         el('thead', null, el('tr', null, [
           el('th', { text: 'Hop' }),
           el('th', { text: 'Host / Responder' }),
-          el('th', { text: 'MPLS' }),
+          el('th', { text: 'ASN' }),
+          el('th', { text: 'MPLS / Flags' }),
           el('th', { text: 'Loss' }),
           el('th', { text: 'Min' }),
           el('th', { text: 'Avg' }),
@@ -714,10 +773,24 @@ pub const UI_APP_JS: str = r"(function() {
             el('span', { 'class': 'rtt-bar-fill', style: 'width:' + pct + '%;background:' + barColor + ';' })
           ]);
           var hostLabel = h.hostname ? (h.hostname + ' (' + h.responder + ')') : (h.responder || '* * *');
+          if (h.responders && h.responders.length > 1) {
+            hostLabel += ' (+' + (h.responders.length - 1) + ' ECMP: ' + h.responders.slice(1).join(', ') + ')';
+          }
+          var flagBadges = [];
+          if (h.mpls_labels && h.mpls_labels.length) {
+            h.mpls_labels.forEach(function(m) { flagBadges.push(badge(m, 'violet')); });
+          }
+          if (h.icmp_code) {
+            flagBadges.push(badge('ICMP ' + h.icmp_code, 'rose'));
+          }
+          var asnCell = h.asn
+            ? badge('AS' + h.asn + (h.org ? ' · ' + h.org : ''), 'blue')
+            : el('span', { 'class': 'loc-desc', text: '-' });
           return el('tr', null, [
             el('td', { 'class': 'mono', text: String(h.hop) }),
             el('td', { 'class': 'mono', text: hostLabel }),
-            el('td', null, (h.mpls_labels && h.mpls_labels.length) ? el('div', { 'class': 'comm-wrap' }, h.mpls_labels.map(function(m) { return badge(m, 'violet'); })) : el('span', { 'class': 'loc-desc', text: '-' })),
+            el('td', null, asnCell),
+            el('td', null, flagBadges.length ? el('div', { 'class': 'comm-wrap' }, flagBadges) : el('span', { 'class': 'loc-desc', text: '-' })),
             el('td', null, badge(lossPct, lossTone)),
             el('td', { 'class': 'mono', text: fmtMs(h.min_ms_x100) }),
             el('td', { 'class': 'mono', text: fmtMs(h.avg_ms_x100) }),
@@ -874,7 +947,8 @@ pub const UI_APP_JS: str = r"(function() {
   }
 
   function runSingleLocation(locId, locName, qtype, target, force, existingEntry) {
-    var entry = existingEntry || { location_id: locId, location_name: locName, query_type: qtype, target: target, loading: true, data: null, error: null };
+    var dispTarget = Array.isArray(target) ? target.join(' ') : String(target);
+    var entry = existingEntry || { location_id: locId, location_name: locName, query_type: qtype, target: dispTarget, loading: true, data: null, error: null };
     entry.loading = true;
     entry.error = null;
     if (!existingEntry) state.results.push(entry);
@@ -887,6 +961,9 @@ pub const UI_APP_JS: str = r"(function() {
     }).then(function(data) {
       entry.loading = false;
       entry.data = data;
+      if (force && data && data.cached && data.refresh_in > 0) {
+        toast('Refresh cooldown active — try again in ' + data.refresh_in + 's');
+      }
       renderResults();
       return data;
     }).catch(function(err) {
@@ -905,19 +982,21 @@ pub const UI_APP_JS: str = r"(function() {
       errEl.classList.remove('hidden');
       return;
     }
-    var target = cur.field_kind === 'select' ? byId('target-select').value : byId('target-input').value.trim();
-    if (!target) {
+    var target = readTargetPayload(cur);
+    var isEmpty = Array.isArray(target) ? target.length === 0 : !target;
+    if (isEmpty) {
       errEl.textContent = 'Enter a query target first.';
       errEl.classList.remove('hidden');
       return;
     }
+    var histTarget = Array.isArray(target) ? target.join(' ') : target;
     state.shareView = null;
     byId('share-banner').classList.add('hidden');
     state.results = [];
 
     var locs = state.devices.filter(function(d) { return state.selectedLocations.indexOf(d.id) !== -1; });
     if (cur.retain) {
-      saveHistoryEntry({ query_type: cur.id, target: target, locations: locs.map(function(l) { return l.id; }), ts: Date.now() });
+      saveHistoryEntry({ query_type: cur.id, target: histTarget, locations: locs.map(function(l) { return l.id; }), ts: Date.now() });
     }
     locs.forEach(function(dev) {
       runSingleLocation(dev.id, dev.name, cur.id, target, force, null);
@@ -947,9 +1026,9 @@ pub const UI_APP_JS: str = r"(function() {
           onClick: function() {
             state.selectedLocations = [sh.result.location_id];
             state.queryType = sh.query_type;
-            byId('target-input').value = sh.target;
             renderLocations();
             renderQueryTypes();
+            setTargetControlValue(sh.target);
             window.history.replaceState({}, '', '/');
             runQueries(false);
           }
@@ -1001,8 +1080,7 @@ pub const UI_APP_JS: str = r"(function() {
     renderQueryTypes();
     renderDemoPresets();
     if (target) {
-      byId('target-input').value = target;
-      updateDnsButton();
+      setTargetControlValue(target);
     }
   }
 
@@ -1030,9 +1108,12 @@ pub const UI_APP_JS: str = r"(function() {
     byId('target-input').addEventListener('input', updateDnsButton);
     byId('myip-btn').addEventListener('click', function() {
       apiFetch('/api/v1/myip').then(function(data) {
-        if (data && data.ip) {
+        if (data && data.ip && data.detected !== false && data.ip !== 'direct' && data.ip !== 'anonymous') {
           byId('target-input').value = data.ip;
+          updateDnsButton();
           toast('Inserted your IP: ' + data.ip);
+        } else {
+          toast('Client IP unavailable (bind behind a trusted reverse proxy to enable My IP)');
         }
       }).catch(function(err) { toast('Could not detect IP: ' + err.message); });
     });
@@ -1078,6 +1159,9 @@ pub const UI_APP_JS: str = r"(function() {
       state.status = all[2];
 
       initTheme(state.info.default_theme);
+      if (state.info.accent_color && /^#[0-9a-fA-F]{3,6}$/.test(state.info.accent_color)) {
+        document.documentElement.style.setProperty('--accent', state.info.accent_color);
+      }
       document.title = state.info.title + ' · ' + state.info.org_name;
       byId('site-title').textContent = state.info.title;
       byId('site-asn').textContent = 'AS' + state.info.primary_asn;
@@ -1088,7 +1172,9 @@ pub const UI_APP_JS: str = r"(function() {
       var nav = byId('nav-links');
       clear(nav);
       (state.info.links || []).forEach(function(l) {
-        nav.appendChild(el('a', { href: l.url, target: '_blank', rel: 'noopener noreferrer', 'class': 'nav-link', text: l.label }));
+        if (/^https?:\/\//i.test(l.url) || (l.url.indexOf('/') === 0 && l.url.indexOf('//') !== 0)) {
+          nav.appendChild(el('a', { href: l.url, target: '_blank', rel: 'noopener noreferrer', 'class': 'nav-link', text: l.label }));
+        }
       });
 
       if (state.devices.length > 0) {

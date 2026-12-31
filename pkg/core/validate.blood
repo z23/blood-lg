@@ -32,6 +32,73 @@ pub fn validate_vrf_name(vrf: str) -> str fails { Error } {
     vrf.clone()
 }
 
+/// Validates a device/directive identifier (`^[A-Za-z0-9_.-]{1,64}$`, safe for URLs and metrics labels).
+pub fn validate_identifier(raw: str, field: str) -> str fails { Error } {
+    let b: [u8] = raw
+    if b.is_empty() || b.len() > 64u64 {
+        fail .Config { detail: "${field} '${raw}' must be 1 to 64 characters" }
+    }
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        let ok: bool =
+            (c >= 0x41u8 && c <= 0x5au8) ||
+            (c >= 0x61u8 && c <= 0x7au8) ||
+            (c >= 0x30u8 && c <= 0x39u8) ||
+            c == 0x5fu8 || c == 0x2eu8 || c == 0x2du8
+        if !ok {
+            fail .Config { detail: "${field} '${raw}' contains invalid characters (allowed: A-Z, a-z, 0-9, '_', '.', '-')" }
+        }
+    }
+    raw.clone()
+}
+
+/// Validates an SSH username (no leading '-', whitespace, '@', ':', or control characters).
+pub fn validate_ssh_username(raw: str, field: str) -> str fails { Error } {
+    let b: [u8] = raw
+    if b.is_empty() {
+        return ""
+    }
+    if b.len() > 128u64 || b[0] == 0x2du8 {
+        fail .Config { detail: "invalid ${field} '${raw}'" }
+    }
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c <= 0x20u8 || c >= 0x7fu8 || c == 0x40u8 || c == 0x3au8 || c == 0x22u8 || c == 0x27u8 {
+            fail .Config { detail: "${field} contains disallowed characters" }
+        }
+    }
+    raw.clone()
+}
+
+/// Validates a filesystem path passed to OpenSSH (`-i`, `UserKnownHostsFile`) so option smuggling is impossible.
+pub fn validate_ssh_file_path(raw: str, field: str) -> str fails { Error } {
+    let b: [u8] = raw
+    if b.is_empty() || b.len() > 512u64 || b[0] == 0x2du8 {
+        fail .Config { detail: "invalid ${field} path '${raw}'" }
+    }
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c < 0x20u8 || c == 0x7fu8 || c == 0x22u8 || c == 0x27u8 || c == 0x2cu8 || c == 0x20u8 {
+            fail .Config { detail: "${field} path '${raw}' contains whitespace, quotes, commas, or control characters" }
+        }
+    }
+    raw.clone()
+}
+
+/// Validates a configured device or jump-host address (IPv4, IPv6, or RFC 1123 hostname; no leading '-').
+pub fn validate_endpoint_host(raw: str, field: str) -> str fails { Error } {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() || trimmed.starts_with("-") {
+        fail .Config { detail: "invalid ${field} '${raw}'" }
+    }
+    if (try std.sys.IpAddr.parse(trimmed)).is_ok() {
+        return trimmed
+    }
+    validate_hostname(trimmed) catch {
+        _ => fail .Config { detail: "${field} '${raw}' must be a valid IP address or RFC 1123 hostname" }
+    }
+}
+
 /// Character allowlist policy for `validate_target_chars`.
 @derive(std.Eq, std.Show, Copy)
 pub struct TargetCharPolicy {
@@ -129,6 +196,7 @@ pub struct IpClassPolicy {
     pub allow_loopback: bool = false,
     pub allow_link_local: bool = false,
     pub allow_private: bool = true,
+    pub allow_cgnat: bool = true,
     pub allow_multicast: bool = false,
     pub allow_prefix: bool = true,
     pub ge: u8 = 0u8,
@@ -139,10 +207,40 @@ priv fn v4_is_unspecified(p: net.prefix.Ipv4Prefix) -> bool {
     p.bits() == 0u32 && p.len() >= 8u8
 }
 
+priv fn v4_is_benchmarking(p: net.prefix.Ipv4Prefix) -> bool {
+    // 198.18.0.0/15 (RFC 2544 benchmarking).
+    p.len() >= 15u8 && (p.bits() >> 17u32) == 0x6309u32
+}
+
 priv fn v4_is_reserved(p: net.prefix.Ipv4Prefix) -> bool {
     // 240.0.0.0/4 (Class E / reserved, incl. 255.255.255.255) and 0.0.0.0/8 ("this network").
     let hi: u8 = (p.bits() >> 24u32).to_u8()
     (hi >= 240u8 && p.len() >= 4u8) || (hi == 0u8 && p.len() >= 8u8 && !v4_is_unspecified(p))
+}
+
+priv fn v6_embedded_v4(p: net.prefix.Ipv6Prefix) -> Option<net.prefix.Ipv4Prefix> {
+    // IPv4-mapped `::ffff:0:0/96`.
+    if p.len() >= 96u8 && p.hi() == 0u64 && (p.lo() >> 32u64) == 0xffffu64 {
+        let v4_bits: u32 = (p.lo() & 0xffff_ffffu64).to_u32()
+        let v4_len: u8 = p.len() - 96u8
+        return (try net.prefix.Ipv4Prefix.from_bits(v4_bits, v4_len)).ok()
+    }
+    // RFC 6052 / RFC 8215 NAT64 well-known `64:ff9b::/96` and local-use `64:ff9b:1::/48` (at `/96+`).
+    if p.len() >= 96u8 && (p.hi() == 0x0064_ff9b_0000_0000u64 || (p.hi() >> 16u64) == 0x0064_ff9b_0001u64) {
+        let v4_bits: u32 = (p.lo() & 0xffff_ffffu64).to_u32()
+        let v4_len: u8 = p.len() - 96u8
+        return (try net.prefix.Ipv4Prefix.from_bits(v4_bits, v4_len)).ok()
+    }
+    // RFC 3056 6to4 `2002::/16` (embedded IPv4 in bits 16..48).
+    if p.len() >= 48u8 && (p.hi() >> 48u64) == 0x2002u64 {
+        let v4_bits: u32 = ((p.hi() >> 16u64) & 0xffff_ffffu64).to_u32()
+        return (try net.prefix.Ipv4Prefix.from_bits(v4_bits, 32u8)).ok()
+    }
+    .None
+}
+
+priv fn v6_is_nat64_prefix(p: net.prefix.Ipv6Prefix) -> bool {
+    p.len() >= 32u8 && (p.hi() >> 32u64) == 0x0064_ff9bu64
 }
 
 priv fn v6_is_unspecified(p: net.prefix.Ipv6Prefix) -> bool {
@@ -198,32 +296,32 @@ pub fn is_public_unicast_str(raw: str) -> bool {
                 && !p.is_link_local()
                 && !p.is_multicast()
                 && !p.is_documentation()
+                && !v4_is_benchmarking(p)
                 && !v4_is_unspecified(p)
                 && !v4_is_reserved(p)
         },
         .Ok(.V6(v6)) => {
-            // Unwrap IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`).
+            // Unwrap IPv4-mapped, NAT64, and 6to4 addresses before public-unicast classification.
             let p: net.prefix.Ipv6Prefix = match try net.prefix.Ipv6Prefix.new(v6, 128u8) {
                 .Ok(px) => px,
                 .Err(_) => return false,
             }
-            if p.hi() == 0u64 && (p.lo() >> 32u64) == 0xffffu64 {
-                let v4_bits: u32 = (p.lo() & 0xffff_ffffu64).to_u32()
-                let v4p: net.prefix.Ipv4Prefix = match try net.prefix.Ipv4Prefix.from_bits(v4_bits, 32u8) {
-                    .Ok(px) => px,
-                    .Err(_) => return false,
-                }
+            if v6_is_nat64_prefix(p) {
+                return false
+            }
+            if v6_embedded_v4(p) is .Some(v4p) {
                 return !v4p.is_private()
                     && !v4p.is_cgnat()
                     && !v4p.is_loopback()
                     && !v4p.is_link_local()
                     && !v4p.is_multicast()
                     && !v4p.is_documentation()
+                    && !v4_is_benchmarking(v4p)
                     && !v4_is_unspecified(v4p)
                     && !v4_is_reserved(v4p)
             }
-            // Documentation 2001:db8::/32.
-            if (p.hi() >> 32u64) == 0x2001_0db8u64 {
+            // Documentation 2001:db8::/32 and 6to4 supernet 2002::/16.
+            if (p.hi() >> 32u64) == 0x2001_0db8u64 || (p.hi() >> 48u64) == 0x2002u64 {
                 return false
             }
             !v6_is_unspecified(p)
@@ -306,8 +404,11 @@ priv fn check_v4_policy(p: net.prefix.Ipv4Prefix, policy: IpClassPolicy) fails {
     if p.is_multicast() && !policy.allow_multicast {
         fail .Validation { field: "target", message: "Multicast targets are not allowed." }
     }
-    if p.is_private() && !policy.allow_private {
+    if (p.is_private() || v4_is_benchmarking(p)) && !policy.allow_private {
         fail .Validation { field: "target", message: "Private targets are not allowed." }
+    }
+    if p.is_cgnat() && !policy.allow_cgnat {
+        fail .Validation { field: "target", message: "CGNAT targets (100.64.0.0/10) are not allowed." }
     }
     if v4_is_reserved(p) && !policy.allow_reserved {
         fail .Validation { field: "target", message: "Reserved targets are not allowed." }
@@ -320,6 +421,17 @@ priv fn check_v6_policy(p: net.prefix.Ipv6Prefix, policy: IpClassPolicy) fails {
             field: "target",
             message: "IPv6 prefix length /${p.len()} is outside the allowed range /${policy.ge}-/${policy.le}.",
         }
+    }
+    if v6_embedded_v4(p) is .Some(v4p) {
+        let sub_policy: IpClassPolicy = IpClassPolicy {
+            ge: 0u8,
+            le: 32u8,
+            ..policy
+        }
+        check_v4_policy(v4p, sub_policy)?
+    }
+    if v6_is_nat64_prefix(p) && !policy.allow_private {
+        fail .Validation { field: "target", message: "NAT64 transition targets are not allowed." }
     }
     if v6_is_loopback(p) && !policy.allow_loopback {
         fail .Validation { field: "target", message: "Loopback targets are not allowed." }
@@ -378,30 +490,76 @@ priv fn split_char(s: str, sep: u8) -> Vec<str> {
     out
 }
 
-/// Validates a BGP community query target against standard (`ASN16:VAL16`), large
-/// (`ASN32:VAL32:VAL32`), raw 32-bit unsigned, and extended (`target:`/`origin:` RFC 4360/5668)
-/// grammars. Rejects trailing keywords, leading zeros, and out-of-range integers.
-pub fn validate_bgp_community(raw: str) -> str fails { Error } {
+/// Normalized BGP community representation unifying Arista EOS CLI (`community`, `large-community`,
+/// `extcommunity rt|soo`) and `net.bgp` BMP RIB (`ASN:VAL`, `A:B:C`, `rt:A:V`, `soo:A:V`).
+@derive(std.Eq, std.Show)
+pub enum BgpCommunityKind {
+    Standard { pair: str, eos_arg: str, match_all: bool },
+    Large { canonical: str },
+    Extended { is_rt: bool, admin_val: str },
+}
+
+pub fn BgpCommunityKind.canonical(k: BgpCommunityKind) -> str {
+    match k {
+        .Standard { pair, eos_arg, match_all } => if match_all { eos_arg.clone() } else { pair.clone() },
+        .Large { canonical } => canonical.clone(),
+        .Extended { is_rt, admin_val } => if is_rt { "rt:${admin_val}" } else { "soo:${admin_val}" },
+    }
+}
+
+/// Parses and validates a BGP community query target against standard (`ASN16:VAL16` or well-known),
+/// large (`ASN32:VAL32:VAL32`), raw 32-bit unsigned, and extended (`rt:`/`target:`/`soo:`/`origin:`
+/// RFC 4360/5668) grammars. Rejects trailing keywords, leading zeros, and out-of-range integers.
+pub fn parse_bgp_community(raw: str) -> BgpCommunityKind fails { Error } {
     validate_target_chars(raw, TargetCharPolicy {})?
     let trimmed: str = raw.trim()
     if trimmed.len() > MAX_BGP_TARGET_LEN {
         fail .Validation { field: "target", message: "BGP community target is too long." }
     }
-    // Well-known RFC 1997 community keywords.
-    if trimmed == "no-export" || trimmed == "no-advertise" || trimmed == "local-as" || trimmed == "internet" {
-        return trimmed.clone()
+    let lower: str = std.text.ascii_lower_str(trimmed)
+    // Well-known RFC 1997 / 7999 / 8326 / 9494 community keywords.
+    if lower == "no-export" {
+        return .Standard { pair: "65535:65281", eos_arg: "no-export", match_all: false }
     }
-    // Extended community (`target:ADMIN:VAL` or `origin:ADMIN:VAL`).
-    let is_ext: bool = trimmed.starts_with("target:") || trimmed.starts_with("origin:")
-    if is_ext {
-        let rest: str = if trimmed.starts_with("target:") {
-            trimmed[7u64..trimmed.len()].clone()
-        } else {
-            trimmed[7u64..trimmed.len()].clone()
-        }
+    if lower == "no-advertise" {
+        return .Standard { pair: "65535:65282", eos_arg: "no-advertise", match_all: false }
+    }
+    if lower == "local-as" || lower == "no-export-subconfed" {
+        return .Standard { pair: "65535:65283", eos_arg: "local-as", match_all: false }
+    }
+    if lower == "internet" {
+        return .Standard { pair: "0:0", eos_arg: "internet", match_all: true }
+    }
+    if lower == "graceful-shutdown" {
+        return .Standard { pair: "65535:0", eos_arg: "65535:0", match_all: false }
+    }
+    if lower == "blackhole" {
+        return .Standard { pair: "65535:666", eos_arg: "65535:666", match_all: false }
+    }
+    if lower == "no-peer" {
+        return .Standard { pair: "65535:65284", eos_arg: "65535:65284", match_all: false }
+    }
+    if lower == "llgr-stale" {
+        return .Standard { pair: "65535:6", eos_arg: "65535:6", match_all: false }
+    }
+
+    // Extended community (`rt:` / `target:` or `soo:` / `origin:`).
+    let ext_prefix_info: Option<(bool, u64)> = if lower.starts_with("target:") {
+        .Some((true, 7u64))
+    } else if lower.starts_with("rt:") {
+        .Some((true, 3u64))
+    } else if lower.starts_with("origin:") {
+        .Some((false, 7u64))
+    } else if lower.starts_with("soo:") {
+        .Some((false, 4u64))
+    } else {
+        .None
+    }
+    if ext_prefix_info is .Some((is_rt, pfx_len)) {
+        let rest: str = trimmed[pfx_len..trimmed.len()].clone()
         let parts: Vec<str> = split_char(rest, 0x3au8)
         if parts.len() != 2u64 {
-            fail .Validation { field: "target", message: "Extended community must have format target:ADMIN:VALUE or origin:ADMIN:VALUE." }
+            fail .Validation { field: "target", message: "Extended community must have format rt:ADMIN:VALUE (or target:/soo:/origin:)." }
         }
         let admin: str = parts[0]
         let val_s: str = parts[1]
@@ -426,21 +584,31 @@ pub fn validate_bgp_community(raw: str) -> str fails { Error } {
         if parse_decimal_u64(val_s, max_v).is_none() {
             fail .Validation { field: "target", message: "Extended community value must be 0-${max_v}." }
         }
-        return trimmed.clone()
+        let canon_admin: str = if dots.len() == 2u64 {
+            let hi: u64 = parse_decimal_u64(dots[0], 65_535u64) ?? 0u64
+            let lo: u64 = parse_decimal_u64(dots[1], 65_535u64) ?? 0u64
+            "${(hi << 16u64) | lo}"
+        } else {
+            admin.clone()
+        }
+        return .Extended { is_rt, admin_val: "${canon_admin}:${val_s}" }
     }
 
     let parts: Vec<str> = split_char(trimmed, 0x3au8)
     if parts.len() == 1u64 {
-        if parse_decimal_u64(parts[0], 4_294_967_295u64).is_none() {
+        let .Some(raw32) = parse_decimal_u64(parts[0], 4_294_967_295u64) else {
             fail .Validation { field: "target", message: "BGP community must be ASN:VALUE, ASN:DATA1:DATA2, or a 32-bit integer." }
         }
-        return trimmed.clone()
+        let hi: u64 = (raw32 >> 16u64) & 0xffffu64
+        let lo: u64 = raw32 & 0xffffu64
+        let pair: str = "${hi}:${lo}"
+        return .Standard { pair: pair.clone(), eos_arg: pair, match_all: false }
     }
     if parts.len() == 2u64 {
         if parse_decimal_u64(parts[0], 65_535u64).is_none() || parse_decimal_u64(parts[1], 65_535u64).is_none() {
             fail .Validation { field: "target", message: "Standard BGP community parts must be integers between 0 and 65535." }
         }
-        return trimmed.clone()
+        return .Standard { pair: trimmed.clone(), eos_arg: trimmed.clone(), match_all: false }
     }
     if parts.len() == 3u64 {
         if parse_decimal_u64(parts[0], 4_294_967_295u64).is_none()
@@ -449,9 +617,15 @@ pub fn validate_bgp_community(raw: str) -> str fails { Error } {
         {
             fail .Validation { field: "target", message: "Large BGP community parts must be 32-bit unsigned integers." }
         }
-        return trimmed.clone()
+        return .Large { canonical: trimmed.clone() }
     }
     fail .Validation { field: "target", message: "BGP community has too many colon-separated parts." }
+}
+
+/// Validates and canonicalizes a BGP community target string.
+pub fn validate_bgp_community(raw: str) -> str fails { Error } {
+    let parsed: BgpCommunityKind = parse_bgp_community(raw)?
+    parsed.canonical()
 }
 
 /// Validates a BGP AS-path regular expression target.
@@ -506,15 +680,30 @@ pub fn validate_bgp_aspath(raw: str) -> str fails { Error } {
 }
 
 /// Converts a Cisco/Arista `_`-delimited AS-path regex into a standard linear-time `pkg/regex`
-/// pattern for matching space-separated AS paths (e.g. `_65001_` -> `(^| )65001($| )`).
+/// pattern for matching AS paths (including `{...}` AS_SETs, `(...)` confederations, commas, and
+/// spaces) without corrupting `[...]` character classes.
 pub fn aspath_to_linear_regex(expr: str) -> str {
     let b: [u8] = expr
     let out: str = ""
+    let in_class: bool = false
+    let class_start: u64 = 0u64
     for i in 0..b.len() {
-        if b[i] == 0x5fu8 {
-            out.push("(^| |$)")
+        let c: u8 = b[i]
+        if !in_class && c == 0x5bu8 {
+            in_class = true
+            class_start = i
+            out.push_byte(c & 0x7fu8)
+        } else if in_class && c == 0x5du8 && !(i == class_start + 1u64 || (i == class_start + 2u64 && b[class_start + 1u64] == 0x5eu8)) {
+            in_class = false
+            out.push_byte(c & 0x7fu8)
+        } else if c == 0x5fu8 {
+            if in_class {
+                out.push(",{}() ")
+            } else {
+                out.push("(?:^|[,{}() ]|$)")
+            }
         } else {
-            out.push_byte(b[i] & 0x7fu8)
+            out.push_byte(c & 0x7fu8)
         }
     }
     out

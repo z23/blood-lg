@@ -91,6 +91,23 @@ priv fn looks_like_ip(s: str) -> bool {
     (try std.sys.IpAddr.parse(s)).is_ok()
 }
 
+priv fn is_icmp_annotation(tok: str) -> bool {
+    let b: [u8] = tok
+    if b.len() < 2u64 || b.len() > 5u64 || b[0] != 0x21u8 {
+        return false
+    }
+    let c1: u8 = b[1]
+    (c1 >= 0x41u8 && c1 <= 0x5au8) || (c1 >= 0x30u8 && c1 <= 0x39u8) || c1 == 0x3fu8
+}
+
+priv fn add_unique_str(mut list: Vec<str>, item: str) {
+    if item.is_empty() { return }
+    for i in 0..list.len() {
+        if list[i] == item { return }
+    }
+    list.push(item.clone())
+}
+
 /// Parses Arista EOS / standard Linux-style traceroute output into structured hops & probe stats.
 pub fn parse_traceroute(target: str, vrf: str, raw_text: str) -> lg.core.TracerouteResult {
     let lines: Vec<str> = split_lines(raw_text)
@@ -154,6 +171,27 @@ pub fn parse_traceroute(target: str, vrf: str, raw_text: str) -> lg.core.Tracero
                 ti += 1u64
                 continue
             }
+            // ICMP unreachable annotation e.g. `!X`, `!H`, `!N`, `!P`, `!10`
+            if is_icmp_annotation(tok) {
+                let p_len: u64 = hops[current_idx].probes.len()
+                if p_len > 0u64 && hops[current_idx].probes[p_len - 1u64].icmp_code.is_empty() {
+                    hops[current_idx].probes[p_len - 1u64].icmp_code = tok.clone()
+                } else {
+                    hops[current_idx].probes.push(lg.core.TracerouteProbe {
+                        responder: cur_ip.clone(),
+                        hostname: cur_host.clone(),
+                        rtt_ms_x100: .None,
+                        timeout: true,
+                        icmp_code: tok.clone(),
+                        mpls_labels: cur_mpls.clone(),
+                    })
+                }
+                if hops[current_idx].icmp_code.is_empty() {
+                    hops[current_idx].icmp_code = tok.clone()
+                }
+                ti += 1u64
+                continue
+            }
             // MPLS tag e.g. `[MPLS: Label 24001 Exp 0]`
             if tok.starts_with("[MPLS:") {
                 let mpls_str: str = tok.clone()
@@ -163,8 +201,8 @@ pub fn parse_traceroute(target: str, vrf: str, raw_text: str) -> lg.core.Tracero
                     mpls_str.push(tokens[ti])
                     ti += 1u64
                 }
-                cur_mpls.push(mpls_str.clone())
-                hops[current_idx].mpls_labels.push(mpls_str)
+                add_unique_str(mut cur_mpls, mpls_str)
+                add_unique_str(mut hops[current_idx].mpls_labels, mpls_str)
                 continue
             }
             // RTT pair: `<num> ms`
@@ -184,6 +222,7 @@ pub fn parse_traceroute(target: str, vrf: str, raw_text: str) -> lg.core.Tracero
             // `(ip)` parenthesized responder IP following a hostname or standalone.
             if strip_parens(tok) is .Some(inner) && looks_like_ip(inner) {
                 cur_ip = inner.clone()
+                add_unique_str(mut hops[current_idx].responders, inner)
                 if hops[current_idx].responder.is_empty() {
                     hops[current_idx].responder = inner
                 }
@@ -193,6 +232,7 @@ pub fn parse_traceroute(target: str, vrf: str, raw_text: str) -> lg.core.Tracero
             // Bare IP responder (e.g. `1.1.1.1  2.31 ms` or `1.1.1.1 (1.1.1.1)`).
             if looks_like_ip(tok) {
                 cur_ip = tok.clone()
+                add_unique_str(mut hops[current_idx].responders, tok)
                 if hops[current_idx].responder.is_empty() {
                     hops[current_idx].responder = tok.clone()
                 }
@@ -204,6 +244,7 @@ pub fn parse_traceroute(target: str, vrf: str, raw_text: str) -> lg.core.Tracero
                 if strip_parens(tokens[ti + 1u64]) is .Some(next_ip) && looks_like_ip(next_ip) {
                     cur_host = if tok == next_ip { "" } else { tok.clone() }
                     cur_ip = next_ip.clone()
+                    add_unique_str(mut hops[current_idx].responders, next_ip)
                     if hops[current_idx].responder.is_empty() {
                         hops[current_idx].responder = next_ip
                     }
@@ -286,7 +327,25 @@ pub fn parse_ping(target: str, vrf: str, raw_text: str) -> lg.core.PingResult {
                 }
             }
         }
-        // Example: `rtt min/avg/max/mdev = 1.234/1.500/2.001/0.210 ms`
+        // Classic EOS/IOS rapid-ping summary: `Success rate is 80 percent (4/5), round-trip min/avg/max = 1/2/4 ms`
+        if line.contains("Success rate is") && line.contains("(") && line.contains(")") {
+            let toks: Vec<str> = split_ws(line)
+            for ti in 0..toks.len() {
+                let cleaned: str = if toks[ti].ends_with(",") {
+                    toks[ti][0u64..toks[ti].len() - 1u64].clone()
+                } else {
+                    toks[ti].clone()
+                }
+                if strip_parens(cleaned) is .Some(frac_s) {
+                    let parts: Vec<str> = split_slash(frac_s)
+                    if parts.len() == 2u64 {
+                        if parse_u32_simple(parts[0]) is .Some(rx) { received = rx }
+                        if parse_u32_simple(parts[1]) is .Some(tx) { transmitted = tx }
+                    }
+                }
+            }
+        }
+        // Example: `rtt min/avg/max/mdev = 1.234/1.500/2.001/0.210 ms` or `round-trip min/avg/max = 1/2/4 ms`
         if line.contains("min/avg/max") && line.contains("=") {
             let eq_pos: u64 = {
                 let b: [u8] = line
@@ -310,7 +369,7 @@ pub fn parse_ping(target: str, vrf: str, raw_text: str) -> lg.core.PingResult {
     }
 
     let loss_pct_x10: u32 = if transmitted == 0u32 {
-        0u32
+        1000u32
     } else if received >= transmitted {
         0u32
     } else {

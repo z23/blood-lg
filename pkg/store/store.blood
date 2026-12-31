@@ -142,6 +142,7 @@ pub fn Store.open(path: str) -> Store needs { std.sys.Fs, std.sys.Clock } fails 
 CREATE TABLE IF NOT EXISTS cache_entries (
     cache_key TEXT PRIMARY KEY,
     location_id TEXT NOT NULL,
+    location_name TEXT NOT NULL DEFAULT '',
     query_type TEXT NOT NULL,
     target TEXT NOT NULL,
     payload_json TEXT NOT NULL,
@@ -185,6 +186,11 @@ CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts_unix);
             fail .Store { detail: "schema init failed: ${std.text.show(e)}" }
         }
     }
+    // Migrate pre-v0.1.1 databases missing `location_name` on `cache_entries` (best-effort).
+    let _ = match try db.exec("ALTER TABLE cache_entries ADD COLUMN location_name TEXT NOT NULL DEFAULT '';") {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
     Store { db: std.sync.Mutex.new(move db) }
 }
 
@@ -208,6 +214,7 @@ pub fn Store.get_cached(
         std.sync.Mutex.with<bsqlite.Database, Result<Option<CachedQuery>, lg.core.Error>>(
             store.db,
             |mut db: bsqlite.Database| -> Result<Option<CachedQuery>, lg.core.Error> {
+                db.set_clock_wall_ns(now_unix * 1_000_000_000i64)
                 let params: Vec<bsqlite.OwnedVal> = [val_text(cache_key), val_int(now_unix)]
                 let rows: bsqlite.RowSet = match try db.query_params(
                     "SELECT cache_key, payload_json, created_unix, expires_unix, last_refresh_unix, retain FROM cache_entries WHERE cache_key = ? AND expires_unix > ?",
@@ -262,9 +269,11 @@ pub fn Store.put_cached(
         std.sync.Mutex.with<bsqlite.Database, Result<(), lg.core.Error>>(
             store.db,
             |mut db: bsqlite.Database| -> Result<(), lg.core.Error> {
+                db.set_clock_wall_ns(now_unix * 1_000_000_000i64)
                 let params: Vec<bsqlite.OwnedVal> = [
                     val_text(resp.cache_key),
                     val_text(resp.location_id),
+                    val_text(resp.location_name),
                     val_text(resp.query_type),
                     val_text(resp.target),
                     val_text(payload_json),
@@ -274,7 +283,7 @@ pub fn Store.put_cached(
                     val_int(retain_int),
                 ]
                 match try db.exec_params(
-                    "INSERT INTO cache_entries (cache_key, location_id, query_type, target, payload_json, created_unix, expires_unix, last_refresh_unix, retain) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(cache_key) DO UPDATE SET payload_json = excluded.payload_json, created_unix = excluded.created_unix, expires_unix = excluded.expires_unix, last_refresh_unix = excluded.last_refresh_unix, retain = excluded.retain",
+                    "INSERT INTO cache_entries (cache_key, location_id, location_name, query_type, target, payload_json, created_unix, expires_unix, last_refresh_unix, retain) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(cache_key) DO UPDATE SET location_name = excluded.location_name, payload_json = excluded.payload_json, created_unix = excluded.created_unix, expires_unix = excluded.expires_unix, last_refresh_unix = excluded.last_refresh_unix, retain = excluded.retain",
                     params.view_of(),
                 ) {
                     .Ok(_) => .Ok(()),
@@ -313,6 +322,7 @@ pub fn Store.create_share_from_cache(
         std.sync.Mutex.with<bsqlite.Database, Result<CreatedShare, lg.core.Error>>(
             store.db,
             |mut db: bsqlite.Database| -> Result<CreatedShare, lg.core.Error> {
+                db.set_clock_wall_ns(now_unix * 1_000_000_000i64)
                 // Prune expired shares first so capacity checks are accurate.
                 let prune_p: Vec<bsqlite.OwnedVal> = [val_int(now_unix)]
                 let _ = match try db.exec_params("DELETE FROM shares WHERE expires_unix <= ?", prune_p.view_of()) {
@@ -330,7 +340,7 @@ pub fn Store.create_share_from_cache(
 
                 let cparams: Vec<bsqlite.OwnedVal> = [val_text(cache_key), val_int(now_unix)]
                 let crows: bsqlite.RowSet = match try db.query_params(
-                    "SELECT location_id, query_type, target, payload_json, retain FROM cache_entries WHERE cache_key = ? AND expires_unix > ?",
+                    "SELECT location_id, location_name, query_type, target, payload_json, retain FROM cache_entries WHERE cache_key = ? AND expires_unix > ?",
                     cparams.view_of(),
                 ) {
                     .Ok(r) => r,
@@ -339,18 +349,20 @@ pub fn Store.create_share_from_cache(
                 if crows.is_empty() {
                     return .Err(.NotFound { kind: "Cached result", name: cache_key.clone() })
                 }
-                let retain_ok: bool = cell_i64(crows, 0u64, 4u64) != 0i64
+                let retain_ok: bool = cell_i64(crows, 0u64, 5u64) != 0i64
                 if !retain_ok {
                     return .Err(.Validation { field: "share", message: "Results from this query type cannot be shared." })
                 }
-                let payload_json: str = cell_str(crows, 0u64, 3u64)
+                let payload_json: str = cell_str(crows, 0u64, 4u64)
                 let size_bytes: u64 = payload_json.len()
                 if size_bytes > share_cfg.max_size_bytes {
                     return .Err(.Validation { field: "share", message: "Result exceeds maximum share snapshot size." })
                 }
-                let loc_name: str = cell_str(crows, 0u64, 0u64)
-                let qtype: str = cell_str(crows, 0u64, 1u64)
-                let target: str = cell_str(crows, 0u64, 2u64)
+                let loc_id: str = cell_str(crows, 0u64, 0u64)
+                let raw_loc_name: str = cell_str(crows, 0u64, 1u64)
+                let loc_name: str = if raw_loc_name.is_empty() { loc_id } else { raw_loc_name }
+                let qtype: str = cell_str(crows, 0u64, 2u64)
+                let target: str = cell_str(crows, 0u64, 3u64)
 
                 let iparams: Vec<bsqlite.OwnedVal> = [
                     val_text(share_id),
@@ -389,6 +401,7 @@ pub fn Store.get_share(
         std.sync.Mutex.with<bsqlite.Database, Result<Option<StoredShare>, lg.core.Error>>(
             store.db,
             |mut db: bsqlite.Database| -> Result<Option<StoredShare>, lg.core.Error> {
+                db.set_clock_wall_ns(now_unix * 1_000_000_000i64)
                 let params: Vec<bsqlite.OwnedVal> = [val_text(id), val_int(now_unix)]
                 let rows: bsqlite.RowSet = match try db.query_params(
                     "SELECT id, created_unix, expires_unix, location_name, query_type, target, payload_json FROM shares WHERE id = ? AND expires_unix > ?",
@@ -454,6 +467,7 @@ pub fn Store.delete_share(
 /// Appends one hashed-client query event to the SQLite audit log (best-effort; never blocks query).
 pub fn Store.record_audit(store: Store, entry: QueryAuditInput) needs { std.sys.Fs } {
     let _ = std.sync.Mutex.with<bsqlite.Database, ()>(store.db, |mut db: bsqlite.Database| -> () {
+        db.set_clock_wall_ns(entry.ts_unix * 1_000_000_000i64)
         let params: Vec<bsqlite.OwnedVal> = [
             val_int(entry.ts_unix),
             val_text(entry.client_hash),
@@ -475,9 +489,11 @@ pub fn Store.record_audit(store: Store, entry: QueryAuditInput) needs { std.sys.
     })
 }
 
-/// Prunes expired cache and share entries and returns total active share count.
+/// Prunes expired cache and share entries plus stale (>30d or >100k rows) audit records,
+/// returning the total active share count.
 pub fn Store.prune_expired(store: Store, now_unix: i64) -> i64 needs { std.sys.Fs } {
     std.sync.Mutex.with<bsqlite.Database, i64>(store.db, |mut db: bsqlite.Database| -> i64 {
+        db.set_clock_wall_ns(now_unix * 1_000_000_000i64)
         let p1: Vec<bsqlite.OwnedVal> = [val_int(now_unix)]
         let _ = match try db.exec_params("DELETE FROM cache_entries WHERE expires_unix <= ?", p1.view_of()) {
             .Ok(_) => (),
@@ -485,6 +501,17 @@ pub fn Store.prune_expired(store: Store, now_unix: i64) -> i64 needs { std.sys.F
         }
         let p2: Vec<bsqlite.OwnedVal> = [val_int(now_unix)]
         let _ = match try db.exec_params("DELETE FROM shares WHERE expires_unix <= ?", p2.view_of()) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        // Retain at most 30 days and 100,000 rows in `audit_log` so disk usage stays bounded.
+        let audit_cutoff: i64 = now_unix - 2_592_000i64
+        let p3: Vec<bsqlite.OwnedVal> = [val_int(audit_cutoff)]
+        let _ = match try db.exec_params("DELETE FROM audit_log WHERE ts_unix <= ?", p3.view_of()) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        let _ = match try db.exec("DELETE FROM audit_log WHERE id <= (SELECT COALESCE(MAX(id), 0) - 100000 FROM audit_log)") {
             .Ok(_) => (),
             .Err(_) => (),
         }

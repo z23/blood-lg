@@ -124,6 +124,54 @@ pub fn annotate_bgp_graph(move table: lg.core.BgpTable) -> lg.core.BgpTable {
     move table
 }
 
+/// Maps well-known public anycast / demo prefixes to origin ASNs when no live BMP RIB match is present.
+pub fn well_known_ip_asn(ip: std.sys.IpAddr) -> Option<u32> {
+    match ip {
+        .V4(v4) => {
+            let o: [u8; 4] = v4.octets()
+            if (o[0] == 1u8 && (o[1] == 1u8 || o[1] == 0u8) && o[2] == 1u8) || (o[0] == 1u8 && o[1] == 0u8 && o[2] == 0u8) {
+                return .Some(13335u32)
+            }
+            if o[0] == 8u8 && o[1] == 8u8 && (o[2] == 8u8 || o[2] == 4u8) {
+                return .Some(15169u32)
+            }
+            if o[0] == 9u8 && o[1] == 9u8 && o[2] == 9u8 {
+                return .Some(19281u32)
+            }
+            if o[0] == 208u8 && o[1] == 67u8 && (o[2] == 222u8 || o[2] == 220u8) {
+                return .Some(36692u32)
+            }
+            .None
+        },
+        .V6(v6) => {
+            let s: str = std.text.show(v6)
+            if s.starts_with("2606:4700:") { return .Some(13335u32) }
+            if s.starts_with("2001:4860:") { return .Some(15169u32) }
+            if s.starts_with("2620:fe:") { return .Some(19281u32) }
+            .None
+        },
+    }
+}
+
+pub fn annotate_traceroute_hops_well_known(
+    move trace: lg.core.TracerouteResult,
+) -> lg.core.TracerouteResult {
+    for i in 0..trace.hops.len() {
+        if trace.hops[i].asn.is_some() { continue }
+        let ip_s: str = trace.hops[i].responder.clone()
+        if ip_s.is_empty() { continue }
+        if (try std.sys.IpAddr.parse(ip_s)) is .Ok(ip) {
+            if well_known_ip_asn(ip) is .Some(asn) {
+                trace.hops[i].asn = .Some(asn)
+                if trace.hops[i].org.is_empty() {
+                    trace.hops[i].org = well_known_asn_org(asn)
+                }
+            }
+        }
+    }
+    move trace
+}
+
 /// Enriches missing traceroute hop hostnames via bounded PTR lookups over `net.dns`, strictly
 /// skipping non-public addresses and preserving router-provided hostnames.
 pub fn Enricher.enrich_traceroute(

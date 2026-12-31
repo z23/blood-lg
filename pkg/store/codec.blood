@@ -166,6 +166,12 @@ priv fn write_traceroute(mut w: std.json.Writer, tr: lg.core.TracerouteResult) {
         w.begin_object()
         w.field_u64("hop", h.hop.to_u64())
         w.field_str("responder", h.responder)
+        w.key("responders")
+        w.begin_array()
+        for ri in 0..h.responders.len() {
+            w.str(h.responders[ri])
+        }
+        w.end_array()
         w.field_str("hostname", h.hostname)
         match h.asn {
             .Some(a) => w.field_u64("asn", a.to_u64()),
@@ -175,6 +181,7 @@ priv fn write_traceroute(mut w: std.json.Writer, tr: lg.core.TracerouteResult) {
             },
         }
         w.field_str("org", h.org)
+        w.field_str("icmp_code", h.icmp_code)
         w.field_u64("sent", h.sent.to_u64())
         w.field_u64("received", h.received.to_u64())
         w.field_u64("loss_pct_x10", h.loss_pct_x10.to_u64())
@@ -197,6 +204,13 @@ priv fn write_traceroute(mut w: std.json.Writer, tr: lg.core.TracerouteResult) {
             w.field_str("hostname", pr.hostname)
             write_opt_i64(mut w, "rtt_ms_x100", pr.rtt_ms_x100)
             w.field_bool("timeout", pr.timeout)
+            w.field_str("icmp_code", pr.icmp_code)
+            w.key("mpls_labels")
+            w.begin_array()
+            for pm in 0..pr.mpls_labels.len() {
+                w.str(pr.mpls_labels[pm])
+            }
+            w.end_array()
             w.end_object()
         }
         w.end_array()

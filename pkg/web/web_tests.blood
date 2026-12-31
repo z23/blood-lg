@@ -58,7 +58,10 @@ priv fn run_assets_and_status_checks(rt: Runtime) needs {
 
         let met: http.TestRes = srv.get("/metrics")
         assert met.status == 200u16
-        assert met.body_text()?.contains("blood_lg_bmp_routes")
+        let met_txt: str = met.body_text()?
+        assert met_txt.contains("# TYPE blood_lg_bmp_routes gauge")
+        assert met_txt.contains("# TYPE blood_lg_rate_limited_total counter")
+        assert met_txt.contains("# TYPE blood_lg_rpki_synced gauge")
     }
 }
 
@@ -114,7 +117,17 @@ priv fn run_query_and_share_checks(rt: Runtime) needs {
 
         let get_sh: http.TestRes = srv.get("/api/v1/share/${sh_id}")
         assert get_sh.status == 200u16
-        assert get_sh.body_text()?.contains("1.1.1.0/24")
+        let get_sh_txt: str = get_sh.body_text()?
+        assert get_sh_txt.contains("1.1.1.0/24")
+        assert get_sh_txt.contains("\"location_name\":\"Sydney Edge 01\"")
+
+        // Traceroute query populates hop ASN + org from BMP RIB / well-known prefixes.
+        let r_tr: http.TestRes = srv.call(
+            http.TestReq.post("/api/v1/query")
+                .body_json("{\"location\":\"syd-edge01-inet\",\"query_type\":\"traceroute\",\"target\":\"1.1.1.1\"}"),
+        )
+        assert r_tr.status == 200u16
+        assert r_tr.body_text()?.contains("\"asn\":13335")
 
         let del_sh: http.TestRes = srv.call(http.TestReq.delete("/api/v1/share/${sh_id}?token=${sh_tok}"))
         assert del_sh.status == 200u16
@@ -142,6 +155,12 @@ priv fn run_query_and_share_checks(rt: Runtime) needs {
                 .body_json("{\"location\":\"syd-edge01-inet\",\"query_type\":\"bgp_summary\",\"target\":\"ipv4 detail\"}"),
         )
         assert bad4.status == 400u16
+        // CGNAT ping target must also be rejected with HTTP 400.
+        let bad5: http.TestRes = srv.call(
+            http.TestReq.post("/api/v1/query")
+                .body_json("{\"location\":\"syd-edge01-inet\",\"query_type\":\"ping\",\"target\":\"100.64.0.1\"}"),
+        )
+        assert bad5.status == 400u16
     }
 }
 
@@ -193,6 +212,8 @@ test "ipv6 /64 bucketing and rate limit enforcement" {
     assert quota_bucket("2001:db8:abcd:1::1") == quota_bucket("2001:db8:abcd:1::9999")
     assert quota_bucket("2001:db8:abcd:1::1") != quota_bucket("2001:db8:abcd:2::1")
     assert quota_bucket("::ffff:198.51.100.7") == "198.51.100.7"
+    assert loopback_bind_ip("127.0.0.1:8080") == .Some("127.0.0.1")
+    assert loopback_bind_ip("[::1]:8080") == .Some("::1")
     assert is_loopback_bind("127.0.0.1:8080")
     assert is_loopback_bind("[::1]:8080")
     assert !is_loopback_bind("0.0.0.0:8080")
@@ -242,12 +263,50 @@ priv fn run_cors_and_nonloopback_checks(rt: Runtime) needs {
         )
         assert bad_opt.status == 403u16
 
-        // Non-loopback bind ignores spoofed X-Forwarded-For headers.
+        // Non-loopback bind ignores spoofed X-Forwarded-For headers and flags `detected: false`.
         let myip: http.TestRes = srv.call(
             http.TestReq.get("/api/v1/myip").header("X-Forwarded-For", "198.51.100.77"),
         )
         assert myip.status == 200u16
-        assert myip.body_text()?.contains("\"ip\":\"direct\"")
+        let myip_txt: str = myip.body_text()?
+        assert myip_txt.contains("\"ip\":\"direct\"")
+        assert myip_txt.contains("\"detected\":false")
+    }
+}
+
+priv fn run_ipv6_loopback_checks(rt: Runtime) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Dns, lg.exec.DeviceCli, net.dns.Dns
+} fails { http.RouteConflict, std.Malformed } {
+    provide { LgExchange(rt), http.WorkerLane.None, http.PipeLane.None } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let myip: http.TestRes = srv.call(
+            http.TestReq.get("/api/v1/myip").header("X-Forwarded-For", "203.0.113.42"),
+        )
+        assert myip.status == 200u16
+        let body: str = myip.body_text()?
+        assert body.contains("\"ip\":\"203.0.113.42\"")
+        assert body.contains("\"detected\":true")
+    }
+}
+
+test "ipv6 loopback [::1] bind with ::1/128 trusted_proxies honors X-Forwarded-For" {
+    provide { std.sys.Host, lg.exec.DeviceCli.Demo, net.dns.Dns.Mock([]) } {
+        let config: lg.core.Config = lg.core.demo_config("[::1]:8080")
+        config.server.trusted_proxies = ["::1/128"]
+        config.rate_limit.enabled = false
+        let store: lg.store.Store = lg.store.Store.open(":memory:")?
+        let engine: lg.exec.Engine = lg.exec.Engine.new(config)
+        let rt: Runtime = Runtime {
+            config: config.clone(),
+            engine,
+            store,
+            enricher: lg.enrich.Enricher.new(config.enrichment),
+            limiter: RateLimiter.new(config.rate_limit),
+            metrics: Metrics.new(),
+            demo_mode: true,
+        }
+        defer Runtime.close(move rt)
+        run_ipv6_loopback_checks(rt)?
     }
 }
 

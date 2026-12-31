@@ -37,28 +37,56 @@ pub fn parse_asn_str(raw: str) -> Option<u32> {
     parse_u32_decimal(t)
 }
 
-/// Parses an Arista EOS `asPath` string (e.g. `"65001 65002 {65003 65004}"`) into `(asns, ends_in_as_set)`.
-pub fn parse_as_path_str(raw: str) -> (Vec<u32>, bool) {
+/// Parses an Arista EOS `asPath` string (e.g. `"65001 65002 {65003 65004}"` or `"(65512) 65001"`)
+/// into `(non_confed_asns, ends_in_as_set, has_as_set_or_confed)`.
+pub fn parse_as_path_detail(raw: str) -> (Vec<u32>, bool, bool) {
     let trimmed: str = raw.trim()
     let ends_set: bool = trimmed.ends_with("}")
     let b: [u8] = trimmed
     let out: Vec<u32> = []
+    let has_set_or_confed: bool = false
+    let in_confed_parens: bool = false
     let i: u64 = 0u64
     while i < b.len() {
-        while i < b.len() && (b[i] < 0x30u8 || b[i] > 0x39u8) {
+        let c: u8 = b[i]
+        if c == 0x7bu8 || c == 0x7du8 {
+            has_set_or_confed = true
             i += 1u64
+            continue
+        }
+        if c == 0x28u8 {
+            has_set_or_confed = true
+            in_confed_parens = true
+            i += 1u64
+            continue
+        }
+        if c == 0x29u8 {
+            has_set_or_confed = true
+            in_confed_parens = false
+            i += 1u64
+            continue
+        }
+        if c < 0x30u8 || c > 0x39u8 {
+            i += 1u64
+            continue
         }
         let start: u64 = i
         while i < b.len() && ((b[i] >= 0x30u8 && b[i] <= 0x39u8) || b[i] == 0x2eu8) {
             i += 1u64
         }
-        if i > start {
+        if i > start && !in_confed_parens {
             if parse_asn_str(trimmed[start..i]) is .Some(asn) {
                 out.push(asn)
             }
         }
     }
-    (out, ends_set)
+    (out, ends_set, has_set_or_confed)
+}
+
+/// Parses an Arista EOS `asPath` string into `(asns, ends_in_as_set)`.
+pub fn parse_as_path_str(raw: str) -> (Vec<u32>, bool) {
+    let (asns, ends_set, _): (Vec<u32>, bool, bool) = parse_as_path_detail(raw)
+    (asns, ends_set)
 }
 
 priv fn map_eos_rpki(validity: str) -> lg.core.RovStatus {
@@ -165,17 +193,28 @@ pub fn parse_arista_bgp_json(
         graph: lg.core.AsPathGraph {},
     }
 
+    let parsed_docs: u64 = 0u64
+    let non_empty_inputs: u64 = 0u64
+    let last_parse_err: Option<lg.core.Error> = .None
+
     for r in 0..responses.len() {
         let trimmed: str = responses[r].trim()
         if trimmed.is_empty() { continue }
-        // Locate leading JSON object brace in case EOS printed a banner line before `{`.
+        non_empty_inputs += 1u64
+        // Locate root JSON object brace in case EOS printed a banner line before `{`.
         let json_slice: str = extract_json_object(trimmed)
-        let root: std.json.Value = std.json.Value.parse(json_slice) catch {
-            std.json.Bad { .. } => fail .Parse { detail: "Arista EOS BGP output was not valid JSON" }
+        let root: std.json.Value = match try std.json.Value.parse(json_slice) {
+            .Ok(v) => v,
+            .Err(_) => {
+                last_parse_err = .Some(.Parse { detail: "Arista EOS BGP output was not valid JSON" })
+                continue
+            },
         }
         let .Some(vrfs_obj) = root.get_view("vrfs") else {
-            fail .Parse { detail: "Arista EOS JSON missing 'vrfs' object" }
+            last_parse_err = .Some(.Parse { detail: "Arista EOS JSON missing 'vrfs' object" })
+            continue
         }
+        parsed_docs += 1u64
         let vrf_keys: Vec<str> = json_object_keys(vrfs_obj)
         if vrf_keys.is_empty() { continue }
 
@@ -216,6 +255,12 @@ pub fn parse_arista_bgp_json(
         }
     }
 
+    if non_empty_inputs > 0u64 && parsed_docs == 0u64 {
+        if last_parse_err is .Some(err) {
+            fail err
+        }
+    }
+
     merged.graph = build_as_path_graph(merged)
     merged
 }
@@ -231,7 +276,7 @@ priv fn parse_eos_path(
         .Some(ape) => json_str_or(ape, "asPath", ""),
         .None => "",
     }
-    let (as_path, as_set_origin): (Vec<u32>, bool) = parse_as_path_str(as_path_raw)
+    let (as_path, as_set_origin, has_set_or_confed): (Vec<u32>, bool, bool) = parse_as_path_detail(as_path_raw)
     let origin_as: Option<u32> = if as_set_origin {
         .None
     } else if !as_path.is_empty() {
@@ -297,6 +342,7 @@ priv fn parse_eos_path(
         as_path: as_path.clone(),
         as_path_display: format_as_path_display(as_path, as_path_raw),
         as_set_origin,
+        has_as_set_or_confed: has_set_or_confed,
         origin_as,
         origin: origin_str,
         local_pref: json_u32_or(path_obj, "localPreference", 100u32),
@@ -315,10 +361,30 @@ priv fn parse_eos_path(
 
 priv fn extract_json_object(raw: str) -> str {
     let b: [u8] = raw
-    let start: u64 = for i in 0..b.len() {
-        if b[i] == 0x7bu8 { break i }
+    // Prefer a `{` that starts at column 0 of a line (skipping any `{...}` inside pre-JSON banners).
+    let line_brace: Option<u64> = for i in 0..b.len() {
+        if b[i] == 0x7bu8 {
+            let at_bol: bool = if i == 0u64 {
+                true
+            } else {
+                let k: u64 = i
+                while k > 0u64 && (b[k - 1u64] == 0x20u8 || b[k - 1u64] == 0x09u8) {
+                    k -= 1u64
+                }
+                k == 0u64 || b[k - 1u64] == 0x0au8 || b[k - 1u64] == 0x0du8
+            }
+            if at_bol { break .Some(i) }
+        }
     } else {
-        return raw.clone()
+        .None
+    }
+    let start: u64 = match line_brace {
+        .Some(pos) => pos,
+        .None => for i in 0..b.len() {
+            if b[i] == 0x7bu8 { break i }
+        } else {
+            return raw.clone()
+        },
     }
     let end: u64 = b.len()
     while end > start && b[end - 1u64] != 0x7du8 {

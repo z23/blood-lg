@@ -308,6 +308,11 @@ pub struct RpkiConfig {
     pub rtr_server: str = "",
     pub refresh_secs: u64 = 300u64,
     pub aspa_enabled: bool = true,
+    /// Optional list of upstream transit provider ASNs for `site.primary_asn` so ASPA selects
+    /// `verify_downstream` vs `verify_upstream` accurately even before `primary_asn` publishes an ASPA.
+    pub provider_asns: Vec<u32> = [],
+    /// Fallback ASPA role when peer relationship is not in `provider_asns` or RPKI (`"auto"`, `"upstream"`, `"downstream"`).
+    pub aspa_default_role: str = "auto",
 }
 
 /// Optional DNS and PTR enrichment settings.
@@ -534,6 +539,7 @@ pub struct BgpRoute {
     pub as_path: Vec<u32> = [],
     pub as_path_display: str = "",
     pub as_set_origin: bool = false,
+    pub has_as_set_or_confed: bool = false,
     pub origin_as: Option<u32> = .None,
     pub origin: str = "IGP",
     pub local_pref: u32 = 100u32,
@@ -597,6 +603,7 @@ pub struct TracerouteProbe {
     pub hostname: str = "",
     pub rtt_ms_x100: Option<i64> = .None,
     pub timeout: bool = false,
+    pub icmp_code: str = "",
     pub mpls_labels: Vec<str> = [],
 }
 
@@ -605,9 +612,11 @@ pub struct TracerouteProbe {
 pub struct TracerouteHop {
     pub hop: u32,
     pub responder: str = "",
+    pub responders: Vec<str> = [],
     pub hostname: str = "",
     pub asn: Option<u32> = .None,
     pub org: str = "",
+    pub icmp_code: str = "",
     pub probes: Vec<TracerouteProbe> = [],
     pub sent: u32 = 0u32,
     pub received: u32 = 0u32,

@@ -19,6 +19,8 @@ pub struct RpkiStatus {
 priv struct RpkiState {
     priv enabled: bool = false,
     priv aspa_enabled: bool = true,
+    priv provider_asns: Vec<u32> = [],
+    priv aspa_default_role: str = "auto",
     priv server: str = "",
     priv synced: bool = false,
     priv session_id: u16 = 0u16,
@@ -39,6 +41,8 @@ pub fn RpkiStore.new(config: lg.core.RpkiConfig) -> RpkiStore {
         state: std.sync.Mutex.new(RpkiState {
             enabled: config.enabled,
             aspa_enabled: config.aspa_enabled,
+            provider_asns: config.provider_asns.clone(),
+            aspa_default_role: config.aspa_default_role.clone(),
             server: config.rtr_server.clone(),
             vrps: net.bgp.VrpTable.new(),
             aspas: net.bgp.AspaTable.new(),
@@ -100,11 +104,16 @@ pub fn RpkiStore.seed_demo(store: RpkiStore, now_unix: i64) {
         })
 
         // ASPA records:
+        // Demo local AS65000 authorizes Tier-1 transits AS3356 (Lumen) and AS174 (Cogent).
+        st.aspas.insert(65000u32, [174u32, 3356u32])
+        // Tier-1 providers AS3356 & AS174 declare AS0 (no upstream transit providers).
+        st.aspas.insert(3356u32, [0u32])
+        st.aspas.insert(174u32, [0u32])
         // AS13335 -> provider AS3356 (Lumen), AS174 (Cogent), AS65100 (demo IXP/transit)
         st.aspas.insert(13335u32, [3356u32, 174u32, 65100u32])
         // AS15169 -> provider AS3356, AS65100
         st.aspas.insert(15169u32, [3356u32, 65100u32])
-        // AS65300 -> provider AS65100 only (so a valley leak via AS65200 -> AS65400 fails ASPA!)
+        // AS65300 -> provider AS65100 only (so a valley leak via AS65200 -> AS3356 fails ASPA!)
         st.aspas.insert(65300u32, [65100u32])
         st.aspas.insert(65200u32, [3356u32])
     })
@@ -251,6 +260,56 @@ priv fn map_aspa(s: net.bgp.AspaState) -> lg.core.AspaStatus {
     }
 }
 
+/// Determines whether `first_hop` is an upstream transit provider of `local_asn` (requiring
+/// `verify_downstream` per `draft-ietf-sidrops-aspa-verification` §6.2) vs a customer or lateral
+/// peer (requiring `verify_upstream` per §6.1).
+priv fn should_verify_aspa_downstream(
+    st: RpkiState,
+    local_asn: u32,
+    first_hop: u32,
+) -> bool {
+    if st.aspa_default_role == "upstream" {
+        return false
+    }
+    if st.aspa_default_role == "downstream" {
+        return true
+    }
+    if st.provider_asns.contains(first_hop) {
+        return true
+    }
+    if local_asn > 0u32 && local_asn != first_hop {
+        // Query `local_asn`'s own ASPA record (`customer = local_asn`, `provider = first_hop`).
+        let probe_local: net.bgp.AsSegment = net.bgp.AsSegment {
+            kind: .AsSequence,
+            asns: [first_hop, local_asn],
+        }
+        match st.aspas.verify_upstream([probe_local]) {
+            .Valid => return true,
+            .Invalid => return false,
+            .Unknown => (),
+        }
+        if !st.provider_asns.is_empty() {
+            return false
+        }
+        // If `first_hop` explicitly authorizes `local_asn` as its provider, `first_hop` is a customer.
+        let probe_cust: net.bgp.AsSegment = net.bgp.AsSegment {
+            kind: .AsSequence,
+            asns: [local_asn, first_hop],
+        }
+        if st.aspas.verify_upstream([probe_cust]) == .Valid {
+            return false
+        }
+        // When `local_asn` has neither an ASPA object nor configured `provider_asns`, default to
+        // downstream verification so legitimate transit routes across Tier-1 peerings are not
+        // falsely marked `Invalid`.
+        return true
+    }
+    if !st.provider_asns.is_empty() {
+        return false
+    }
+    true
+}
+
 /// Overlays local RPKI-RTR ROV and ASPA validation onto every route in `table`.
 ///
 /// Router-reported ROV states are preserved if the local RPKI store is disabled or unsynced.
@@ -259,6 +318,7 @@ pub fn RpkiStore.overlay_table(store: RpkiStore, move table: lg.core.BgpTable) -
         if !st.enabled || !st.synced {
             return move table
         }
+        let local_asn: u32 = table.local_asn
         for i in 0..table.routes.len() {
             if parse_bgp_prefix(table.routes[i].prefix) is .Some(pfx) {
                 if table.routes[i].origin_as is .Some(origin) {
@@ -266,13 +326,24 @@ pub fn RpkiStore.overlay_table(store: RpkiStore, move table: lg.core.BgpTable) -
                     table.routes[i].rov = map_rov(rov)
                 }
             }
-            if st.aspa_enabled && !table.routes[i].as_path.is_empty() && !table.routes[i].as_set_origin {
-                let seg: net.bgp.AsSegment = net.bgp.AsSegment {
-                    kind: .AsSequence,
-                    asns: table.routes[i].as_path.clone(),
+            if st.aspa_enabled {
+                if table.routes[i].as_set_origin || table.routes[i].has_as_set_or_confed {
+                    // draft-ietf-sidrops-aspa-verification §6: routes containing AS_SET or
+                    // confederation segments are ineligible / Invalid under ASPA.
+                    table.routes[i].aspa = .Invalid
+                } else if !table.routes[i].as_path.is_empty() {
+                    let seg: net.bgp.AsSegment = net.bgp.AsSegment {
+                        kind: .AsSequence,
+                        asns: table.routes[i].as_path.clone(),
+                    }
+                    let first_hop: u32 = table.routes[i].as_path[0]
+                    let aspa: net.bgp.AspaState = if should_verify_aspa_downstream(st, local_asn, first_hop) {
+                        st.aspas.verify_downstream([seg])
+                    } else {
+                        st.aspas.verify_upstream([seg])
+                    }
+                    table.routes[i].aspa = map_aspa(aspa)
                 }
-                let aspa: net.bgp.AspaState = st.aspas.verify_upstream([seg])
-                table.routes[i].aspa = map_aspa(aspa)
             }
         }
         move table

@@ -46,6 +46,49 @@ priv fn get_str_vec(tbl: toml.Value, key: str) -> Vec<str> fails { Error } {
     out
 }
 
+priv fn get_u32_vec(tbl: toml.Value, key: str) -> Vec<u32> fails { Error } {
+    let .Some(items) = tbl.get_array(key) else { return [] }
+    let out: Vec<u32> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        match items[i] {
+            .Int { v } => {
+                if v < 0i64 || v > 4_294_967_295i64 {
+                    fail .Config { detail: "'${key}' entries must be valid 32-bit unsigned ASNs" }
+                }
+                out.push(v.to_u32())
+            },
+            _ => fail .Config { detail: "expected integer array for '${key}'" },
+        }
+    }
+    out
+}
+
+priv fn check_toml_keys(tbl: toml.Value, section: str, allowed: [str]) fails { Error } {
+    match tbl {
+        .Table { entries } => {
+            for i in 0..entries.len() {
+                let k: str = entries[i].key
+                let ok: bool = for j in 0..allowed.len() {
+                    if allowed[j] == k { break true }
+                } else {
+                    false
+                }
+                if !ok {
+                    fail .Config { detail: "unknown configuration key '${k}' in ${section}" }
+                }
+            }
+        },
+        _ => fail .Config { detail: "expected TOML table for ${section}" },
+    }
+}
+
+priv fn expand_opt_str(raw: Option<str>) -> Option<str> needs { std.sys.Env } fails { Error } {
+    match raw {
+        .Some(s) => .Some(expand_env_vars(s)?),
+        .None => .None,
+    }
+}
+
 priv fn get_u64(tbl: toml.Value, key: str, fallback: u64) -> u64 fails { Error } {
     match tbl.get_int(key) {
         .Some(v) => if v < 0i64 {
@@ -111,14 +154,23 @@ pub fn parse_config_toml(text: str) -> Config needs { std.sys.Env } fails { Erro
         toml.Error { line, col, msg, .. } => fail .Toml { line, col, detail: msg }
     }
 
+    check_toml_keys(doc, "root", [
+        "site", "server", "cache", "rate_limit", "share",
+        "bmp", "rpki", "enrichment", "communities", "directive", "device",
+    ])?
+
     let cfg: Config = Config {}
 
     // [site]
     if doc.get_table("site") is .Some(st) {
+        check_toml_keys(st, "[site]", [
+            "title", "description", "org_name", "primary_asn", "accent_color", "default_theme", "link",
+        ])?
         let links: Vec<NavLink> = []
         if st.get_array("link") is .Some(larr) {
             for i in 0..larr.len() {
                 let lt: toml.Value = larr[i]
+                check_toml_keys(lt, "[[site.link]]", ["label", "url"])?
                 let label: str = lt.get_str("label") ?? ""
                 let url: str = lt.get_str("url") ?? ""
                 if !label.is_empty() && !url.is_empty() {
@@ -139,14 +191,19 @@ pub fn parse_config_toml(text: str) -> Config needs { std.sys.Env } fails { Erro
 
     // [server]
     if doc.get_table("server") is .Some(sv) {
+        check_toml_keys(sv, "[server]", [
+            "bind", "max_body_bytes", "workers", "request_timeout_secs", "cors_origins",
+            "trusted_proxies", "client_ip_header", "metrics_enabled", "metrics_path", "db_path",
+        ])?
         let trusted: Vec<str> = get_str_vec(sv, "trusted_proxies")?
         let trusted_final: Vec<str> = if sv.get_array("trusted_proxies").is_some() {
             trusted
         } else {
             cfg.server.trusted_proxies.clone()
         }
+        let db_raw: str = sv.get_str("db_path") ?? cfg.server.db_path
         cfg.server = ServerConfig {
-            bind: sv.get_str("bind") ?? cfg.server.bind,
+            bind: expand_env_vars(sv.get_str("bind") ?? cfg.server.bind)?,
             max_body_bytes: get_u64(sv, "max_body_bytes", cfg.server.max_body_bytes)?,
             workers: get_u64(sv, "workers", cfg.server.workers)?,
             request_timeout_secs: get_u64(sv, "request_timeout_secs", cfg.server.request_timeout_secs)?,
@@ -155,12 +212,13 @@ pub fn parse_config_toml(text: str) -> Config needs { std.sys.Env } fails { Erro
             client_ip_header: sv.get_str("client_ip_header") ?? cfg.server.client_ip_header,
             metrics_enabled: sv.get_bool("metrics_enabled") ?? cfg.server.metrics_enabled,
             metrics_path: sv.get_str("metrics_path") ?? cfg.server.metrics_path,
-            db_path: sv.get_str("db_path") ?? cfg.server.db_path,
+            db_path: expand_env_vars(db_raw)?,
         }
     }
 
     // [cache]
     if doc.get_table("cache") is .Some(ct) {
+        check_toml_keys(ct, "[cache]", ["ttl_secs", "renew_on_hit", "refresh_enabled", "refresh_min_interval_secs"])?
         cfg.cache = CacheConfig {
             ttl_secs: get_u64(ct, "ttl_secs", cfg.cache.ttl_secs)?,
             renew_on_hit: ct.get_bool("renew_on_hit") ?? cfg.cache.renew_on_hit,
@@ -171,6 +229,7 @@ pub fn parse_config_toml(text: str) -> Config needs { std.sys.Env } fails { Erro
 
     // [rate_limit]
     if doc.get_table("rate_limit") is .Some(rl) {
+        check_toml_keys(rl, "[rate_limit]", ["enabled", "client_limit", "global_limit", "window_secs"])?
         cfg.rate_limit = RateLimitConfig {
             enabled: rl.get_bool("enabled") ?? cfg.rate_limit.enabled,
             client_limit: get_u64(rl, "client_limit", cfg.rate_limit.client_limit)?,
@@ -181,6 +240,7 @@ pub fn parse_config_toml(text: str) -> Config needs { std.sys.Env } fails { Erro
 
     // [share]
     if doc.get_table("share") is .Some(sh) {
+        check_toml_keys(sh, "[share]", ["enabled", "default_ttl_secs", "max_ttl_secs", "max_size_bytes", "max_entries"])?
         cfg.share = ShareConfig {
             enabled: sh.get_bool("enabled") ?? cfg.share.enabled,
             default_ttl_secs: get_u64(sh, "default_ttl_secs", cfg.share.default_ttl_secs)?,
@@ -192,29 +252,34 @@ pub fn parse_config_toml(text: str) -> Config needs { std.sys.Env } fails { Erro
 
     // [bmp]
     if doc.get_table("bmp") is .Some(bt) {
+        check_toml_keys(bt, "[bmp]", ["enabled", "bind", "max_routes_per_router"])?
         cfg.bmp = BmpConfig {
             enabled: bt.get_bool("enabled") ?? cfg.bmp.enabled,
-            bind: bt.get_str("bind") ?? cfg.bmp.bind,
+            bind: expand_env_vars(bt.get_str("bind") ?? cfg.bmp.bind)?,
             max_routes_per_router: get_u64(bt, "max_routes_per_router", cfg.bmp.max_routes_per_router)?,
         }
     }
 
     // [rpki]
     if doc.get_table("rpki") is .Some(rt) {
+        check_toml_keys(rt, "[rpki]", ["enabled", "rtr_server", "refresh_secs", "aspa_enabled", "provider_asns", "aspa_default_role"])?
         cfg.rpki = RpkiConfig {
             enabled: rt.get_bool("enabled") ?? cfg.rpki.enabled,
-            rtr_server: rt.get_str("rtr_server") ?? "",
+            rtr_server: expand_env_vars(rt.get_str("rtr_server") ?? "")?,
             refresh_secs: get_u64(rt, "refresh_secs", cfg.rpki.refresh_secs)?,
             aspa_enabled: rt.get_bool("aspa_enabled") ?? cfg.rpki.aspa_enabled,
+            provider_asns: get_u32_vec(rt, "provider_asns")?,
+            aspa_default_role: rt.get_str("aspa_default_role") ?? cfg.rpki.aspa_default_role,
         }
     }
 
     // [enrichment]
     if doc.get_table("enrichment") is .Some(et) {
+        check_toml_keys(et, "[enrichment]", ["dns_enabled", "ptr_enabled", "dns_server", "timeout_ms", "max_concurrent"])?
         cfg.enrichment = EnrichmentConfig {
             dns_enabled: et.get_bool("dns_enabled") ?? cfg.enrichment.dns_enabled,
             ptr_enabled: et.get_bool("ptr_enabled") ?? cfg.enrichment.ptr_enabled,
-            dns_server: et.get_str("dns_server") ?? "",
+            dns_server: expand_env_vars(et.get_str("dns_server") ?? "")?,
             timeout_ms: get_u32(et, "timeout_ms", cfg.enrichment.timeout_ms)?,
             max_concurrent: get_u64(et, "max_concurrent", cfg.enrichment.max_concurrent)?,
         }
@@ -222,6 +287,7 @@ pub fn parse_config_toml(text: str) -> Config needs { std.sys.Env } fails { Erro
 
     // [communities]
     if doc.get_table("communities") is .Some(cm) {
+        check_toml_keys(cm, "[communities]", ["mode", "patterns", "label"])?
         let mode_s: str = cm.get_str("mode") ?? "deny"
         let mode: FilterMode = if mode_s == "permit" {
             .Permit
@@ -234,6 +300,7 @@ pub fn parse_config_toml(text: str) -> Config needs { std.sys.Env } fails { Erro
         if cm.get_array("label") is .Some(larr) {
             for i in 0..larr.len() {
                 let lt: toml.Value = larr[i]
+                check_toml_keys(lt, "[[communities.label]]", ["pattern", "label", "color"])?
                 let pattern: str = lt.get_str("pattern") ?? ""
                 let label: str = lt.get_str("label") ?? ""
                 let color: str = lt.get_str("color") ?? "slate"
@@ -272,9 +339,14 @@ pub fn parse_config_toml(text: str) -> Config needs { std.sys.Env } fails { Erro
 }
 
 priv fn parse_custom_directive(t: toml.Value) -> CustomDirectiveConfig fails { Error } {
+    check_toml_keys(t, "[[directive]]", [
+        "id", "name", "description", "field", "option", "rule",
+        "multiple", "multiple_separator", "max_targets", "retain",
+    ])?
     let .Some(id) = t.get_str("id") else {
         fail .Config { detail: "custom [[directive]] is missing required 'id'" }
     }
+    let _ = validate_identifier(id, "directive.id")?
     if QueryKind.parse_builtin(id).is_some() {
         fail .Config { detail: "custom directive id '${id}' collides with a built-in query type" }
     }
@@ -292,6 +364,7 @@ priv fn parse_custom_directive(t: toml.Value) -> CustomDirectiveConfig fails { E
     if t.get_array("option") is .Some(oarr) {
         for i in 0..oarr.len() {
             let ot: toml.Value = oarr[i]
+            check_toml_keys(ot, "[[directive.option]]", ["name", "value", "description"])?
             let val: str = ot.get_str("value") ?? ""
             let opt_name: str = ot.get_str("name") ?? val.clone()
             let opt_desc: str = ot.get_str("description") ?? ""
@@ -305,6 +378,12 @@ priv fn parse_custom_directive(t: toml.Value) -> CustomDirectiveConfig fails { E
     if t.get_array("rule") is .Some(rarr) {
         for i in 0..rarr.len() {
             let rt: toml.Value = rarr[i]
+            check_toml_keys(rt, "[[directive.rule]]", [
+                "kind", "condition", "action", "ge", "le",
+                "allow_reserved", "allow_unspecified", "allow_loopback",
+                "allow_link_local", "allow_private", "allow_multicast",
+                "command", "commands", "vrf_command", "vrf_commands",
+            ])?
             let cond: str = rt.get_str("condition") ?? "*"
             let act_raw: str = rt.get_str("action") ?? "permit"
             let action: RuleAction = if act_raw == "deny" { .Deny } else { .Permit }
@@ -376,6 +455,12 @@ priv fn parse_custom_directive(t: toml.Value) -> CustomDirectiveConfig fails { E
 }
 
 priv fn parse_device(t: toml.Value) -> DeviceConfig needs { std.sys.Env } fails { Error } {
+    check_toml_keys(t, "[[device]]", [
+        "id", "name", "group", "description", "platform", "address", "port", "vrf",
+        "source4", "source6", "source_in_vrf", "structured_output", "max_concurrent_queries",
+        "timeout_secs", "credential", "proxy", "host_key_policy", "known_hosts_file",
+        "legacy_ssh", "bmp_router_id", "bgp_source", "directives",
+    ])?
     let .Some(name) = t.get_str("name") else {
         fail .Config { detail: "[[device]] is missing required 'name'" }
     }
@@ -389,7 +474,7 @@ priv fn parse_device(t: toml.Value) -> DeviceConfig needs { std.sys.Env } fails 
         fail .Config { detail: "device '${name}' invalid bgp_source '${bgp_src_raw}' (expected auto|bmp|cli)" }
     }
 
-    let known_hosts_file: Option<str> = t.get_str("known_hosts_file")
+    let known_hosts_file: Option<str> = expand_opt_str(t.get_str("known_hosts_file"))?
     let hkp_default: SshHostKeyPolicy = if known_hosts_file.is_some() { .Strict } else { .AcceptNew }
     let host_key_policy: SshHostKeyPolicy = match t.get_str("host_key_policy") {
         .Some(raw) => match SshHostKeyPolicy.parse(raw) {
@@ -401,18 +486,13 @@ priv fn parse_device(t: toml.Value) -> DeviceConfig needs { std.sys.Env } fails 
 
     let cred: CredentialConfig = match t.get_table("credential") {
         .Some(ct) => {
-            let pw: Option<str> = match ct.get_str("password") {
-                .Some(raw) => .Some(expand_env_vars(raw)?),
-                .None => .None,
-            }
-            let en: Option<str> = match ct.get_str("enable_secret") {
-                .Some(raw) => .Some(expand_env_vars(raw)?),
-                .None => .None,
-            }
+            check_toml_keys(ct, "[device.credential]", ["username", "password", "identity_file", "enable_secret", "auto_enable"])?
+            let pw: Option<str> = expand_opt_str(ct.get_str("password"))?
+            let en: Option<str> = expand_opt_str(ct.get_str("enable_secret"))?
             CredentialConfig {
                 username: expand_env_vars(ct.get_str("username") ?? "")?,
                 password: pw,
-                identity_file: ct.get_str("identity_file"),
+                identity_file: expand_opt_str(ct.get_str("identity_file"))?,
                 enable_secret: en,
                 auto_enable: ct.get_bool("auto_enable") ?? true,
             }
@@ -422,19 +502,18 @@ priv fn parse_device(t: toml.Value) -> DeviceConfig needs { std.sys.Env } fails 
 
     let proxy: Option<ProxyConfig> = match t.get_table("proxy") {
         .Some(pt) => {
-            let .Some(paddr) = pt.get_str("address") else {
+            check_toml_keys(pt, "[device.proxy]", ["address", "port", "username", "password", "identity_file"])?
+            let .Some(paddr_raw) = pt.get_str("address") else {
                 fail .Config { detail: "device '${name}' proxy requires 'address'" }
             }
-            let ppw: Option<str> = match pt.get_str("password") {
-                .Some(raw) => .Some(expand_env_vars(raw)?),
-                .None => .None,
-            }
+            let paddr: str = expand_env_vars(paddr_raw)?
+            let ppw: Option<str> = expand_opt_str(pt.get_str("password"))?
             .Some(ProxyConfig {
                 address: paddr,
                 port: get_u16(pt, "port", 22u16)?,
                 username: expand_env_vars(pt.get_str("username") ?? "")?,
                 password: ppw,
-                identity_file: pt.get_str("identity_file"),
+                identity_file: expand_opt_str(pt.get_str("identity_file"))?,
             })
         },
         .None => .None,
@@ -451,11 +530,11 @@ priv fn parse_device(t: toml.Value) -> DeviceConfig needs { std.sys.Env } fails 
         group: t.get_str("group") ?? "Core",
         description: t.get_str("description") ?? "",
         platform,
-        address: t.get_str("address") ?? "",
+        address: expand_env_vars(t.get_str("address") ?? "")?,
         port: get_u16(t, "port", 22u16)?,
         vrf,
-        source4: t.get_str("source4"),
-        source6: t.get_str("source6"),
+        source4: expand_opt_str(t.get_str("source4"))?,
+        source6: expand_opt_str(t.get_str("source6"))?,
         source_in_vrf: t.get_bool("source_in_vrf") ?? true,
         structured_output: t.get_bool("structured_output") ?? true,
         max_concurrent_queries: get_u64(t, "max_concurrent_queries", 10u64)?,
@@ -465,16 +544,46 @@ priv fn parse_device(t: toml.Value) -> DeviceConfig needs { std.sys.Env } fails 
         host_key_policy,
         known_hosts_file,
         legacy_ssh: t.get_bool("legacy_ssh") ?? false,
-        bmp_router_id: t.get_str("bmp_router_id"),
+        bmp_router_id: expand_opt_str(t.get_str("bmp_router_id"))?,
         bgp_source,
         directives: get_str_vec(t, "directives")?,
     }
+}
+
+priv fn is_valid_hex_color(raw: str) -> bool {
+    let b: [u8] = raw
+    if (b.len() != 4u64 && b.len() != 7u64) || b[0] != 0x23u8 {
+        return false
+    }
+    for i in 1u64..b.len() {
+        let c: u8 = b[i]
+        let is_hex: bool = (c >= 0x30u8 && c <= 0x39u8)
+            || (c >= 0x41u8 && c <= 0x46u8)
+            || (c >= 0x61u8 && c <= 0x66u8)
+        if !is_hex { return false }
+    }
+    true
+}
+
+priv fn is_safe_nav_url(url: str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://") || (url.starts_with("/") && !url.starts_with("//"))
 }
 
 /// Performs eager semantic validation across the entire configuration (bind addresses, trusted
 /// proxies, regex patterns, unique device IDs, cache bounds, and SSH/BMP settings).
 pub fn validate_config(config: Config) fails { Error } {
     let cfg: Config = config
+    if cfg.site.default_theme != "dark" && cfg.site.default_theme != "light" {
+        fail .Config { detail: "site.default_theme must be 'dark' or 'light'" }
+    }
+    if !is_valid_hex_color(cfg.site.accent_color) {
+        fail .Config { detail: "site.accent_color '${cfg.site.accent_color}' must be a hex color (#RGB or #RRGGBB)" }
+    }
+    for i in 0..cfg.site.links.len() {
+        if !is_safe_nav_url(cfg.site.links[i].url) {
+            fail .Config { detail: "site.link url '${cfg.site.links[i].url}' must start with https://, http://, or /" }
+        }
+    }
     let _ = std.sys.SocketAddr.parse_bytes(cfg.server.bind) catch {
         _ => fail .Config { detail: "invalid server.bind socket address '${cfg.server.bind}'" }
     }
@@ -512,6 +621,9 @@ pub fn validate_config(config: Config) fails { Error } {
     if cfg.rpki.enabled && cfg.rpki.rtr_server.is_empty() {
         fail .Config { detail: "rpki.rtr_server is required when rpki.enabled = true" }
     }
+    if cfg.rpki.aspa_default_role != "auto" && cfg.rpki.aspa_default_role != "upstream" && cfg.rpki.aspa_default_role != "downstream" {
+        fail .Config { detail: "rpki.aspa_default_role must be 'auto', 'upstream', or 'downstream'" }
+    }
     for i in 0..cfg.communities.patterns.len() {
         let pat: str = cfg.communities.patterns[i]
         let _ = regex.Matcher.compile(pat, regex.CompileOptions {}) catch {
@@ -542,13 +654,34 @@ pub fn validate_config(config: Config) fails { Error } {
     }
     for i in 0..cfg.devices.len() {
         let d: DeviceConfig = cfg.devices[i]
+        let _ = validate_identifier(d.id, "device.id")?
         for j in 0..i {
             if cfg.devices[j].id == d.id {
                 fail .Config { detail: "duplicate device id '${d.id}'" }
             }
         }
+        if d.platform == .BmpOnly && d.bgp_source == .Cli {
+            fail .Config { detail: "bmp_only device '${d.name}' cannot use bgp_source = 'cli'" }
+        }
         if d.platform == .AristaEos && d.bgp_source != .Bmp && d.address.is_empty() {
             fail .Config { detail: "device '${d.name}' requires 'address'" }
+        }
+        if !d.address.is_empty() {
+            let _ = validate_endpoint_host(d.address, "device.address")?
+        }
+        let _ = validate_ssh_username(d.credential.username, "device.credential.username")?
+        if d.credential.identity_file is .Some(idf) && !idf.is_empty() {
+            let _ = validate_ssh_file_path(idf, "device.credential.identity_file")?
+        }
+        if d.known_hosts_file is .Some(kh) && !kh.is_empty() {
+            let _ = validate_ssh_file_path(kh, "device.known_hosts_file")?
+        }
+        if d.proxy is .Some(px) {
+            let _ = validate_endpoint_host(px.address, "device.proxy.address")?
+            let _ = validate_ssh_username(px.username, "device.proxy.username")?
+            if px.identity_file is .Some(pidf) && !pidf.is_empty() {
+                let _ = validate_ssh_file_path(pidf, "device.proxy.identity_file")?
+            }
         }
         if d.max_concurrent_queries == 0u64 {
             fail .Config { detail: "device '${d.name}' max_concurrent_queries must be >= 1" }
@@ -564,6 +697,19 @@ pub fn validate_config(config: Config) fails { Error } {
         if d.source6 is .Some(s6) && !s6.is_empty() {
             let _ = std.sys.Ipv6Addr.parse(s6) catch {
                 _ => fail .Config { detail: "device '${d.name}' invalid source6 '${s6}'" }
+            }
+        }
+        let plat_builtins: Vec<DirectiveDescriptor> = builtin_directives_for_platform(d.platform)
+        for di in 0..d.directives.len() {
+            let wanted: str = d.directives[di]
+            let is_builtin: bool = for bi in 0..plat_builtins.len() {
+                if plat_builtins[bi].id == wanted { break true }
+            } else {
+                false
+            }
+            let is_custom: bool = d.platform != .BmpOnly && find_custom_directive(cfg, wanted).is_some()
+            if !is_builtin && !is_custom {
+                fail .Config { detail: "device '${d.name}' references unknown or unsupported directive '${wanted}'" }
             }
         }
     }
@@ -630,7 +776,7 @@ pub fn demo_config(bind: str) -> Config {
         },
         communities: CommunityFilterConfig {
             mode: .Deny,
-            patterns: ["^(RT|target):65000:9999$"],
+            patterns: ["^(?i)(rt|target):65000:9999$"],
             labels: [
                 CommunityLabel { pattern: "^65000:100$", label: "Transit: Tier-1", color: "blue" },
                 CommunityLabel { pattern: "^65000:200$", label: "IXP Peering", color: "emerald" },

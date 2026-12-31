@@ -67,6 +67,24 @@ pub fn Metrics.inc_share_created(m: Metrics) {
     })
 }
 
+priv fn escape_prom_label(raw: str) -> str {
+    let b: [u8] = raw
+    let out: str = ""
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c == 0x5cu8 {
+            out.push("\\\\")
+        } else if c == 0x22u8 {
+            out.push("\\\"")
+        } else if c == 0x0au8 {
+            out.push("\\n")
+        } else {
+            out.push_byte(c & 0x7fu8)
+        }
+    }
+    out
+}
+
 /// Renders Prometheus text exposition format (version 0.0.4) combining query counters with live
 /// BMP RIB, RPKI-RTR, and per-device concurrency gauges.
 pub fn render_prometheus_metrics(
@@ -108,22 +126,33 @@ pub fn render_prometheus_metrics(
     out.push("# HELP blood_lg_errors_total Total query errors.\n")
     out.push("# TYPE blood_lg_errors_total counter\n")
     out.push("blood_lg_errors_total ${snap.errors_total}\n")
+    out.push("# HELP blood_lg_rate_limited_total Total rate-limited requests.\n")
+    out.push("# TYPE blood_lg_rate_limited_total counter\n")
     out.push("blood_lg_rate_limited_total ${snap.rate_limited_total}\n")
+    out.push("# HELP blood_lg_shares_created_total Total share snapshots created.\n")
+    out.push("# TYPE blood_lg_shares_created_total counter\n")
     out.push("blood_lg_shares_created_total ${snap.shares_created}\n")
     out.push("# HELP blood_lg_bmp_routers Connected BMP/BGP monitored routers.\n")
     out.push("# TYPE blood_lg_bmp_routers gauge\n")
     out.push("blood_lg_bmp_routers ${bmp.total_routers}\n")
+    out.push("# HELP blood_lg_bmp_routes Total routes held in BMP/BGP RIBs.\n")
+    out.push("# TYPE blood_lg_bmp_routes gauge\n")
     out.push("blood_lg_bmp_routes ${bmp.total_routes}\n")
     out.push("# HELP blood_lg_rpki_vrps Active RPKI ROV VRP entries.\n")
     out.push("# TYPE blood_lg_rpki_vrps gauge\n")
     out.push("blood_lg_rpki_vrps ${rpki.vrp_count}\n")
+    out.push("# HELP blood_lg_rpki_aspas Active RPKI ASPA customer records.\n")
+    out.push("# TYPE blood_lg_rpki_aspas gauge\n")
     out.push("blood_lg_rpki_aspas ${rpki.aspa_count}\n")
     let synced_num: u64 = if rpki.synced { 1u64 } else { 0u64 }
+    out.push("# HELP blood_lg_rpki_synced Whether RPKI-RTR cache has synchronized (1=yes, 0=no).\n")
+    out.push("# TYPE blood_lg_rpki_synced gauge\n")
     out.push("blood_lg_rpki_synced ${synced_num}\n")
     out.push("# HELP blood_lg_device_inflight Current in-flight CLI sessions per device.\n")
     out.push("# TYPE blood_lg_device_inflight gauge\n")
     for i in 0..inflight.len() {
-        out.push("blood_lg_device_inflight{device=\"${inflight[i].device_id}\"} ${inflight[i].count}\n")
+        let escaped_dev: str = escape_prom_label(inflight[i].device_id)
+        out.push("blood_lg_device_inflight{device=\"${escaped_dev}\"} ${inflight[i].count}\n")
     }
     out
 }

@@ -66,6 +66,64 @@ test "bmp rib serves bgp route lpm, community, and as-path with rpki rov and asp
             .Bgp { table } => assert table.routes.len() >= 3u64,
             _ => assert false,
         }
+
+        // ASPA downstream vs upstream verification:
+        // 1) Valley leak `3356 -> 65200 -> 65300` for `203.0.113.0/24` must be ASPA Invalid, while primary `65100 -> 65300` is ASPA Valid.
+        let r_leak: lg.core.QueryResponse = execute_query(engine, cfg, lg.core.QueryRequest {
+            location: "mel-core01",
+            query_type: "bgp_route",
+            targets: ["203.0.113.0/24"],
+        })?
+        match r_leak.payload {
+            .Bgp { table } => {
+                assert table.routes.len() == 2u64
+                assert table.routes[0].aspa == .Valid
+                assert table.routes[1].aspa == .Invalid
+            },
+            _ => assert false,
+        }
+
+        // 2) Legitimate Tier-1 transit peering path (`3356 -> 174 -> 13335`) learned from our transit AS3356 must be ASPA Valid!
+        let p_transit: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([198u8, 51u8, 100u8, 2u8]))
+        let rid_t: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([198u8, 51u8, 100u8, 2u8])
+        engine.bmp.upsert_route("198.51.100.21", 65000u32, "mel-core01.as65000.net", net.bgp.RibRoute {
+            prefix: net.bgp.Prefix.v4(1u8, 0u8, 0u8, 0u8, 24u8),
+            peer_ip: p_transit,
+            peer_bgp_id: rid_t,
+            next_hop: .Some(p_transit),
+            as_path: [net.bgp.AsSegment { kind: .AsSequence, asns: [3356u32, 174u32, 13335u32] }],
+            local_pref: 100u32,
+            ext_communities: [net.bgp.ExtCommunity.RouteTarget2As { asn: 65000u16, local: 10u32 }],
+        }, now)
+        engine.rpki.insert_vrp(net.bgp.VrpEntry {
+            prefix: net.bgp.Prefix.v4(1u8, 0u8, 0u8, 0u8, 24u8),
+            max_len: 24u8,
+            asn: 13335u32,
+        })
+        let r_tier1: lg.core.QueryResponse = execute_query(engine, cfg, lg.core.QueryRequest {
+            location: "mel-core01",
+            query_type: "bgp_route",
+            targets: ["1.0.0.1"],
+        })?
+        match r_tier1.payload {
+            .Bgp { table } => {
+                assert table.routes.len() == 1u64
+                assert table.routes[0].rov == .Valid
+                assert table.routes[0].aspa == .Valid
+            },
+            _ => assert false,
+        }
+
+        // 3) Extended community query with `target:65000:10` and `rt:65000:10` both match BMP RIB `ExtCommunity`.
+        let r_ext1: lg.core.QueryResponse = execute_query(engine, cfg, lg.core.QueryRequest {
+            location: "mel-core01",
+            query_type: "bgp_community",
+            targets: ["target:65000:10"],
+        })?
+        match r_ext1.payload {
+            .Bgp { table } => assert table.routes.len() == 1u64,
+            _ => assert false,
+        }
     }
 }
 
@@ -137,12 +195,227 @@ test "arista ssh options configure strict known_hosts, proxyjump, and legacy kex
         known_hosts_file: .Some("/etc/blood-lg/known_hosts"),
         legacy_ssh: true,
         credential: lg.core.CredentialConfig { username: "lg", identity_file: .Some("/etc/blood-lg/id_ed25519") },
-        proxy: .Some(lg.core.ProxyConfig { address: "203.0.113.5", port: 2200u16, username: "jump" }),
+        proxy: .Some(lg.core.ProxyConfig {
+            address: "203.0.113.5",
+            port: 2200u16,
+            username: "jump",
+            identity_file: .Some("/etc/blood-lg/id_jump"),
+        }),
     }
     let opts: net.cli.SshOptions = build_arista_ssh_options(dev)
     assert opts.host == "198.51.100.5"
     assert opts.port == 2222u16
     assert opts.host_key_policy == .Strict
     assert opts.proxy_jump == .Some("jump@203.0.113.5:2200")
-    assert opts.extra_args.len() >= 8u64
+    assert opts.extra_args.contains("/etc/blood-lg/id_jump")
+    assert opts.extra_args.len() >= 10u64
+}
+
+test "bmp rib isolates l3vpn route distinguishers, supports sysName lookup, and flushes on termination" {
+    let store: BmpRibStore = BmpRibStore.new(lg.core.BmpConfig { enabled: true })
+    defer BmpRibStore.close(move store)
+    let now: i64 = 1_760_000_000i64
+
+    store.begin_router_session("127.0.0.1", 65000u32, 1u64, now)
+    store.ingest_bmp_message("127.0.0.1", 65000u32, .Initiation([
+        net.bgp.BmpTlv { kind: 2u16, value: std.bytes.of_str("mel-core01.as65000.net") },
+    ]), now)
+
+    let p4: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([198u8, 51u8, 100u8, 1u8]))
+    let rid: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([198u8, 51u8, 100u8, 1u8])
+    let upd: Vec<u8> = net.bgp.encode_message(.Update {
+        withdrawn: [],
+        attrs: [
+            .Origin(.Igp),
+            .AsPath([net.bgp.AsSegment { kind: .AsSequence, asns: [65100u32, 13335u32] }]),
+            .NextHop(rid),
+        ],
+        nlri: [net.bgp.Prefix.v4(1u8, 1u8, 1u8, 0u8, 24u8)],
+    }, true) catch { _ => { assert false; return } }
+
+    // Global table RouteMonitoring message.
+    store.ingest_bmp_message("127.0.0.1", 65000u32, .RouteMonitoring {
+        peer: net.bgp.BmpPeerHeader {
+            peer_type: .Global,
+            is_ipv6: false,
+            is_post_policy: true,
+            is_as_path_2byte: false,
+            is_adj_rib_out: false,
+            is_filtered: false,
+            distinguisher: [0u8; 8],
+            peer_addr: p4,
+            peer_asn: 65100u32,
+            peer_bgp_id: rid,
+            timestamp_sec: now.to_u32(),
+            timestamp_usec: 0u32,
+        },
+        bgp_pdu: upd.clone(),
+    }, now)
+
+    // L3VPN non-zero RD message must not overwrite or double-count inside the global router table!
+    let vrf_upd: Vec<u8> = net.bgp.encode_message(.Update {
+        withdrawn: [],
+        attrs: [
+            .Origin(.Igp),
+            .AsPath([net.bgp.AsSegment { kind: .AsSequence, asns: [65999u32] }]),
+            .NextHop(rid),
+        ],
+        nlri: [net.bgp.Prefix.v4(10u8, 99u8, 0u8, 0u8, 24u8)],
+    }, true) catch { _ => { assert false; return } }
+    store.ingest_bmp_message("127.0.0.1", 65000u32, .RouteMonitoring {
+        peer: net.bgp.BmpPeerHeader {
+            peer_type: .RdInstance,
+            is_ipv6: false,
+            is_post_policy: true,
+            is_as_path_2byte: false,
+            is_adj_rib_out: false,
+            is_filtered: false,
+            distinguisher: [0u8, 0u8, 0xfdu8, 0xe8u8, 0u8, 0u8, 0u8, 10u8],
+            peer_addr: p4,
+            peer_asn: 65999u32,
+            peer_bgp_id: rid,
+            timestamp_sec: now.to_u32(),
+            timestamp_usec: 0u32,
+        },
+        bgp_pdu: vrf_upd,
+    }, now)
+
+    // Lookup succeeds by short `sysName` ("mel-core01") as well as peer IP ("127.0.0.1")!
+    assert store.has_router("127.0.0.1")
+    assert store.has_router("mel-core01")
+    let tbl: lg.core.BgpTable = store.query_bgp("mel-core01", .BgpRoute, "1.1.1.1", "default", now, lg.core.CommunityFilterConfig {})?
+    assert tbl.routes.len() == 1u64
+    let vrf_leak_chk: lg.core.BgpTable = store.query_bgp("mel-core01", .BgpRoute, "10.99.0.1", "default", now, lg.core.CommunityFilterConfig {})?
+    assert vrf_leak_chk.routes.len() == 0u64
+
+    // Termination flushes both the global RIB and `#rd:` sub-RIBs.
+    store.ingest_bmp_message("127.0.0.1", 65000u32, .Termination([]), now)
+    assert !store.has_router("127.0.0.1")
+    assert store.status().total_routes == 0u64
+}
+
+priv fn build_bmp_router_payload(sys_name: str, pfx_oct0: u8) -> Vec<u8> fails { net.bgp.Error } {
+    let init_wire: Vec<u8> = net.bgp.encode_bmp(.Initiation([
+        net.bgp.BmpTlv { kind: 2u16, value: std.bytes.of_str(sys_name) },
+    ]))?
+    let rid: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([198u8, 51u8, 100u8, 1u8])
+    let upd: Vec<u8> = net.bgp.encode_message(.Update {
+        withdrawn: [],
+        attrs: [
+            .Origin(.Igp),
+            .AsPath([net.bgp.AsSegment { kind: .AsSequence, asns: [65100u32, 13335u32] }]),
+            .NextHop(rid),
+        ],
+        nlri: [net.bgp.Prefix.v4(pfx_oct0, 1u8, 1u8, 0u8, 24u8)],
+    }, true)?
+    let rm_wire: Vec<u8> = net.bgp.encode_bmp(.RouteMonitoring {
+        peer: net.bgp.BmpPeerHeader {
+            peer_type: .Global,
+            is_ipv6: false,
+            is_post_policy: true,
+            is_as_path_2byte: false,
+            is_adj_rib_out: false,
+            is_filtered: false,
+            distinguisher: [0u8; 8],
+            peer_addr: .V4(rid),
+            peer_asn: 65100u32,
+            peer_bgp_id: rid,
+            timestamp_sec: 1_760_000_000u32,
+            timestamp_usec: 0u32,
+        },
+        bgp_pdu: upd,
+    })?
+    let out: Vec<u8> = Vec.with_capacity(init_wire.len() + rm_wire.len())
+    for i in 0..init_wire.len() { out.push(init_wire[i]) }
+    for i in 0..rm_wire.len() { out.push(rm_wire[i]) }
+    out
+}
+
+priv fn run_live_bmp_tcp_check(
+    store: BmpRibStore,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, std.tasks.Tasks } fails { net.bgp.io.Error, net.bgp.Error } {
+    let pay1: Vec<u8> = build_bmp_router_payload("syd-edge01.as65000.net", 1u8)?
+    let pay2: Vec<u8> = build_bmp_router_payload("mel-core01.as65000.net", 8u8)?
+    let bind_sa: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]), 0u16)
+    let collector: net.bgp.io.BmpCollector = net.bgp.io.BmpCollector.bind(bind_sa)?
+    let port: u16 = match try collector.local_port() {
+        .Ok(p) => p,
+        .Err(e) => {
+            net.bgp.io.BmpCollector.close(move collector)
+            fail e
+        },
+    }
+    let target_sa: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]), port)
+
+    let col_ch: std.sync.Channel<net.bgp.io.BmpCollector> = std.sync.Channel.new<net.bgp.io.BmpCollector>(1u64)
+    defer std.sync.Channel.close_drain<net.bgp.io.BmpCollector>(move col_ch, |move c: net.bgp.io.BmpCollector| -> () {
+        net.bgp.io.BmpCollector.close(move c)
+    })
+    if col_ch.try_send(move collector) is .Err(send_err) {
+        match move send_err {
+            .Full { item } | .Closed { item } => net.bgp.io.BmpCollector.close(move item),
+        }
+        assert false
+        return
+    }
+
+    let synced: bool = false
+    let flushed2: bool = false
+    let still_has_1: bool = false
+    scope {
+        let srv_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            if col_ch.try_recv() is .Ok(c) {
+                run_bound_bmp_collector(move c, 65000u32, store, stop)
+            }
+        }
+
+        // Connect TWO persistent router BMP TCP streams simultaneously (verifying non-blocking accept + peer IP + sysName).
+        if (try std.sys.Net.connect(target_sa, .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))) is .Ok(fd1) {
+            if (try std.sys.Net.connect(target_sa, .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))) is .Ok(fd2) {
+                let _ = try std.sys.Net.send(fd1, pay1.view_of())
+                let _ = try std.sys.Net.send(fd2, pay2.view_of())
+
+                synced = for _ in 0..40u64 {
+                    if store.has_router("127.0.0.1") && store.has_router("mel-core01") {
+                        break true
+                    }
+                    std.sys.Clock.sleep(std.time.millis(25i64))
+                } else {
+                    false
+                }
+
+                // Close fd2 and verify its routes are flushed automatically while fd1 stays active!
+                std.sys.Net.close_quiet(move fd2)
+                flushed2 = for _ in 0..40u64 {
+                    if !store.has_router("mel-core01") {
+                        break true
+                    }
+                    std.sys.Clock.sleep(std.time.millis(25i64))
+                } else {
+                    false
+                }
+                still_has_1 = match try store.query_bgp("127.0.0.1", .BgpRoute, "1.1.1.1", "default", 1_760_000_010i64, lg.core.CommunityFilterConfig {}) {
+                    .Ok(tbl) => tbl.routes.len() == 1u64,
+                    .Err(_) => false,
+                }
+            }
+            std.sys.Net.close_quiet(move fd1)
+        }
+
+        stop.store(true, .Release)
+        std.tasks.Task.join_ok<()>(move srv_task)
+    }
+    assert synced
+    assert flushed2
+    assert still_has_1
+}
+
+test "live bmp tcp collector accepts concurrent routers, matches peer ip and sysName, and flushes on disconnect" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let store: BmpRibStore = BmpRibStore.new(lg.core.BmpConfig { enabled: true })
+        defer BmpRibStore.close(move store)
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        run_live_bmp_tcp_check(store, stop)?
+    }
 }

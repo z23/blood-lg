@@ -2,9 +2,9 @@
 /// (`namespace lg.core`). Zero FFI, zero `std.Unsafe`.
 namespace lg.core
 
-/// Built-in directive descriptor for a device, respecting platform capabilities (`AristaEos` vs `BmpOnly`).
-pub fn device_directives(config: Config, device: DeviceConfig) -> Vec<DirectiveDescriptor> {
-    let builtins: Vec<DirectiveDescriptor> = match device.platform {
+/// Built-in directive IDs supported by `platform`.
+pub fn builtin_directives_for_platform(platform: PlatformKind) -> Vec<DirectiveDescriptor> {
+    match platform {
         .AristaEos => [
             DirectiveDescriptor {
                 id: "bgp_route",
@@ -58,6 +58,11 @@ pub fn device_directives(config: Config, device: DeviceConfig) -> Vec<DirectiveD
             },
         ],
     }
+}
+
+/// Built-in directive descriptor for a device, respecting platform capabilities (`AristaEos` vs `BmpOnly`).
+pub fn device_directives(config: Config, device: DeviceConfig) -> Vec<DirectiveDescriptor> {
+    let builtins: Vec<DirectiveDescriptor> = builtin_directives_for_platform(device.platform)
 
     let out: Vec<DirectiveDescriptor> = []
     if device.directives.is_empty() {
@@ -144,6 +149,7 @@ pub struct CommandPlan {
     pub canonical_target: str,
     pub commands: Vec<str>,
     pub expect_json: bool = false,
+    pub tolerate_partial_af: bool = false,
     pub retain: bool = true,
 }
 
@@ -275,16 +281,26 @@ pub fn build_command_plan(
             }
         },
         .BgpCommunity => {
-            let canon: str = validate_bgp_community(req.targets[0])?
+            let parsed_comm: BgpCommunityKind = parse_bgp_community(req.targets[0])?
+            let canon: str = parsed_comm.canonical()
+            let comm_clause: str = match parsed_comm {
+                .Standard { eos_arg, .. } => "community ${eos_arg}",
+                .Large { canonical } => "large-community ${canonical}",
+                .Extended { is_rt, admin_val } => if is_rt {
+                    "extcommunity rt ${admin_val}"
+                } else {
+                    "extcommunity soo ${admin_val}"
+                },
+            }
             let cmds: Vec<str> = if device.structured_output {
                 [
-                    "show bgp ipv4 unicast community ${canon} detail${vrf_suffix} | json",
-                    "show bgp ipv6 unicast community ${canon} detail${vrf_suffix} | json",
+                    "show bgp ipv4 unicast ${comm_clause} detail${vrf_suffix} | json",
+                    "show bgp ipv6 unicast ${comm_clause} detail${vrf_suffix} | json",
                 ]
             } else {
                 [
-                    "show ip bgp community ${canon}${vrf_suffix}",
-                    "show bgp ipv6 unicast community ${canon}${vrf_suffix}",
+                    "show bgp ipv4 unicast ${comm_clause}${vrf_suffix}",
+                    "show bgp ipv6 unicast ${comm_clause}${vrf_suffix}",
                 ]
             }
             CommandPlan {
@@ -294,14 +310,16 @@ pub fn build_command_plan(
                 canonical_target: canon,
                 commands: cmds,
                 expect_json: device.structured_output,
+                tolerate_partial_af: true,
                 retain: desc.retain,
             }
         },
         .BgpAsPath => {
             let canon: str = validate_bgp_aspath(req.targets[0])?
+            let cli_expr: str = if canon.contains(" ") { "\"${canon}\"" } else { canon.clone() }
             let cmds: Vec<str> = [
-                "show ip bgp regexp ${canon}${vrf_suffix}${json_suffix}",
-                "show ipv6 bgp regexp ${canon}${vrf_suffix}${json_suffix}",
+                "show ip bgp regexp ${cli_expr}${vrf_suffix}${json_suffix}",
+                "show ipv6 bgp regexp ${cli_expr}${vrf_suffix}${json_suffix}",
             ]
             CommandPlan {
                 kind: .BgpAsPath,
@@ -310,6 +328,7 @@ pub fn build_command_plan(
                 canonical_target: canon,
                 commands: cmds,
                 expect_json: device.structured_output,
+                tolerate_partial_af: true,
                 retain: desc.retain,
             }
         },
@@ -320,6 +339,7 @@ pub fn build_command_plan(
                 allow_loopback: false,
                 allow_link_local: false,
                 allow_private: false,
+                allow_cgnat: false,
                 allow_multicast: false,
                 allow_prefix: false,
                 ge: 32u8,
@@ -345,6 +365,7 @@ pub fn build_command_plan(
                 allow_loopback: false,
                 allow_link_local: false,
                 allow_private: false,
+                allow_cgnat: false,
                 allow_multicast: false,
                 allow_prefix: false,
                 ge: 32u8,
@@ -395,7 +416,6 @@ pub fn build_command_plan(
 }
 
 priv fn build_arista_diag_cmd(verb: str, device: DeviceConfig, target: ValidatedIpTarget) -> str {
-    let af: str = if target.is_v6() { "ipv6" } else { "ip" }
     let canon: str = target.canonical()
     let include_source: bool = match device.vrf {
         .Some(_) => device.source_in_vrf,
@@ -410,9 +430,27 @@ priv fn build_arista_diag_cmd(verb: str, device: DeviceConfig, target: Validated
         .Some(s) if !s.is_empty() => " source ${s}",
         _ => "",
     }
-    match device.vrf {
-        .Some(v) => "${verb} vrf ${v} ${af} ${canon}${src_clause}",
-        .None => "${verb} ${af} ${canon}${src_clause}",
+    let vrf_clause: str = match device.vrf {
+        .Some(v) => " vrf ${v}",
+        .None => "",
+    }
+    // Arista EOS EXEC syntax:
+    // - IPv4 ping:       `ping [vrf <vrf>] <dst> [source <src>]`
+    // - IPv6 ping:       `ping ipv6 [vrf <vrf>] <dst> [source <src>]`
+    // - IPv4 traceroute: `traceroute [vrf <vrf>] <dst> [source <src>]`
+    // - IPv6 traceroute: `traceroute6 [vrf <vrf>] <dst> [source <src>]`
+    if verb == "ping" {
+        if target.is_v6() {
+            "ping ipv6${vrf_clause} ${canon}${src_clause}"
+        } else {
+            "ping${vrf_clause} ${canon}${src_clause}"
+        }
+    } else {
+        if target.is_v6() {
+            "traceroute6${vrf_clause} ${canon}${src_clause}"
+        } else {
+            "traceroute${vrf_clause} ${canon}${src_clause}"
+        }
     }
 }
 

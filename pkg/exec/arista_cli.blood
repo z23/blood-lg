@@ -11,6 +11,12 @@ pub shareable service DeviceCli {
         device: lg.core.DeviceConfig,
         commands: [str],
     ) -> Vec<str> fails { lg.core.Error }
+
+    fn run_commands_with_policy(
+        device: lg.core.DeviceConfig,
+        commands: [str],
+        tolerate_partial: bool,
+    ) -> Vec<str> fails { lg.core.Error }
 }
 
 priv fn map_host_key_policy(p: lg.core.SshHostKeyPolicy) -> net.cli.HostKeyPolicy {
@@ -28,6 +34,12 @@ pub fn build_arista_ssh_options(device: lg.core.DeviceConfig) -> net.cli.SshOpti
     if device.known_hosts_file is .Some(kh) && !kh.is_empty() {
         extra.push("-o")
         extra.push("UserKnownHostsFile=${kh}")
+    }
+    if device.proxy is .Some(p) {
+        if p.identity_file is .Some(pidf) && !pidf.is_empty() {
+            extra.push("-i")
+            extra.push(pidf.clone())
+        }
     }
     if device.legacy_ssh {
         extra.push("-o")
@@ -99,27 +111,64 @@ priv fn map_cli_error(device_name: str, err: net.cli.Error) -> lg.core.Error {
     }
 }
 
+priv fn live_run_commands(
+    device: lg.core.DeviceConfig,
+    commands: [str],
+    tolerate_partial: bool,
+) -> Vec<str> needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { lg.core.Error } {
+    let opts: net.cli.SshOptions = build_arista_ssh_options(device)
+    let session: net.cli.Session = net.cli.Session.connect_ssh(opts) catch {
+        e => fail map_cli_error(device.name, e)
+    }
+    defer {
+        let _ = net.cli.Session.close(move session)
+    }
+    let outputs: Vec<str> = Vec.with_capacity(commands.len())
+    let last_partial_err: Option<lg.core.Error> = .None
+    for i in 0..commands.len() {
+        if tolerate_partial && commands.len() > 1u64 {
+            let res: net.cli.CommandResult = session.send_command(commands[i]) catch {
+                e => fail map_cli_error(device.name, e)
+            }
+            match res.failed_marker {
+                .None => outputs.push(res.output),
+                .Some(marker) => {
+                    last_partial_err = .Some(.DeviceCommand {
+                        device: device.name.clone(),
+                        internal: "command '${commands[i]}' rejected (${marker})",
+                    })
+                },
+            }
+        } else {
+            let res: net.cli.CommandResult = session.send_command_checked(commands[i]) catch {
+                e => fail map_cli_error(device.name, e)
+            }
+            outputs.push(res.output)
+        }
+    }
+    if outputs.is_empty() {
+        if last_partial_err is .Some(err) {
+            fail err
+        }
+    }
+    outputs
+}
+
 /// Live production `DeviceCli` layer backed by `net.cli.Session.connect_ssh`.
 pub layer DeviceCli.Live: DeviceCli needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
     fn run_commands(
         device: lg.core.DeviceConfig,
         commands: [str],
     ) -> Vec<str> fails { lg.core.Error } {
-        let opts: net.cli.SshOptions = build_arista_ssh_options(device)
-        let session: net.cli.Session = net.cli.Session.connect_ssh(opts) catch {
-            e => fail map_cli_error(device.name, e)
-        }
-        defer {
-            let _ = net.cli.Session.close(move session)
-        }
-        let outputs: Vec<str> = Vec.with_capacity(commands.len())
-        for i in 0..commands.len() {
-            let res: net.cli.CommandResult = session.send_command_checked(commands[i]) catch {
-                e => fail map_cli_error(device.name, e)
-            }
-            outputs.push(res.output)
-        }
-        outputs
+        live_run_commands(device, commands, false)?
+    }
+
+    fn run_commands_with_policy(
+        device: lg.core.DeviceConfig,
+        commands: [str],
+        tolerate_partial: bool,
+    ) -> Vec<str> fails { lg.core.Error } {
+        live_run_commands(device, commands, tolerate_partial)?
     }
 }
 
@@ -130,32 +179,84 @@ pub struct MockCliReply {
     pub output: str,
 }
 
+priv fn mock_run_commands(
+    replies: [MockCliReply],
+    device: lg.core.DeviceConfig,
+    commands: [str],
+    tolerate_partial: bool,
+) -> Vec<str> fails { lg.core.Error } {
+    let out: Vec<str> = Vec.with_capacity(commands.len())
+    let last_err: Option<lg.core.Error> = .None
+    for i in 0..commands.len() {
+        let cmd: str = commands[i]
+        let found: Option<str> = for j in 0..replies.len() {
+            if replies[j].command == cmd {
+                break .Some(replies[j].output.clone())
+            }
+        } else {
+            .None
+        }
+        match found {
+            .Some(text) => out.push(text),
+            .None => {
+                let err: lg.core.Error = .DeviceCommand {
+                    device: device.name.clone(),
+                    internal: "no mock response for '${cmd}'",
+                }
+                if tolerate_partial && commands.len() > 1u64 {
+                    last_err = .Some(err)
+                } else {
+                    fail err
+                }
+            },
+        }
+    }
+    if out.is_empty() {
+        if last_err is .Some(err) { fail err }
+    }
+    out
+}
+
 /// Offline test `DeviceCli` layer returning canned command outputs.
 pub layer DeviceCli.Mock(replies: Vec<MockCliReply>): DeviceCli {
     fn run_commands(
         device: lg.core.DeviceConfig,
         commands: [str],
     ) -> Vec<str> fails { lg.core.Error } {
-        let out: Vec<str> = Vec.with_capacity(commands.len())
-        for i in 0..commands.len() {
-            let cmd: str = commands[i]
-            let found: Option<str> = for j in 0..replies.len() {
-                if replies[j].command == cmd {
-                    break .Some(replies[j].output.clone())
-                }
-            } else {
-                .None
-            }
-            match found {
-                .Some(text) => out.push(text),
-                .None => fail .DeviceCommand {
-                    device: device.name.clone(),
-                    internal: "no mock response for '${cmd}'",
-                },
-            }
-        }
-        out
+        mock_run_commands(replies, device, commands, false)?
     }
+
+    fn run_commands_with_policy(
+        device: lg.core.DeviceConfig,
+        commands: [str],
+        tolerate_partial: bool,
+    ) -> Vec<str> fails { lg.core.Error } {
+        mock_run_commands(replies, device, commands, tolerate_partial)?
+    }
+}
+
+priv fn demo_run_commands(
+    device: lg.core.DeviceConfig,
+    commands: [str],
+) -> Vec<str> needs { std.sys.Clock } {
+    let now_unix: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let vrf_name: str = device.vrf ?? "default"
+    let out: Vec<str> = Vec.with_capacity(commands.len())
+    for i in 0..commands.len() {
+        let cmd: str = commands[i]
+        if cmd.starts_with("show ") && cmd.contains("| json") {
+            out.push(demo_arista_bgp_json(vrf_name, cmd, now_unix))
+        } else if cmd.starts_with("traceroute ") || cmd.starts_with("traceroute6 ") {
+            out.push(demo_arista_traceroute(device, cmd))
+        } else if cmd.starts_with("ping ") {
+            out.push(demo_arista_ping(device, cmd))
+        } else if cmd.contains("summary") {
+            out.push(demo_arista_bgp_summary(vrf_name))
+        } else {
+            out.push("Arista EOS Demo Output (${vrf_name})\nCommand: ${cmd}\n")
+        }
+    }
+    out
 }
 
 /// Interactive `--demo` `DeviceCli` layer returning realistic Arista EOS (+VRF) JSON, traceroute,
@@ -165,24 +266,15 @@ pub layer DeviceCli.Demo: DeviceCli needs { std.sys.Clock } {
         device: lg.core.DeviceConfig,
         commands: [str],
     ) -> Vec<str> fails { lg.core.Error } {
-        let now_unix: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
-        let vrf_name: str = device.vrf ?? "default"
-        let out: Vec<str> = Vec.with_capacity(commands.len())
-        for i in 0..commands.len() {
-            let cmd: str = commands[i]
-            if cmd.starts_with("show ") && cmd.contains("| json") {
-                out.push(demo_arista_bgp_json(vrf_name, cmd, now_unix))
-            } else if cmd.starts_with("traceroute ") {
-                out.push(demo_arista_traceroute(device, cmd))
-            } else if cmd.starts_with("ping ") {
-                out.push(demo_arista_ping(device, cmd))
-            } else if cmd.contains("summary") {
-                out.push(demo_arista_bgp_summary(vrf_name))
-            } else {
-                out.push("Arista EOS Demo Output (${vrf_name})\nCommand: ${cmd}\n")
-            }
-        }
-        out
+        demo_run_commands(device, commands)
+    }
+
+    fn run_commands_with_policy(
+        device: lg.core.DeviceConfig,
+        commands: [str],
+        _tolerate_partial: bool,
+    ) -> Vec<str> fails { lg.core.Error } {
+        demo_run_commands(device, commands)
     }
 }
 

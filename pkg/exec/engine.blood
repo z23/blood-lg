@@ -34,11 +34,43 @@ pub struct CacheKeyInput {
     pub canonical_target: str,
     pub vrf: str,
     pub structured: bool,
+    pub policy_fingerprint: str = "",
+}
+
+/// Computes a short fingerprint over config rules affecting output rendering (community filters,
+/// labels, RPKI settings, and custom command templates) so config changes bust stale cache rows.
+pub fn compute_policy_fingerprint(config: lg.core.Config, commands: [str]) -> str {
+    let raw: str = "mode=${if config.communities.mode == .Permit { "p" } else { "d" }}|rpki=${if config.rpki.enabled { "1" } else { "0" }}|aspa=${if config.rpki.aspa_enabled { "1" } else { "0" }}"
+    for i in 0..config.communities.patterns.len() {
+        raw.push("|cp:")
+        raw.push(config.communities.patterns[i])
+    }
+    for i in 0..config.communities.labels.len() {
+        raw.push("|cl:")
+        raw.push(config.communities.labels[i].pattern)
+        raw.push("=")
+        raw.push(config.communities.labels[i].label)
+        raw.push(":")
+        raw.push(config.communities.labels[i].color)
+    }
+    for i in 0..commands.len() {
+        raw.push("|cmd:")
+        raw.push(commands[i])
+    }
+    let digest: [u8; 32] = std.hash.blake3(raw)
+    let hex_chars: [u8] = b"0123456789abcdef"
+    let out: str = ""
+    for i in 0..8u64 {
+        let byte: u8 = digest[i]
+        out.push_byte(hex_chars[((byte >> 4u8) & 0x0fu8).to_u64()] & 0x7fu8)
+        out.push_byte(hex_chars[(byte & 0x0fu8).to_u64()] & 0x7fu8)
+    }
+    out
 }
 
 /// Computes a deterministic BLAKE3 hex cache key from the validated canonical query parameters.
 pub fn compute_cache_key(spec: CacheKeyInput) -> str {
-    let input: str = "v1|${spec.device_id}|${spec.directive_id}|${spec.vrf}|${if spec.structured { "1" } else { "0" }}|${spec.canonical_target}"
+    let input: str = "v2|${spec.device_id}|${spec.directive_id}|${spec.vrf}|${if spec.structured { "1" } else { "0" }}|${spec.policy_fingerprint}|${spec.canonical_target}"
     let digest: [u8; 32] = std.hash.blake3(input)
     let hex_chars: [u8] = b"0123456789abcdef"
     let out: str = ""
@@ -92,12 +124,14 @@ pub fn execute_query(
     }
     let device_id: str = device.id.clone()
     let device_name: str = device.name.clone()
+    let policy_fp: str = compute_policy_fingerprint(config, plan.commands)
     let cache_key: str = compute_cache_key(CacheKeyInput {
         device_id: device_id.clone(),
         directive_id: plan.directive_id.clone(),
         canonical_target: plan.canonical_target.clone(),
         vrf: vrf_name.clone(),
         structured: device.structured_output,
+        policy_fingerprint: policy_fp,
     })
 
     let started_ns: u64 = std.perf.now_ns()
@@ -138,7 +172,7 @@ pub fn execute_query(
     engine.concurrency.acquire(device_id, device.max_concurrent_queries)?
     defer engine.concurrency.release(device_id)
 
-    let raw_outputs: Vec<str> = DeviceCli.run_commands(device, plan.commands)?
+    let raw_outputs: Vec<str> = DeviceCli.run_commands_with_policy(device, plan.commands, plan.tolerate_partial_af)?
     let elapsed_ms: u64 = (std.perf.now_ns() - started_ns) / 1_000_000u64
 
     let payload: lg.core.QueryPayload = match plan.kind {

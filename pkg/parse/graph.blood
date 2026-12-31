@@ -116,6 +116,54 @@ pub fn build_as_path_graph(table: lg.core.BgpTable) -> lg.core.AsPathGraph {
         }
     }
 
+    let unique_prefixes: Vec<str> = []
+    for r in 0..table.routes.len() {
+        let pfx: str = table.routes[r].prefix
+        if !unique_prefixes.contains(pfx) {
+            unique_prefixes.push(pfx.clone())
+        }
+    }
+    let multi_prefix: bool = unique_prefixes.len() > 1u64
+
+    // Bounded topological relaxation so non-cyclic multi-path edges always advance left-to-right
+    // (`from.layer < to.layer`) instead of stacking in the same SVG column.
+    let layer_cap: u32 = nodes.len().to_u32()
+    for _ in 0..nodes.len() {
+        let moved: bool = false
+        for ei in 0..edges.len() {
+            let e: lg.core.AsGraphEdge = edges[ei]
+            if find_node_idx(nodes, e.from_asn) is .Some(fi) {
+                if find_node_idx(nodes, e.to_asn) is .Some(ti) {
+                    if nodes[ti].role != "local" && nodes[ti].layer <= nodes[fi].layer && nodes[fi].layer + 1u32 <= layer_cap {
+                        // Do not push if a reverse edge `to -> from` exists (true AS-path loop).
+                        if find_edge_idx(edges, e.to_asn, e.from_asn).is_none() {
+                            nodes[ti].layer = nodes[fi].layer + 1u32
+                            moved = true
+                        }
+                    }
+                }
+            }
+        }
+        if !moved { break }
+    }
+
+    // In multi-prefix community/AS-path dumps, an ASN that also forwards traffic downstream to
+    // other ASNs is primarily acting as transit rather than a pure leaf origin.
+    if multi_prefix {
+        for ni in 0..nodes.len() {
+            if nodes[ni].role == "origin" {
+                let has_outgoing: bool = for ei in 0..edges.len() {
+                    if edges[ei].from_asn == nodes[ni].asn { break true }
+                } else {
+                    false
+                }
+                if has_outgoing {
+                    nodes[ni].role = "transit"
+                }
+            }
+        }
+    }
+
     // Assign deterministic vertical row slots within each layer (active nodes on top).
     let max_layer: u32 = 0u32
     for i in 0..nodes.len() {

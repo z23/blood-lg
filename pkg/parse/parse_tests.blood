@@ -54,7 +54,7 @@ test "parse arista eos vrf json with communities and missing routeDetail" {
             lg.core.CommunityLabel { pattern: "^65000:200$", label: "IXP Peering", color: "emerald" },
         ],
     }
-    let table: lg.core.BgpTable = parse_arista_bgp_json([sample], 1700003600i64, "INET", filter)?
+    let table: lg.core.BgpTable = parse_arista_bgp_json([sample.clone()], 1700003600i64, "INET", filter)?
     assert table.vrf == "INET"
     assert table.local_asn == 65000u32
     assert table.routes.len() == 2u64
@@ -79,6 +79,24 @@ test "parse arista eos vrf json with communities and missing routeDetail" {
     // AS-path DAG should have local AS 65000 -> 65100/65200 -> 13335 (prepends collapsed).
     assert table.graph.nodes.len() == 4u64
     assert table.graph.edges.len() == 4u64
+
+    // `rt:65000:9999` from BMP RIB must ALSO be denied by `^target:65000:9999$` via alias matching!
+    let bmp_ext_filtered: Vec<lg.core.CommunityBadge> = filter_and_label_communities(
+        ["rt:65000:9999", "rt:65000:10"],
+        filter,
+    )
+    assert bmp_ext_filtered.len() == 1u64
+    assert bmp_ext_filtered[0].raw == "rt:65000:10"
+
+    // Confederation ASNs `(65512)` are excluded from public `as_path` while setting `has_as_set_or_confed`.
+    let (conf_asns, conf_end_set, conf_has): (Vec<u32>, bool, bool) = parse_as_path_detail("(65512) 65100 13335")
+    assert conf_asns == [65100u32, 13335u32]
+    assert !conf_end_set
+    assert conf_has
+
+    // Single-AF non-JSON warning in a dual-stack response list must not abort valid sibling AF JSON.
+    let partial_table: lg.core.BgpTable = parse_arista_bgp_json([sample, "% BGP inactive for IPv6"], 1700003600i64, "INET", filter)?
+    assert partial_table.routes.len() == 2u64
 }
 
 test "parse arista traceroute with mpls and timeouts" {
@@ -118,4 +136,19 @@ rtt min/avg/max/mdev = 1.420/1.550/1.800/0.120 ms
     assert pr.min_ms_x100 == .Some(142i64)
     assert pr.avg_ms_x100 == .Some(155i64)
     assert pr.max_ms_x100 == .Some(180i64)
+
+    // Unreachable / 0-transmitted ping must report 100.0% loss (1000), never 0%.
+    let failed_ping: lg.core.PingResult = parse_ping("1.1.1.1", "INET", "connect: Network is unreachable\n")
+    assert failed_ping.transmitted == 0u32
+    assert failed_ping.loss_pct_x10 == 1000u32
+
+    // ECMP multi-responder + ICMP `!X` annotation + deduplicated MPLS labels.
+    let ecmp_raw: str = "traceroute to 8.8.8.8 (8.8.8.8), 30 hops max
+ 1  198.51.100.1 [MPLS: Label 100 Exp 0] 1.10 ms  198.51.100.2 [MPLS: Label 100 Exp 0] 1.30 ms  * !X
+"
+    let ecmp_tr: lg.core.TracerouteResult = parse_traceroute("8.8.8.8", "default", ecmp_raw)
+    assert ecmp_tr.hops.len() == 1u64
+    assert ecmp_tr.hops[0].responders.len() == 2u64
+    assert ecmp_tr.hops[0].mpls_labels.len() == 1u64
+    assert ecmp_tr.hops[0].icmp_code == "!X"
 }

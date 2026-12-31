@@ -45,9 +45,26 @@ test "cache ttl, renew-on-hit, and share snapshot lifecycle" {
 
         let loaded: Option<StoredShare> = store.get_share(created.id, 2020i64)?
         assert loaded.is_some()
+        if loaded is .Some(sh) {
+            assert sh.location_name == "Sydney Edge 01"
+        }
         assert !store.delete_share(created.id, "wrong-token")?
         assert store.delete_share(created.id, created.delete_token)?
         assert store.get_share(created.id, 2020i64)?.is_none()
+
+        // Pruning removes expired cache entries and stale >30d audit entries.
+        store.record_audit(QueryAuditInput {
+            ts_unix: 100i64,
+            client_hash: "h1",
+            location_id: "syd-edge01",
+            query_type: "bgp_route",
+            target: "1.1.1.1",
+            data_source: "bmp_rib",
+            cached: false,
+            status: "ok",
+            runtime_ms: 1u64,
+        })
+        assert store.prune_expired(3_000_000i64) == 0i64
 
         // Non-retainable query must be rejected for sharing.
         let no_retain: lg.core.QueryResponse = lg.core.QueryResponse {

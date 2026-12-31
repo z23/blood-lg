@@ -10,6 +10,35 @@ priv fn matches_pattern(pattern: str, text: str) -> bool {
     m.is_match_bytes_at(text, 0u64)
 }
 
+priv fn ext_community_alias(raw: str) -> Option<str> {
+    let lower: str = std.text.ascii_lower_str(raw)
+    if lower.starts_with("rt:") {
+        return .Some("target:${raw[3u64..raw.len()]}")
+    }
+    if lower.starts_with("target:") {
+        return .Some("rt:${raw[7u64..raw.len()]}")
+    }
+    if lower.starts_with("soo:") {
+        return .Some("origin:${raw[4u64..raw.len()]}")
+    }
+    if lower.starts_with("origin:") {
+        return .Some("soo:${raw[7u64..raw.len()]}")
+    }
+    .None
+}
+
+priv fn matches_community_pattern(pattern: str, raw: str) -> bool {
+    if matches_pattern(pattern, raw) {
+        return true
+    }
+    if ext_community_alias(raw) is .Some(alt) {
+        if matches_pattern(pattern, alt) {
+            return true
+        }
+    }
+    false
+}
+
 /// Returns `(label, color)` for standard RFC well-known BGP communities, or `.None`.
 priv fn well_known_community(raw: str) -> Option<(str, str)> {
     if raw == "65535:0" || raw == "graceful-shutdown" { return .Some(("GRACEFUL_SHUTDOWN", "amber")) }
@@ -41,7 +70,7 @@ pub fn filter_and_label_communities(
         if dup { continue }
 
         let matched_filter: bool = for p in 0..filter.patterns.len() {
-            if matches_pattern(filter.patterns[p], raw) { break true }
+            if matches_community_pattern(filter.patterns[p], raw) { break true }
         } else {
             false
         }
@@ -55,7 +84,7 @@ pub fn filter_and_label_communities(
         let label: str = ""
         let color: str = "slate"
         let custom_hit: bool = for k in 0..filter.labels.len() {
-            if matches_pattern(filter.labels[k].pattern, raw) {
+            if matches_community_pattern(filter.labels[k].pattern, raw) {
                 label = filter.labels[k].label.clone()
                 color = filter.labels[k].color.clone()
                 break true

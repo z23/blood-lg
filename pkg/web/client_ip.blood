@@ -3,19 +3,25 @@
 /// (`namespace lg.web`).
 namespace lg.web
 
+/// Returns the canonical loopback peer IP string (`"127.0.0.1"`, `"::1"`, etc.) when `bind` is a
+/// loopback socket address, or `.None` on non-loopback binds.
+pub fn loopback_bind_ip(bind: str) -> Option<str> {
+    match try std.sys.SocketAddr.parse_bytes(bind) {
+        .Ok(sa) => match sa.ip() {
+            .V4(v4) => if v4.octets()[0u64] == 127u8 { .Some(std.text.show(v4)) } else { .None },
+            .V6(v6) => match try std.sys.Ipv6Addr.parse("::1") {
+                .Ok(lo6) => if v6 == lo6 { .Some("::1") } else { .None },
+                .Err(_) => .None,
+            },
+        },
+        .Err(_) => .None,
+    }
+}
+
 /// Returns `true` when `bind` (`host:port`) is a loopback address (`127.0.0.0/8` or `::1`),
 /// which guarantees any incoming TCP peer is local (e.g. a co-located reverse proxy).
 pub fn is_loopback_bind(bind: str) -> bool {
-    match try std.sys.SocketAddr.parse_bytes(bind) {
-        .Ok(sa) => match sa.ip() {
-            .V4(v4) => v4.octets()[0u64] == 127u8,
-            .V6(v6) => match try std.sys.Ipv6Addr.parse("::1") {
-                .Ok(lo6) => v6 == lo6,
-                .Err(_) => false,
-            },
-        },
-        .Err(_) => false,
-    }
+    loopback_bind_ip(bind).is_some()
 }
 
 priv fn unwrap_ip(raw: str) -> Option<std.sys.IpAddr> {
@@ -100,7 +106,7 @@ pub fn resolve_client_ip(
     }
 
     let hdr_key: str = if header_name.is_empty() { "x-forwarded-for" } else { header_name }
-    if hdr_key != "x-forwarded-for" && hdr_key != "X-Forwarded-For" {
+    if !std.text.eq_ignore_ascii_case(hdr_key, "x-forwarded-for") {
         if req.header(hdr_key) is .Some(val) {
             if unwrap_ip(val) is .Some(client) {
                 return std.text.show(client)
@@ -190,7 +196,9 @@ pub fn RateLimiter.close(move limiter: RateLimiter) {
 /// Atomically checks and consumes one quota unit for `client_hash` at `now_unix`.
 ///
 /// Global budget is checked before inserting a new client key so source-address rotation cannot
-/// allocate unbounded map entries. Fails with `lg.core.Error.RateLimited` when over quota.
+/// allocate unbounded map entries. When `client_hash` is `"global-only"` (non-loopback direct bind
+/// where individual peer IPs are unattributed), only the global rate limit is enforced so one
+/// visitor cannot lock out all other visitors. Fails with `lg.core.Error.RateLimited` when over quota.
 pub fn RateLimiter.check_and_take(
     limiter: RateLimiter,
     client_hash: str,
@@ -215,9 +223,27 @@ pub fn RateLimiter.check_and_take(
                 return .Some(if rem > 0i64 { rem.to_u64() } else { 1u64 })
             }
 
-            // Cap client map size against address-space flooding.
-            if st.clients.len() > 16_384u64 {
-                st.clients = Map.new()
+            if client_hash == "global-only" {
+                st.global.count += 1u64
+                return .None
+            }
+
+            // Cap client map size against address-space flooding by sweeping ONLY expired windows
+            // first, preserving all active per-client counters.
+            if st.clients.len() >= 16_384u64 && !st.clients.contains(client_hash) {
+                let keys: Vec<str> = st.clients.keys_view().to_vec()
+                for ki in 0..keys.len() {
+                    let k: str = keys[ki]
+                    if st.clients.lookup(k) is .Some(entry) {
+                        if now_unix - entry.window_start >= win {
+                            let _ = st.clients.remove(k)
+                        }
+                    }
+                }
+                if st.clients.len() >= 16_384u64 {
+                    let rem: i64 = win - (now_unix - st.global.window_start)
+                    return .Some(if rem > 0i64 { rem.to_u64() } else { 1u64 })
+                }
             }
 
             let cur: WindowCounter = match st.clients.lookup(client_hash) {

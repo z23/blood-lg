@@ -76,6 +76,9 @@ enabled = true
 rtr_server = "127.0.0.1:3323"
 refresh_secs = 300
 aspa_enabled = true
+# Optional upstream transit provider ASNs for `site.primary_asn` (selects ASPA downstream vs upstream verification).
+provider_asns = [174, 3356]
+aspa_default_role = "auto"
 
 [enrichment]
 dns_enabled = true
@@ -86,7 +89,7 @@ max_concurrent = 4
 [communities]
 # Filter internal/sensitive communities before displaying results (`deny` or `permit`).
 mode = "deny"
-patterns = ["^(RT|target):65000:9999$"]
+patterns = ["^(?i)(rt|target):65000:9999$"]
 
 [[communities.label]]
 pattern = "^65000:100$"

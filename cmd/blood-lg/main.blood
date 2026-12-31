@@ -206,6 +206,18 @@ priv fn run_check(config_path: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
                 missing_files += 1u64
             }
         }
+        if d.proxy is .Some(px) {
+            if px.identity_file is .Some(pid_f) && !pid_f.is_empty() {
+                let exists: bool = match try std.sys.Fs.exists(pid_f) {
+                    .Ok(ok) => ok,
+                    .Err(_) => false,
+                }
+                if !exists {
+                    std.sys.Stdio.eprintln("blood-lg: device '${d.id}' proxy.identity_file not found: '${pid_f}'")
+                    missing_files += 1u64
+                }
+            }
+        }
     }
     if missing_files > 0u64 {
         return EXIT_ERR
@@ -299,6 +311,20 @@ priv fn run_rpki_sync_loop(
     }
 }
 
+priv fn run_store_prune_loop(
+    rt: lg.web.Runtime,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    while !stop.load(.Acquire) {
+        let now_unix: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+        let _ = rt.store.prune_expired(now_unix)
+        for _ in 0..120u64 {
+            if stop.load(.Acquire) { return }
+            std.sys.Clock.sleep(std.time.millis(500i64))
+        }
+    }
+}
+
 priv fn run_serve_scoped(
     move bound: http.BoundServer,
     handle: http.ServerHandle,
@@ -307,7 +333,7 @@ priv fn run_serve_scoped(
     demo_mode: bool,
 ) -> u8 needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random,
-    std.sys.Dns, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
+    std.sys.Dns, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.os.Libc,
     lg.exec.DeviceCli, net.dns.Dns
 } {
     let sigs: std.sys.SignalWatcher = match try std.sys.Signals.open([.Int, .Term]) {
@@ -372,6 +398,10 @@ priv fn run_serve_scoped(
             }
         }
 
+        let prune_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            run_store_prune_loop(rt, stop)
+        }
+
         // Wait on SIGINT/SIGTERM or web server exit.
         while !stop.load(.Acquire) {
             match try std.sys.Signals.wait(sigs, .Some(250_000_000u64)) {
@@ -390,6 +420,7 @@ priv fn run_serve_scoped(
         http_err = std.tasks.Task.join_ok<Option<lg.core.Error>>(move web_task)
         let _ = std.tasks.Task.join_ok<()>(move bmp_task)
         let _ = std.tasks.Task.join_ok<()>(move rpki_task)
+        let _ = std.tasks.Task.join_ok<()>(move prune_task)
     }
 
     if http_err is .Some(e) {
@@ -404,7 +435,7 @@ priv fn run_serve(
     demo_mode: bool,
 ) -> u8 needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random,
-    std.sys.Dns, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
+    std.sys.Dns, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.os.Libc,
     lg.exec.DeviceCli, net.dns.Dns
 } {
     let store: lg.store.Store = match try lg.store.Store.open(config.server.db_path) {
@@ -499,6 +530,10 @@ pub fn run_cli(
                 }
                 if bind_override is .Some(b) {
                     config.server.bind = b
+                    if (try lg.core.validate_config(config)) is .Err(e) {
+                        std.sys.Stdio.eprintln("blood-lg: invalid --bind '${config.server.bind}': ${e.internal_detail()}")
+                        return EXIT_ERR
+                    }
                 }
                 provide { lg.exec.DeviceCli.Live } {
                     run_serve(config, false)

@@ -69,10 +69,10 @@ priv fn client_ip_from_req(req: http.Request, config: lg.core.Config) -> str {
     // Only honor reverse-proxy forwarding headers when bound to loopback (`127.0.0.0/8` / `::1`),
     // where incoming TCP peers are guaranteed local; on non-loopback binds, never trust
     // client-supplied forwarding headers until socket peer IP is exposed by `http.RequestMeta`.
-    if !is_loopback_bind(config.server.bind) {
+    let .Some(loopback_peer) = loopback_bind_ip(config.server.bind) else {
         return "direct"
     }
-    resolve_client_ip(req, "127.0.0.1", config.server.trusted_proxies, config.server.client_ip_header)
+    resolve_client_ip(req, loopback_peer, config.server.trusted_proxies, config.server.client_ip_header)
 }
 
 priv fn match_cors_origin(req: http.Request, origins: [str]) -> Option<str> {
@@ -345,12 +345,20 @@ priv fn handle_status(rt: Runtime) -> http.Response {
 
 priv fn handle_myip(req: http.Request, rt: Runtime) -> http.Response {
     let ip: str = client_ip_from_req(req, rt.config)
-    let is_v6: bool = ip.contains(":")
-    let is_pub: bool = lg.core.is_public_unicast_str(ip)
-    let w: std.json.Writer = std.json.Writer.with_capacity(128u64)
+    let detected: bool = ip != "direct" && ip != "anonymous"
+    let family: str = if !detected {
+        "unknown"
+    } else if ip.contains(":") {
+        "ipv6"
+    } else {
+        "ipv4"
+    }
+    let is_pub: bool = detected && lg.core.is_public_unicast_str(ip)
+    let w: std.json.Writer = std.json.Writer.with_capacity(160u64)
     w.begin_object()
     w.field_str("ip", ip)
-    w.field_str("family", if is_v6 { "ipv6" } else { "ipv4" })
+    w.field_bool("detected", detected)
+    w.field_str("family", family)
     w.field_bool("public", is_pub)
     w.end_object()
     json_resp(200u16, w.finish())
@@ -485,10 +493,13 @@ pub fn handle_query_request(
 ) -> http.Response needs {
     std.sys.Clock, std.sys.Fs, lg.exec.DeviceCli, net.dns.Dns
 } {
+    let started_ns: u64 = std.perf.now_ns()
+    let req_budget_secs: u64 = rt.config.server.request_timeout_secs
     let now_unix: i64 = now_unix_secs()
     let client_ip: str = client_ip_from_req(req, rt.config)
     let bucket: str = quota_bucket(client_ip)
     let client_hash: str = hash_client_bucket(bucket)
+    let rate_key: str = if client_ip == "direct" { "global-only" } else { client_hash.clone() }
 
     // 1. Parse & validate request structure before consuming quota (invalid requests don't burn quota).
     let qreq: lg.core.QueryRequest = match parse_query_request_json(req) {
@@ -511,7 +522,7 @@ pub fn handle_query_request(
     }
 
     // 2. Enforce per-client (IPv6 /64) & global rate limit BEFORE cache lookup.
-    if (try rt.limiter.check_and_take(client_hash, now_unix)) is .Err(e) {
+    if (try rt.limiter.check_and_take(rate_key, now_unix)) is .Err(e) {
         rt.metrics.inc_error(true)
         return error_json_resp(e)
     }
@@ -520,12 +531,14 @@ pub fn handle_query_request(
         .Some(v) => v.clone(),
         .None => "default",
     }
+    let policy_fp: str = lg.exec.compute_policy_fingerprint(rt.config, plan.commands)
     let cache_key: str = lg.exec.compute_cache_key(lg.exec.CacheKeyInput {
         device_id: device.id.clone(),
         directive_id: plan.directive_id.clone(),
         canonical_target: plan.canonical_target.clone(),
         vrf: vrf_name.clone(),
         structured: device.structured_output,
+        policy_fingerprint: policy_fp,
     })
 
     // 3. Check SQLite cache (respecting forced refresh + min_interval cooldown).
@@ -561,8 +574,16 @@ pub fn handle_query_request(
         }
     }
 
-    // 4. Execute against BMP/BGP RIB or Arista EOS (+VRF) CLI.
-    let resp: lg.core.QueryResponse = match try lg.exec.execute_query(rt.engine, rt.config, qreq) {
+    // 4. Execute against BMP/BGP RIB or Arista EOS (+VRF) CLI, clamping device timeout to `server.request_timeout_secs`.
+    let exec_cfg: lg.core.Config = rt.config.clone()
+    if req_budget_secs > 0u64 {
+        for di in 0..exec_cfg.devices.len() {
+            if exec_cfg.devices[di].timeout_secs == 0u64 || exec_cfg.devices[di].timeout_secs > req_budget_secs {
+                exec_cfg.devices[di].timeout_secs = req_budget_secs
+            }
+        }
+    }
+    let resp: lg.core.QueryResponse = match try lg.exec.execute_query(rt.engine, exec_cfg, qreq) {
         .Ok(r) => r,
         .Err(e) => {
             rt.metrics.inc_error(false)
@@ -581,10 +602,30 @@ pub fn handle_query_request(
         },
     }
 
-    // 5. Annotate AS-path graph orgs and enrich public traceroute hop PTRs.
+    // 5. Annotate AS-path graph orgs and enrich public traceroute hop PTRs + RIB/well-known ASNs.
+    let elapsed_secs: u64 = (std.perf.now_ns() - started_ns) / 1_000_000_000u64
+    let can_enrich_ptr: bool = req_budget_secs == 0u64 || elapsed_secs < req_budget_secs
     let enriched_payload: lg.core.QueryPayload = match move resp.payload {
         .Bgp { table } => .Bgp { table: lg.enrich.annotate_bgp_graph(move table) },
-        .Traceroute { trace } => .Traceroute { trace: rt.enricher.enrich_traceroute(move trace, now_unix) },
+        .Traceroute { trace } => {
+            let t1: lg.core.TracerouteResult = if can_enrich_ptr {
+                rt.enricher.enrich_traceroute(move trace, now_unix)
+            } else {
+                move trace
+            }
+            for hi in 0..t1.hops.len() {
+                if t1.hops[hi].asn.is_none() && !t1.hops[hi].responder.is_empty() {
+                    if (try std.sys.IpAddr.parse(t1.hops[hi].responder)) is .Ok(hip) {
+                        if rt.engine.bmp.lookup_origin_asn(hip) is .Some(bmp_asn) {
+                            t1.hops[hi].asn = .Some(bmp_asn)
+                            t1.hops[hi].org = lg.enrich.well_known_asn_org(bmp_asn)
+                        }
+                    }
+                }
+            }
+            let t2: lg.core.TracerouteResult = lg.enrich.annotate_traceroute_hops_well_known(move t1)
+            .Traceroute { trace: t2 }
+        },
         .Ping { ping } => .Ping { ping },
         .Text { text } => .Text { text },
     }
