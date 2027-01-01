@@ -1,6 +1,6 @@
 # blood-lg
 
-A modern, hardened, single-binary **Network Looking Glass** written in [Blood](https://github.com/anomalyco/blood) on top of [`blood-net`](https://github.com/z23/blood-net).
+A modern, hardened, single-binary **Network Looking Glass** written in [Blood](https://github.com/anomalyco/blood) (`0.0.30`) on top of [`blood-net`](https://github.com/z23/blood-net) (`v0.9.2`).
 
 Built as a clean-room replacement for legacy Python/Node looking glasses with multi-vendor router drivers (**Arista EOS** SSH & stateless HTTPS JSON-RPC **eAPI**, **Juniper Junos**, **FRRouting**, **BIRD 2**, **Cisco IOS-XR**, and **Cisco NX-OS**), persistent SSH session pooling, **Server-Sent Events (SSE)** live-streaming `ping` & `traceroute`, a built-in **BMP v3** & **receive-only BGP-4 speaker** RIB collector, incremental **RPKI-RTR (ROV + ASPA)** validation, **Team Cymru / WHOIS / RDAP** enrichment, **SQLite WAL** caching & shareable snapshots, `SIGHUP` hot-reload, and a zero-build embedded Web UI.
 

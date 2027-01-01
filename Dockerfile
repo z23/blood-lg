@@ -3,12 +3,12 @@
 
 FROM debian:bookworm-slim AS builder
 
-ARG BLOOD_VERSION=0.0.29
+ARG BLOOD_VERSION=0.0.30
 ARG TARGETARCH=amd64
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-       ca-certificates clang curl git libc6-dev lld \
+       ca-certificates clang-19 curl git libc6-dev lld-19 \
     && rm -rf /var/lib/apt/lists/*
 
 RUN set -eu; \
@@ -28,10 +28,12 @@ RUN set -eu; \
     rm -rf "${tmp}"
 
 ENV PATH="/opt/blood:${PATH}"
+ENV BLOOD_CC="clang-19"
 WORKDIR /src
 COPY . .
 
 RUN mkdir -p /out \
+    && blood pkg fetch \
     && blood check --frozen \
     && blood build --release --frozen blood_lg.main -o /out/blood-lg \
     && /out/blood-lg --version
