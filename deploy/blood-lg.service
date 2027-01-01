@@ -19,6 +19,11 @@ StateDirectory=blood-lg
 ConfigurationDirectory=blood-lg
 WorkingDirectory=/var/lib/blood-lg
 
+# Uncomment when using RFC 2385 TCP-MD5 (`md5_password`) or `bind_interface` (`SO_BINDTODEVICE`)
+# on `[bmp]` / `[bgp]` sockets so the non-root `blood-lg` service holds `CAP_NET_RAW`:
+# AmbientCapabilities=CAP_NET_RAW
+# CapabilityBoundingSet=CAP_NET_RAW
+
 # Sandboxing & privilege hardening
 NoNewPrivileges=yes
 ProtectSystem=strict

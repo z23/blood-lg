@@ -131,13 +131,15 @@ pub fn pump_established_bgp_peer(
     }
 }
 
-/// Dials one outbound BGP-4 speaker session, establishes it, and pumps `UPDATE`s until disconnect or `stop`.
+/// Dials one outbound BGP-4 speaker session (applying optional RFC 2385 TCP-MD5, RFC 5082
+/// single/multi-hop GTSM, DSCP, and `SO_BINDTODEVICE` before `connect`), establishes it, and pumps
+/// `UPDATE`s until disconnect or `stop`.
 pub fn run_outbound_bgp_peer_once(
     peer_cfg: lg.core.BgpSpeakerPeerConfig,
     default_local_asn: u32,
     store: BmpRibStore,
     stop: std.sync.Atomic<bool>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { lg.core.Error } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, SockOptSys } fails { lg.core.Error } {
     let ip: std.sys.IpAddr = std.sys.IpAddr.parse(peer_cfg.address) catch {
         std.Malformed { .. } => fail .Config { detail: "invalid bgp.peer address '${peer_cfg.address}'" }
     }
@@ -147,10 +149,21 @@ pub fn run_outbound_bgp_peer_once(
     }
     let sess_cfg: net.bgp.SessionConfig = build_bgp_speaker_session_config(peer_cfg, default_local_asn)?
     let local_asn: u32 = sess_cfg.local_asn
-    let peer: net.bgp.io.BgpPeer = net.bgp.io.BgpPeer.connect(sa, sess_cfg, 5_000u32) catch {
-        e => fail .DeviceConnection {
-            device: peer_cfg.id.clone(),
-            internal: "BGP connect failed: ${std.text.show(e)}",
+    let sec: TcpSocketSecurity = build_bgp_peer_socket_security(peer_cfg, ip)
+    let peer: net.bgp.io.BgpPeer = if sec.has_any() {
+        let fd: std.os.Fd = connect_secured_tcp_stream(sa, sec, 5_000u32, "bgp.peer '${peer_cfg.id}'")?
+        net.bgp.io.BgpPeer.from_fd(move fd, sess_cfg) catch {
+            e => fail .DeviceConnection {
+                device: peer_cfg.id.clone(),
+                internal: "BGP from_fd failed: ${std.text.show(e)}",
+            }
+        }
+    } else {
+        net.bgp.io.BgpPeer.connect(sa, sess_cfg, 5_000u32) catch {
+            e => fail .DeviceConnection {
+                device: peer_cfg.id.clone(),
+                internal: "BGP connect failed: ${std.text.show(e)}",
+            }
         }
     }
     let neg: net.bgp.NegotiatedSession = match try peer.establish(5_000u32) {
@@ -363,13 +376,14 @@ priv fn sleep_until_stop_ms(stop: std.sync.Atomic<bool>, total_ms: u64) needs { 
 }
 
 /// Supervises all configured outbound BGP-4 speaker peers (`[[bgp.peer]]` with `passive = false`)
-/// and optional passive inbound TCP BGP-4 listener (`bgp.listen`) until `stop` becomes `true`.
+/// and optional passive inbound TCP BGP-4 listener (`bgp.listen`, hardened with TCP-MD5 & GTSM)
+/// until `stop` becomes `true`.
 pub fn run_bgp_speaker(
     bgp_cfg: lg.core.BgpSpeakerConfig,
     default_local_asn: u32,
     store: BmpRibStore,
     stop: std.sync.Atomic<bool>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, std.tasks.Tasks } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, std.tasks.Tasks, SockOptSys } {
     if !bgp_cfg.enabled || (bgp_cfg.peers.is_empty() && bgp_cfg.listen.is_empty()) {
         return
     }
@@ -378,7 +392,8 @@ pub fn run_bgp_speaker(
         if !bgp_cfg.listen.is_empty() {
             tasks.push_linear(fork {
                 if (try std.sys.SocketAddr.parse_bytes(bgp_cfg.listen)) is .Ok(bind_sa) {
-                    if (try std.sys.Net.listen(bind_sa, std.sys.ListenOptions {})) is .Ok(listener) {
+                    let listen_sec: TcpSocketSecurity = build_bgp_listener_socket_security(bgp_cfg)
+                    if (try bind_secured_tcp_listener(bind_sa, listen_sec, "[bgp].listen")) is .Ok(listener) {
                         run_bound_passive_bgp_listener(move listener, bgp_cfg, default_local_asn, store, stop)
                     }
                 }

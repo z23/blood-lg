@@ -116,6 +116,74 @@ priv fn get_u16(tbl: toml.Value, key: str, fallback: u16) -> u16 fails { Error }
     v.to_u16()
 }
 
+priv fn get_u8(tbl: toml.Value, key: str, fallback: u8) -> u8 fails { Error } {
+    let v: u64 = get_u64(tbl, key, fallback.to_u64())?
+    if v > 255u64 {
+        fail .Config { detail: "'${key}' exceeds u8 range (0..=255)" }
+    }
+    v.to_u8()
+}
+
+priv fn get_opt_u8(tbl: toml.Value, key: str, fallback: Option<u8>) -> Option<u8> fails { Error } {
+    match tbl.get_int(key) {
+        .Some(v) => {
+            if v < 0i64 || v > 255i64 {
+                fail .Config { detail: "'${key}' must be in 0..=255" }
+            }
+            .Some(v.to_u8())
+        },
+        .None => fallback,
+    }
+}
+
+priv fn expand_opt_nonempty_str(raw: Option<str>, fallback: Option<str>) -> Option<str> needs { std.sys.Env } fails { Error } {
+    match raw {
+        .Some(s) => {
+            let exp: str = expand_env_vars(s)?
+            if exp.is_empty() { .None } else { .Some(exp) }
+        },
+        .None => fallback,
+    }
+}
+
+priv fn validate_tcp_md5_password(pw_opt: Option<str>, label: str) fails { Error } {
+    if pw_opt is .Some(pw) {
+        let b: [u8] = pw
+        if b.is_empty() || b.len() > 80u64 {
+            fail .Config { detail: "${label} md5_password length must be 1..=80 bytes (RFC 2385 TCP_MD5SIG_MAXKEYLEN)" }
+        }
+    }
+}
+
+priv fn validate_gtsm_and_sockopt(
+    gtsm_max_hops: u8,
+    dscp: Option<u8>,
+    bind_iface: Option<str>,
+    label: str,
+) fails { Error } {
+    if gtsm_max_hops == 0u8 {
+        fail .Config { detail: "${label} gtsm_max_hops must be 1..=255" }
+    }
+    if dscp is .Some(d) {
+        if d > 63u8 {
+            fail .Config { detail: "${label} dscp must be 0..=63 (e.g. 48 for CS6)" }
+        }
+    }
+    if bind_iface is .Some(iface) {
+        let b: [u8] = iface
+        if b.is_empty() || b.len() > 15u64 {
+            fail .Config { detail: "${label} bind_interface '${iface}' must be 1..=15 bytes (IFNAMSIZ)" }
+        }
+        for i in 0..b.len() {
+            let ch: u8 = b[i]
+            let ok: bool = std.text.is_ascii_alnum(ch) || ch == '-' || ch == '_' || ch == '.'
+            if !ok {
+                fail .Config { detail: "${label} bind_interface '${iface}' contains invalid character" }
+            }
+        }
+    }
+}
+
 priv fn slugify(name: str) -> str {
     let b: [u8] = name
     let out: str = ""
@@ -266,24 +334,57 @@ pub fn parse_config_toml(text: str) -> Config needs { std.sys.Env } fails { Erro
 
     // [bmp]
     if doc.get_table("bmp") is .Some(bt) {
-        check_toml_keys(bt, "[bmp]", ["enabled", "bind", "max_routes_per_router"])?
+        check_toml_keys(bt, "[bmp]", [
+            "enabled", "bind", "max_routes_per_router", "strict_peers",
+            "gtsm", "gtsm_max_hops", "dscp", "bind_interface", "peer",
+        ])?
+        let bmp_peers: Vec<BmpPeerAuthConfig> = []
+        if bt.get_array("peer") is .Some(bparr) {
+            for i in 0..bparr.len() {
+                let bpt: toml.Value = bparr[i]
+                check_toml_keys(bpt, "[[bmp.peer]]", ["address", "md5_password"])?
+                let .Some(addr_raw) = bpt.get_str("address") else {
+                    fail .Config { detail: "[[bmp.peer]] requires 'address' (IP or CIDR prefix)" }
+                }
+                let addr: str = expand_env_vars(addr_raw)?
+                let md5_pw: Option<str> = expand_opt_nonempty_str(bpt.get_str("md5_password"), .None)?
+                bmp_peers.push(BmpPeerAuthConfig {
+                    address: addr,
+                    md5_password: md5_pw,
+                })
+            }
+        }
         cfg.bmp = BmpConfig {
             enabled: bt.get_bool("enabled") ?? cfg.bmp.enabled,
             bind: expand_env_vars(bt.get_str("bind") ?? cfg.bmp.bind)?,
             max_routes_per_router: get_u64(bt, "max_routes_per_router", cfg.bmp.max_routes_per_router)?,
+            strict_peers: bt.get_bool("strict_peers") ?? cfg.bmp.strict_peers,
+            gtsm: bt.get_bool("gtsm") ?? cfg.bmp.gtsm,
+            gtsm_max_hops: get_u8(bt, "gtsm_max_hops", cfg.bmp.gtsm_max_hops)?,
+            dscp: get_opt_u8(bt, "dscp", cfg.bmp.dscp)?,
+            bind_interface: expand_opt_nonempty_str(bt.get_str("bind_interface"), cfg.bmp.bind_interface.clone())?,
+            peers: bmp_peers,
         }
     }
 
     // [bgp]
     if doc.get_table("bgp") is .Some(bgt) {
-        check_toml_keys(bgt, "[bgp]", ["enabled", "listen", "peer"])?
+        check_toml_keys(bgt, "[bgp]", [
+            "enabled", "listen", "gtsm", "gtsm_max_hops", "dscp", "bind_interface", "peer",
+        ])?
+        let def_gtsm: bool = bgt.get_bool("gtsm") ?? cfg.bgp.gtsm
+        let def_hops: u8 = get_u8(bgt, "gtsm_max_hops", cfg.bgp.gtsm_max_hops)?
+        let def_dscp: Option<u8> = get_opt_u8(bgt, "dscp", cfg.bgp.dscp)?
+        let def_iface: Option<str> = expand_opt_nonempty_str(bgt.get_str("bind_interface"), cfg.bgp.bind_interface.clone())?
+
         let peers: Vec<BgpSpeakerPeerConfig> = []
         if bgt.get_array("peer") is .Some(parr) {
             for i in 0..parr.len() {
                 let pt: toml.Value = parr[i]
                 check_toml_keys(pt, "[[bgp.peer]]", [
                     "id", "router_id", "address", "port", "peer_asn", "local_asn",
-                    "local_bgp_id", "hold_time", "passive", "ipv4_unicast", "ipv6_unicast", "add_path_rx",
+                    "local_bgp_id", "hold_time", "passive", "ipv4_unicast", "ipv6_unicast",
+                    "add_path_rx", "md5_password", "gtsm", "gtsm_max_hops", "dscp", "bind_interface",
                 ])?
                 let .Some(addr_raw) = pt.get_str("address") else {
                     fail .Config { detail: "[[bgp.peer]] requires 'address'" }
@@ -308,12 +409,21 @@ pub fn parse_config_toml(text: str) -> Config needs { std.sys.Env } fails { Erro
                     ipv4_unicast: pt.get_bool("ipv4_unicast") ?? true,
                     ipv6_unicast: pt.get_bool("ipv6_unicast") ?? true,
                     add_path_rx: pt.get_bool("add_path_rx") ?? true,
+                    md5_password: expand_opt_nonempty_str(pt.get_str("md5_password"), .None)?,
+                    gtsm: pt.get_bool("gtsm") ?? def_gtsm,
+                    gtsm_max_hops: get_u8(pt, "gtsm_max_hops", def_hops)?,
+                    dscp: get_opt_u8(pt, "dscp", def_dscp)?,
+                    bind_interface: expand_opt_nonempty_str(pt.get_str("bind_interface"), def_iface)?,
                 })
             }
         }
         cfg.bgp = BgpSpeakerConfig {
             enabled: bgt.get_bool("enabled") ?? cfg.bgp.enabled,
             listen: expand_env_vars(bgt.get_str("listen") ?? "")?,
+            gtsm: def_gtsm,
+            gtsm_max_hops: def_hops,
+            dscp: def_dscp,
+            bind_interface: def_iface,
             peers,
         }
     }
@@ -695,10 +805,30 @@ pub fn validate_config(config: Config) fails { Error } {
             fail .Config { detail: "rate_limit client_limit, global_limit, and window_secs must be positive" }
         }
     }
+    validate_gtsm_and_sockopt(cfg.bmp.gtsm_max_hops, cfg.bmp.dscp, cfg.bmp.bind_interface, "[bmp]")?
+    if cfg.bmp.strict_peers && cfg.bmp.peers.is_empty() {
+        fail .Config { detail: "bmp.strict_peers = true requires at least one [[bmp.peer]] entry" }
+    }
+    for i in 0..cfg.bmp.peers.len() {
+        let bp: BmpPeerAuthConfig = cfg.bmp.peers[i]
+        let ok_ip: bool = (try std.sys.IpAddr.parse(bp.address)).is_ok()
+        let ok_p4: bool = (try net.prefix.Ipv4Prefix.parse(bp.address)).is_ok()
+        let ok_p6: bool = (try net.prefix.Ipv6Prefix.parse(bp.address)).is_ok()
+        if !ok_ip && !ok_p4 && !ok_p6 {
+            fail .Config { detail: "invalid [[bmp.peer]] address '${bp.address}' (expected IP or CIDR prefix)" }
+        }
+        validate_tcp_md5_password(bp.md5_password, "[[bmp.peer]] '${bp.address}'")?
+    }
     if cfg.bmp.enabled {
         let _ = std.sys.SocketAddr.parse_bytes(cfg.bmp.bind) catch {
-            _ => fail .Config { detail: "invalid bmp.bind socket address '${cfg.bmp.bind}'" }
+            std.Malformed { .. } => fail .Config { detail: "invalid bmp.bind socket address '${cfg.bmp.bind}'" }
         }
+    }
+    validate_gtsm_and_sockopt(cfg.bgp.gtsm_max_hops, cfg.bgp.dscp, cfg.bgp.bind_interface, "[bgp]")?
+    for i in 0..cfg.bgp.peers.len() {
+        let bp: BgpSpeakerPeerConfig = cfg.bgp.peers[i]
+        validate_tcp_md5_password(bp.md5_password, "bgp.peer '${bp.id}'")?
+        validate_gtsm_and_sockopt(bp.gtsm_max_hops, bp.dscp, bp.bind_interface, "bgp.peer '${bp.id}'")?
     }
     if cfg.bgp.enabled {
         if !cfg.bgp.listen.is_empty() {

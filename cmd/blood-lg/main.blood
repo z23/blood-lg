@@ -262,10 +262,42 @@ priv fn run_check(config_path: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
             vrf_count += 1u64
         }
     }
-    let bmp_note: str = if config.bmp.enabled { "on (${config.bmp.bind})" } else { "off" }
+    let bmp_note: str = if config.bmp.enabled {
+        let bmp_gtsm: str = if config.bmp.gtsm { ", GTSM<=hops:${config.bmp.gtsm_max_hops}" } else { "" }
+        let bmp_md5_cnt: u64 = {
+            let c: u64 = 0u64
+            for i in 0..config.bmp.peers.len() {
+                if config.bmp.peers[i].md5_password.is_some() { c += 1u64 }
+            }
+            c
+        }
+        let bmp_md5: str = if bmp_md5_cnt > 0u64 { ", TCP-MD5:${bmp_md5_cnt}" } else { "" }
+        "on (${config.bmp.bind}${bmp_gtsm}${bmp_md5})"
+    } else {
+        "off"
+    }
     let bgp_note: str = if config.bgp.enabled {
         let listen_part: str = if config.bgp.listen.is_empty() { "outbound-only" } else { config.bgp.listen }
-        "on (${listen_part}, ${config.bgp.peers.len()} peer(s))"
+        let bgp_md5_cnt: u64 = {
+            let c: u64 = 0u64
+            for i in 0..config.bgp.peers.len() {
+                if config.bgp.peers[i].md5_password.is_some() { c += 1u64 }
+            }
+            c
+        }
+        let bgp_gtsm_cnt: u64 = {
+            let c: u64 = 0u64
+            for i in 0..config.bgp.peers.len() {
+                if config.bgp.peers[i].gtsm { c += 1u64 }
+            }
+            c
+        }
+        let bgp_sec: str = if bgp_md5_cnt > 0u64 || bgp_gtsm_cnt > 0u64 || config.bgp.gtsm {
+            ", TCP-MD5:${bgp_md5_cnt}, GTSM-peers:${bgp_gtsm_cnt}"
+        } else {
+            ""
+        }
+        "on (${listen_part}, ${config.bgp.peers.len()} peer(s)${bgp_sec})"
     } else {
         "off"
     }
@@ -378,7 +410,7 @@ priv fn run_serve_scoped(
 ) -> u8 needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random,
     std.sys.Dns, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.os.Libc,
-    lg.exec.DeviceCli, net.dns.Dns, net.whois.Transport, http.Client
+    lg.exec.DeviceCli, net.dns.Dns, net.whois.Transport, lg.exec.SockOptSys, http.Client
 } {
     let sigs: std.sys.SignalWatcher = match try std.sys.Signals.open([.Int, .Term, .Hup]) {
         .Ok(w) => move w,
@@ -427,11 +459,9 @@ priv fn run_serve_scoped(
 
         let bmp_task: std.tasks.Task<(), std.tasks.NoError> = fork {
             if !demo_mode && boot_cfg.bmp.enabled {
-                if (try std.sys.SocketAddr.parse_bytes(boot_cfg.bmp.bind)) is .Ok(sa) {
-                    std.sys.Stdio.eprintln("blood-lg: BMP v3 collector listening on ${boot_cfg.bmp.bind}")
-                    if (try lg.exec.run_bmp_collector(sa, boot_cfg.site.primary_asn, rt.engine.bmp, stop)) is .Err(e) {
-                        std.sys.Stdio.eprintln("blood-lg: BMP collector stopped: ${e.internal_detail()}")
-                    }
+                std.sys.Stdio.eprintln("blood-lg: BMP v3 collector listening on ${boot_cfg.bmp.bind}")
+                if (try lg.exec.run_bmp_collector_with_config(boot_cfg.bmp, boot_cfg.site.primary_asn, rt.engine.bmp, stop)) is .Err(e) {
+                    std.sys.Stdio.eprintln("blood-lg: BMP collector stopped: ${e.internal_detail()}")
                 }
             }
         }
@@ -509,7 +539,7 @@ priv fn run_serve(
 ) -> u8 needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random,
     std.sys.Dns, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.os.Libc,
-    lg.exec.DeviceCli, net.dns.Dns, net.whois.Transport, http.Client
+    lg.exec.DeviceCli, net.dns.Dns, net.whois.Transport, lg.exec.SockOptSys, http.Client
 } {
     let store: lg.store.Store = match try lg.store.Store.open(config.server.db_path) {
         .Ok(s) => s,
@@ -537,7 +567,7 @@ priv fn run_serve_runtime(
 ) -> u8 needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random,
     std.sys.Dns, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.os.Libc,
-    lg.exec.DeviceCli, net.dns.Dns, net.whois.Transport, http.Client
+    lg.exec.DeviceCli, net.dns.Dns, net.whois.Transport, lg.exec.SockOptSys, http.Client
 } {
     let boot_cfg: lg.core.Config = rt.current_config()
     let (bound, handle, actual_port): (http.BoundServer, http.ServerHandle, u16) = lg.web.bind_server(boot_cfg.server.bind) catch {
@@ -567,7 +597,7 @@ priv fn run_pooled_live_serve(
 ) -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
     std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Signals, std.sys.Stdio,
-    std.tasks.Tasks, pty.PtySys, std.os.Libc, net.dns.Dns, net.whois.Transport, http.Client, tls.Tls
+    std.tasks.Tasks, pty.PtySys, std.os.Libc, net.dns.Dns, net.whois.Transport, lg.exec.SockOptSys, http.Client, tls.Tls
 } {
     let flush_ch: std.sync.Channel<()> = std.sync.Channel.new<()>(4u64)
     defer std.sync.Channel.release<()>(move flush_ch)
@@ -593,7 +623,7 @@ pub fn run_cli(
 ) -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
     std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Signals, std.sys.Stdio,
-    std.tasks.Tasks, pty.PtySys, std.os.Libc, net.dns.Dns, net.whois.Transport, http.Client, tls.Tls
+    std.tasks.Tasks, pty.PtySys, std.os.Libc, net.dns.Dns, net.whois.Transport, lg.exec.SockOptSys, http.Client, tls.Tls
 } {
     let action: CliAction = match try parse_cli_args(args) {
         .Ok(a) => a,
@@ -670,6 +700,7 @@ pub fn main() -> u8 {
         pty.PtySys,
         net.dns.Dns.Live,
         net.whois.Transport.Live,
+        lg.exec.SockOptSys,
         tls.awslc.Sys,
         tls.awslc.Live,
         http.DnsLookup,

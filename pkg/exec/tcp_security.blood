@@ -1,0 +1,667 @@
+/// RFC 2385 TCP-MD5 (`TCP_MD5SIG` / `TCP_MD5SIG_EXT`), RFC 5082 single- and multi-hop GTSM
+/// (`IP_TTL = 255` + `IP_MINTTL` / `IPV6_UNICAST_HOPS` + `IPV6_MINHOPCOUNT`), 6-bit DSCP, and
+/// Linux VRF / interface binding (`SO_BINDTODEVICE`) for BGP-4 speaker and BMP v3 sockets
+/// (`namespace lg.exec`).
+///
+/// Built directly on Blood `0.0.30`'s `std.os.Libc` + narrow POSIX `setsockopt` / `if_nametoindex`
+/// bindings (`SockOptSys`): zero custom C files, zero `std.Unsafe`, and volatile stack zeroization
+/// (`std.mem.volatile_zero`) of MD5 key material immediately after `setsockopt`.
+/// Applies socket options strictly BEFORE `connect()` or `bind()`/`listen()` so the initial TCP
+/// `SYN` / `SYN-ACK` handshake segments carry MD5 Option 19 signatures and `TTL = 255`.
+namespace lg.exec
+
+const IPPROTO_IP_RAW: i32 = 0i32
+const SOCKADDR_STORAGE_BYTES: u32 = 128u32
+
+const LINUX_SO_BINDTODEVICE: i32 = 25i32
+const LINUX_IP_TOS: i32 = 1i32
+const LINUX_IP_TTL: i32 = 2i32
+const LINUX_IP_RECVTTL: i32 = 12i32
+const LINUX_IP_MINTTL: i32 = 21i32
+const LINUX_IPV6_UNICAST_HOPS: i32 = 16i32
+const LINUX_IPV6_RECVHOPLIMIT: i32 = 51i32
+const LINUX_IPV6_TCLASS: i32 = 67i32
+const LINUX_IPV6_MINHOPCOUNT: i32 = 73i32
+const LINUX_TCP_MD5SIG: i32 = 14i32
+const LINUX_TCP_MD5SIG_EXT: i32 = 32i32
+const LINUX_TCP_MD5SIG_MAXKEYLEN: u64 = 80u64
+const LINUX_TCP_MD5SIG_FLAG_PREFIX: u8 = 1u8
+const LINUX_TCP_MD5SIG_SIZE: u32 = 216u32
+
+const MACOS_IP_TOS: i32 = 3i32
+const MACOS_IP_TTL: i32 = 4i32
+const MACOS_IP_RECVTTL: i32 = 24i32
+const MACOS_IP_BOUND_IF: i32 = 25i32
+const MACOS_IPV6_UNICAST_HOPS: i32 = 4i32
+const MACOS_IPV6_TCLASS: i32 = 36i32
+const MACOS_IPV6_RECVHOPLIMIT: i32 = 37i32
+const MACOS_IPV6_BOUND_IF: i32 = 125i32
+
+/// Linux `struct tcp_md5sig` (`<netinet/tcp.h>`, 216 bytes, 8-byte aligned on 64-bit Linux).
+@repr(C)
+pub struct LinuxTcpMd5Sig {
+    pub addr_family: u16 = 0u16,
+    pub addr_port: u16 = 0u16,
+    pub addr_v4_or_flow: [u8; 4] = [0u8; 4],
+    pub addr_v6_ip: [u8; 16] = [0u8; 16],
+    pub addr_v6_scope: u32 = 0u32,
+    pub addr_pad_u32: u32 = 0u32,
+    pub addr_ss_tail: [u64; 12] = [0u64; 12],
+    pub flags: u8 = 0u8,
+    pub prefixlen: u8 = 0u8,
+    pub keylen: u16 = 0u16,
+    pub ifindex: i32 = 0i32,
+    pub key: [u8; 80] = [0u8; 80],
+}
+
+/// Narrow POSIX libc bindings for variable-length socket options (`TCP_MD5SIG`, `TCP_MD5SIG_EXT`,
+/// `SO_BINDTODEVICE`, and macOS `if_nametoindex`) not covered by 4-byte `std.os.Libc.setsockopt`.
+pub shareable extern service SockOptSys {
+    @target(os: "linux", os: "macos")
+    fn setsockopt_md5sig(fd: i32, level: i32, name: i32, mut sig: LinuxTcpMd5Sig, len: u32) -> i32
+        fails { std.os.Errno } = "setsockopt"
+
+    @target(os: "linux", os: "macos")
+    fn setsockopt_bytes(fd: i32, level: i32, name: i32, @ptr value: [u8], len: u32) -> i32
+        fails { std.os.Errno } = "setsockopt"
+
+    @target(os: "linux", os: "macos")
+    fn if_nametoindex(@ptr ifname_nul: [u8]) -> u32 = "if_nametoindex"
+}
+
+/// One peer or CIDR TCP-MD5 signature rule (`prefix_len == 0` for host key, `> 0` for `TCP_MD5SIG_EXT`).
+@derive(std.Eq, std.Show)
+pub struct TcpMd5Entry {
+    pub ip: std.sys.IpAddr,
+    pub prefix_len: u8 = 0u8,
+    pub password: str,
+}
+
+/// Combined pre-connect / pre-listen TCP socket security posture.
+@derive(std.Eq, std.Show)
+pub struct TcpSocketSecurity {
+    pub gtsm: bool = false,
+    pub gtsm_max_hops: u8 = 1u8,
+    pub dscp: Option<u8> = .None,
+    pub bind_interface: Option<str> = .None,
+    pub md5_entries: Vec<TcpMd5Entry> = [],
+}
+
+/// Returns `true` when any socket hardening option is enabled on `sec`.
+pub fn TcpSocketSecurity.has_any(sec: TcpSocketSecurity) -> bool {
+    sec.gtsm || sec.dscp.is_some() || sec.bind_interface.is_some() || !sec.md5_entries.is_empty()
+}
+
+/// Computes the RFC 5082 §3 inbound `MINTTL` / `MINHOPCOUNT` threshold (`256 - max_hops`) for
+/// single-hop (`max_hops = 1 -> 255`) or multi-hop (`max_hops = 4 -> 252`) sessions.
+pub fn gtsm_min_ttl(max_hops: u8) -> u8 {
+    let hops: u16 = if max_hops == 0u8 { 1u16 } else { max_hops.to_u16() }
+    (256u16 - hops).to_u8()
+}
+
+/// Parses an exact IP (`"198.51.100.11"`) or CIDR prefix (`"198.51.100.0/24"`, `"2001:db8::/48"`)
+/// into `(network_ip, tcp_md5sig_prefix_len)` where `0u8` denotes a host-specific `TCP_MD5SIG` key.
+pub fn parse_md5_target(addr_or_cidr: str) -> (std.sys.IpAddr, u8) fails { lg.core.Error } {
+    let trimmed: str = addr_or_cidr.trim()
+    if trimmed.contains("/") {
+        if (try net.prefix.Ipv4Prefix.parse(trimmed)) is .Ok(p4) {
+            let plen: u8 = if p4.len() >= 32u8 { 0u8 } else { p4.len() }
+            return (.V4(p4.network()), plen)
+        }
+        if (try net.prefix.Ipv6Prefix.parse(trimmed)) is .Ok(p6) {
+            let plen: u8 = if p6.len() >= 128u8 { 0u8 } else { p6.len() }
+            return (.V6(p6.network()), plen)
+        }
+        fail .Config { detail: "invalid TCP-MD5 peer CIDR '${trimmed}'" }
+    }
+    let ip: std.sys.IpAddr = std.sys.IpAddr.parse(trimmed) catch {
+        std.Malformed { .. } => fail .Config { detail: "invalid TCP-MD5 peer IP '${trimmed}'" }
+    }
+    (ip, 0u8)
+}
+
+/// Adapts a configured `(peer_ip, prefix_len)` MD5 entry for `sock_fam`:
+/// - On `.V4` sockets: accepts `.V4` entries and skips `.V6` entries.
+/// - On `.V6` sockets: accepts `.V6` entries and maps `.V4` entries to IPv4-mapped `::ffff:a.b.c.d`
+///   so dual-stack `[::]:179` / `[::]:11019` listeners verify IPv4 TCP-MD5 peers seamlessly.
+pub fn adapt_md5_peer_for_socket(
+    sock_fam: std.sys.IpFamily,
+    peer_ip: std.sys.IpAddr,
+    prefix_len: u8,
+) -> Option<(std.sys.IpAddr, u8)> {
+    match (sock_fam, peer_ip) {
+        (.V4, .V4(_)) => .Some((peer_ip, prefix_len)),
+        (.V4, .V6(_)) => .None,
+        (.V6, .V6(_)) => .Some((peer_ip, prefix_len)),
+        (.V6, .V4(v4)) => {
+            let o: [u8; 4] = v4.octets()
+            let mapped6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.from_octets([
+                0u8, 0u8, 0u8, 0u8,
+                0u8, 0u8, 0u8, 0u8,
+                0u8, 0u8, 0xffu8, 0xffu8,
+                o[0], o[1], o[2], o[3],
+            ])
+            let mapped_plen: u8 = if prefix_len == 0u8 {
+                0u8
+            } else if prefix_len >= 32u8 {
+                0u8
+            } else {
+                96u8 + prefix_len
+            }
+            .Some((.V6(mapped6), mapped_plen))
+        },
+    }
+}
+
+/// Returns `true` when `remote_ip` (canonicalizing IPv4-mapped IPv6) matches at least one exact IP
+/// or CIDR prefix in `peers`.
+pub fn bmp_peer_ip_allowed(
+    peers: [lg.core.BmpPeerAuthConfig],
+    remote_ip: std.sys.IpAddr,
+) -> bool {
+    let canon: std.sys.IpAddr = net.prefix.canonicalize_ip(remote_ip)
+    for i in 0..peers.len() {
+        let entry: str = peers[i].address.trim()
+        match canon {
+            .V4(v4) => {
+                if entry.contains("/") {
+                    if (try net.prefix.Ipv4Prefix.parse(entry)) is .Ok(p4) {
+                        if p4.contains_ip(v4) { return true }
+                    }
+                } else if (try std.sys.Ipv4Addr.parse(entry)) is .Ok(e4) {
+                    if e4 == v4 { return true }
+                }
+            },
+            .V6(v6) => {
+                if entry.contains("/") {
+                    if (try net.prefix.Ipv6Prefix.parse(entry)) is .Ok(p6) {
+                        if p6.contains_ip(v6) { return true }
+                    }
+                } else if (try std.sys.Ipv6Addr.parse(entry)) is .Ok(e6) {
+                    if e6 == v6 { return true }
+                }
+            },
+        }
+    }
+    false
+}
+
+/// Builds [[TcpSocketSecurity]] for one outbound `[[bgp.peer]]` session.
+pub fn build_bgp_peer_socket_security(
+    peer_cfg: lg.core.BgpSpeakerPeerConfig,
+    peer_ip: std.sys.IpAddr,
+) -> TcpSocketSecurity {
+    let md5: Vec<TcpMd5Entry> = []
+    if peer_cfg.md5_password is .Some(pw) && !pw.is_empty() {
+        md5.push(TcpMd5Entry {
+            ip: peer_ip,
+            prefix_len: 0u8,
+            password: pw.clone(),
+        })
+    }
+    TcpSocketSecurity {
+        gtsm: peer_cfg.gtsm,
+        gtsm_max_hops: peer_cfg.gtsm_max_hops,
+        dscp: peer_cfg.dscp,
+        bind_interface: peer_cfg.bind_interface.clone(),
+        md5_entries: md5,
+    }
+}
+
+/// Builds [[TcpSocketSecurity]] for the passive inbound `[bgp].listen` listener, registering all
+/// configured `[[bgp.peer]]` TCP-MD5 keys and using the widest configured `gtsm_max_hops` among
+/// GTSM-enabled peers so multi-hop passive peers pass kernel `MINTTL` filtering.
+pub fn build_bgp_listener_socket_security(
+    bgp_cfg: lg.core.BgpSpeakerConfig,
+) -> TcpSocketSecurity {
+    let md5: Vec<TcpMd5Entry> = []
+    let any_gtsm: bool = bgp_cfg.gtsm
+    let max_hops: u8 = if bgp_cfg.gtsm { bgp_cfg.gtsm_max_hops } else { 1u8 }
+    for i in 0..bgp_cfg.peers.len() {
+        let p: lg.core.BgpSpeakerPeerConfig = bgp_cfg.peers[i]
+        if p.gtsm {
+            if !any_gtsm || p.gtsm_max_hops > max_hops {
+                max_hops = p.gtsm_max_hops
+            }
+            any_gtsm = true
+        }
+        if p.md5_password is .Some(pw) && !pw.is_empty() {
+            if (try std.sys.IpAddr.parse(p.address)) is .Ok(pip) {
+                md5.push(TcpMd5Entry {
+                    ip: pip,
+                    prefix_len: 0u8,
+                    password: pw.clone(),
+                })
+            }
+        }
+    }
+    TcpSocketSecurity {
+        gtsm: any_gtsm,
+        gtsm_max_hops: max_hops,
+        dscp: bgp_cfg.dscp,
+        bind_interface: bgp_cfg.bind_interface.clone(),
+        md5_entries: md5,
+    }
+}
+
+/// Builds [[TcpSocketSecurity]] for the `[bmp]` collector listener (`[[bmp.peer]]` host and CIDR
+/// `TCP_MD5SIG` / `TCP_MD5SIG_EXT` keys, single/multi-hop GTSM, DSCP, and `bind_interface`).
+pub fn build_bmp_listener_socket_security(
+    bmp_cfg: lg.core.BmpConfig,
+) -> TcpSocketSecurity fails { lg.core.Error } {
+    let md5: Vec<TcpMd5Entry> = []
+    for i in 0..bmp_cfg.peers.len() {
+        let p: lg.core.BmpPeerAuthConfig = bmp_cfg.peers[i]
+        if p.md5_password is .Some(pw) && !pw.is_empty() {
+            let (ip, plen): (std.sys.IpAddr, u8) = parse_md5_target(p.address)?
+            md5.push(TcpMd5Entry {
+                ip,
+                prefix_len: plen,
+                password: pw.clone(),
+            })
+        }
+    }
+    TcpSocketSecurity {
+        gtsm: bmp_cfg.gtsm,
+        gtsm_max_hops: bmp_cfg.gtsm_max_hops,
+        dscp: bmp_cfg.dscp,
+        bind_interface: bmp_cfg.bind_interface.clone(),
+        md5_entries: md5,
+    }
+}
+
+priv fn keep_bytes(_v: Vec<u8>) {}
+
+priv fn format_errno_sockopt_error(op: str, label: str, err: std.os.Errno) -> lg.core.Error {
+    let code: i32 = err.code
+    let detail: str = if code == std.os.EPERM || code == std.os.EACCES {
+        "${label}: ${op} failed with EPERM (requires CAP_NET_RAW on Linux, e.g. AmbientCapabilities=CAP_NET_RAW or --cap-add=NET_RAW)"
+    } else if code == std.os.ENOPROTOOPT || code == std.os.ENOSYS || code == std.os.EAFNOSUPPORT {
+        "${label}: ${op} is unsupported on this OS/kernel (CONFIG_TCP_MD5SIG / IP_MINTTL required)"
+    } else {
+        "${label}: ${op} failed (${err.name()}: ${err.message()})"
+    }
+    .Io { detail }
+}
+
+priv fn set_int_sockopt(
+    raw_fd: i32,
+    level: i32,
+    optname: i32,
+    value: i32,
+    op: str,
+    label: str,
+) needs { std.os.Libc } fails { lg.core.Error } {
+    if (try std.os.Libc.setsockopt(raw_fd, level, optname, std.os.SockOpt { value }, 4u32)) is .Err(e) {
+        fail format_errno_sockopt_error(op, label, e)
+    }
+}
+
+priv fn set_bind_device_sockopt(
+    raw_fd: i32,
+    sock_fam: std.sys.IpFamily,
+    iface: str,
+    label: str,
+) needs { std.os.Libc, SockOptSys } fails { lg.core.Error } {
+    let op: str = "SO_BINDTODEVICE('${iface}')"
+    if iface.is_empty() || iface.len() >= 16u64 {
+        fail .Config { detail: "${label}: invalid bind_interface '${iface}' (must be 1..=15 ASCII bytes)" }
+    }
+    let nul_buf: Vec<u8> = Vec.with_capacity<u8>(16u64)
+    for i in 0..iface.len() {
+        let b: u8 = iface.byte(i)
+        if b == 0u8 {
+            fail .Config { detail: "${label}: bind_interface contains NUL byte" }
+        }
+        nul_buf.push(b)
+    }
+    nul_buf.push(0u8)
+    defer keep_bytes(nul_buf)
+
+    if std.os.linux() {
+        let optlen: u32 = nul_buf.len().to_u32()
+        if (try SockOptSys.setsockopt_bytes(
+            raw_fd,
+            std.os.SOL_SOCKET,
+            LINUX_SO_BINDTODEVICE,
+            nul_buf.view_of(),
+            optlen,
+        )) is .Err(e) {
+            fail format_errno_sockopt_error(op, label, e)
+        }
+        return
+    }
+    if std.os.macos() {
+        let idx: u32 = SockOptSys.if_nametoindex(nul_buf.view_of())
+        if idx == 0u32 {
+            fail .Io { detail: "${label}: ${op} failed (interface not found)" }
+        }
+        let (lvl, opt): (i32, i32) = match sock_fam {
+            .V4 => (IPPROTO_IP_RAW, MACOS_IP_BOUND_IF),
+            .V6 => (std.os.IPPROTO_IPV6, MACOS_IPV6_BOUND_IF),
+        }
+        set_int_sockopt(raw_fd, lvl, opt, idx.to_i32(), op, label)?
+        return
+    }
+    fail .Io { detail: "${label}: ${op} is unsupported on this OS" }
+}
+
+priv fn set_tcp_md5sig_sockopt(
+    raw_fd: i32,
+    target_ip: std.sys.IpAddr,
+    plen: u8,
+    key_bytes: [u8],
+    op_name: str,
+    label: str,
+) needs { SockOptSys } fails { lg.core.Error } {
+    if !std.os.linux() {
+        fail .Io { detail: "${label}: ${op_name} is unsupported on this OS/kernel (Linux CONFIG_TCP_MD5SIG required)" }
+    }
+    if key_bytes.len() > LINUX_TCP_MD5SIG_MAXKEYLEN {
+        fail .Config { detail: "${label}: ${op_name} key exceeds 80 bytes" }
+    }
+    let sig: LinuxTcpMd5Sig = LinuxTcpMd5Sig {}
+    match target_ip {
+        .V4(v4) => {
+            if plen > 32u8 {
+                fail .Config { detail: "${label}: ${op_name} IPv4 prefix length exceeds 32" }
+            }
+            sig.addr_family = std.os.AF_INET.to_u16()
+            sig.addr_v4_or_flow = v4.octets()
+        },
+        .V6(v6) => {
+            if plen > 128u8 {
+                fail .Config { detail: "${label}: ${op_name} IPv6 prefix length exceeds 128" }
+            }
+            sig.addr_family = std.os.AF_INET6.to_u16()
+            sig.addr_v6_ip = v6.octets()
+        },
+    }
+    let opt: i32 = if plen > 0u8 {
+        sig.flags = LINUX_TCP_MD5SIG_FLAG_PREFIX
+        sig.prefixlen = plen
+        LINUX_TCP_MD5SIG_EXT
+    } else {
+        LINUX_TCP_MD5SIG
+    }
+    sig.keylen = key_bytes.len().to_u16()
+    for i in 0..key_bytes.len() {
+        sig.key[i] = key_bytes[i]
+    }
+    let res: Result<i32, std.os.Errno> = try SockOptSys.setsockopt_md5sig(
+        raw_fd,
+        std.os.IPPROTO_TCP,
+        opt,
+        mut sig,
+        LINUX_TCP_MD5SIG_SIZE,
+    )
+    std.mem.volatile_zero(mut sig.key)
+    if res is .Err(e) {
+        fail format_errno_sockopt_error(op_name, label, e)
+    }
+}
+
+priv fn set_min_ttl_sockopt(
+    raw_fd: i32,
+    sock_fam: std.sys.IpFamily,
+    min_ttl: u8,
+    label: str,
+) needs { std.os.Libc } fails { lg.core.Error } {
+    let op: str = "GTSM set_min_ttl(${min_ttl})"
+    if !std.os.linux() {
+        fail .Io { detail: "${label}: ${op} is unsupported on this OS/kernel (IP_MINTTL / IPV6_MINHOPCOUNT required)" }
+    }
+    let (lvl, opt): (i32, i32) = match sock_fam {
+        .V4 => (IPPROTO_IP_RAW, LINUX_IP_MINTTL),
+        .V6 => (std.os.IPPROTO_IPV6, LINUX_IPV6_MINHOPCOUNT),
+    }
+    set_int_sockopt(raw_fd, lvl, opt, min_ttl.to_i32(), op, label)?
+}
+
+priv fn set_ttl_sockopt(
+    raw_fd: i32,
+    sock_fam: std.sys.IpFamily,
+    ttl: u8,
+    label: str,
+) needs { std.os.Libc } fails { lg.core.Error } {
+    let op: str = "GTSM set_ttl(${ttl})"
+    let (lvl, opt): (i32, i32) = if std.os.macos() {
+        match sock_fam {
+            .V4 => (IPPROTO_IP_RAW, MACOS_IP_TTL),
+            .V6 => (std.os.IPPROTO_IPV6, MACOS_IPV6_UNICAST_HOPS),
+        }
+    } else {
+        match sock_fam {
+            .V4 => (IPPROTO_IP_RAW, LINUX_IP_TTL),
+            .V6 => (std.os.IPPROTO_IPV6, LINUX_IPV6_UNICAST_HOPS),
+        }
+    }
+    set_int_sockopt(raw_fd, lvl, opt, ttl.to_i32(), op, label)?
+}
+
+priv fn set_recv_ttl_sockopt(
+    raw_fd: i32,
+    sock_fam: std.sys.IpFamily,
+    on: bool,
+    label: str,
+) needs { std.os.Libc } fails { lg.core.Error } {
+    let op: str = "GTSM set_recv_ttl"
+    let (lvl, opt): (i32, i32) = if std.os.macos() {
+        match sock_fam {
+            .V4 => (IPPROTO_IP_RAW, MACOS_IP_RECVTTL),
+            .V6 => (std.os.IPPROTO_IPV6, MACOS_IPV6_RECVHOPLIMIT),
+        }
+    } else {
+        match sock_fam {
+            .V4 => (IPPROTO_IP_RAW, LINUX_IP_RECVTTL),
+            .V6 => (std.os.IPPROTO_IPV6, LINUX_IPV6_RECVHOPLIMIT),
+        }
+    }
+    set_int_sockopt(raw_fd, lvl, opt, if on { 1i32 } else { 0i32 }, op, label)?
+}
+
+priv fn set_dscp_sockopt(
+    raw_fd: i32,
+    sock_fam: std.sys.IpFamily,
+    dscp: u8,
+    label: str,
+) needs { std.os.Libc } fails { lg.core.Error } {
+    let op: str = "set_dscp(${dscp})"
+    let tos: i32 = dscp.to_i32() << 2i32
+    let (lvl, opt): (i32, i32) = if std.os.macos() {
+        match sock_fam {
+            .V4 => (IPPROTO_IP_RAW, MACOS_IP_TOS),
+            .V6 => (std.os.IPPROTO_IPV6, MACOS_IPV6_TCLASS),
+        }
+    } else {
+        match sock_fam {
+            .V4 => (IPPROTO_IP_RAW, LINUX_IP_TOS),
+            .V6 => (std.os.IPPROTO_IPV6, LINUX_IPV6_TCLASS),
+        }
+    }
+    set_int_sockopt(raw_fd, lvl, opt, tos, op, label)?
+}
+
+/// Applies `SO_BINDTODEVICE`, RFC 2385 `TCP_MD5SIG`/`TCP_MD5SIG_EXT`, RFC 5082 GTSM (`MINTTL` +
+/// `TTL=255` + `RECVTTL`), and DSCP onto `fd` before `connect()` or `bind()`/`listen()`.
+pub fn apply_tcp_socket_security(
+    fd: std.os.Fd,
+    sock_fam: std.sys.IpFamily,
+    sec: TcpSocketSecurity,
+    label: str,
+) needs { std.os.Libc, SockOptSys } fails { lg.core.Error } {
+    let raw_fd: i32 = fd.borrow().raw_fd()
+    if sec.bind_interface is .Some(iface) && !iface.is_empty() {
+        set_bind_device_sockopt(raw_fd, sock_fam, iface, label)?
+    }
+    for i in 0..sec.md5_entries.len() {
+        let entry: TcpMd5Entry = sec.md5_entries[i]
+        if adapt_md5_peer_for_socket(sock_fam, entry.ip, entry.prefix_len) is .Some((target_ip, plen)) {
+            let key_bytes: [u8] = entry.password
+            let op_name: str = if plen > 0u8 {
+                "TCP_MD5SIG_EXT(${std.text.show(target_ip)}/${plen})"
+            } else {
+                "TCP_MD5SIG(${std.text.show(target_ip)})"
+            }
+            set_tcp_md5sig_sockopt(raw_fd, target_ip, plen, key_bytes, op_name, label)?
+        }
+    }
+    if sec.gtsm {
+        let min_ttl: u8 = gtsm_min_ttl(sec.gtsm_max_hops)
+        set_min_ttl_sockopt(raw_fd, sock_fam, min_ttl, label)?
+        set_ttl_sockopt(raw_fd, sock_fam, 255u8, label)?
+        set_recv_ttl_sockopt(raw_fd, sock_fam, true, label)?
+    }
+    if sec.dscp is .Some(d) {
+        set_dscp_sockopt(raw_fd, sock_fam, d, label)?
+    }
+}
+
+priv fn ip_family_for_socket_addr(sa: std.sys.SocketAddr) -> std.sys.IpFamily {
+    match sa.ip() {
+        .V4(_) => .V4,
+        .V6(_) => .V6,
+    }
+}
+
+/// Creates, hardens (`SO_REUSEADDR`, `SO_BINDTODEVICE`, `TCP_MD5SIG`, `GTSM`, `DSCP`), binds, and
+/// listens on a TCP socket at `bind_addr`.
+pub fn bind_secured_tcp_listener(
+    bind_addr: std.sys.SocketAddr,
+    sec: TcpSocketSecurity,
+    label: str,
+) -> std.os.Fd needs { std.sys.Net, std.os.Libc, SockOptSys } fails { lg.core.Error } {
+    let ip_fam: std.sys.IpFamily = ip_family_for_socket_addr(bind_addr)
+    let fd: std.os.Fd = std.sys.Net.socket(ip_fam, .Stream) catch {
+        e => fail .Io { detail: "${label}: socket() failed: ${std.text.show(e)}" }
+    }
+    let raw_fd: i32 = fd.borrow().raw_fd()
+    if (try set_int_sockopt(raw_fd, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, 1i32, "SO_REUSEADDR", label)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    if (try apply_tcp_socket_security(fd, ip_fam, sec, label)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    if (try std.sys.Net.bind(fd, bind_addr)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io { detail: "${label}: bind('${std.text.show(bind_addr)}') failed: ${std.text.show(e)}" }
+    }
+    if (try std.os.Libc.listen(raw_fd, 128i32)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io { detail: "${label}: listen() failed: errno ${std.text.show(e)}" }
+    }
+    fd
+}
+
+/// Creates a TCP stream socket, applies `sec` (`SO_BINDTODEVICE`, `TCP_MD5SIG`, `GTSM`, `DSCP`)
+/// strictly BEFORE `connect_fd` so the initial `SYN` is MD5-signed with `TTL = 255`, and completes
+/// the non-blocking TCP handshake within `timeout_ms`.
+pub fn connect_secured_tcp_stream(
+    target_addr: std.sys.SocketAddr,
+    sec: TcpSocketSecurity,
+    timeout_ms: u32,
+    label: str,
+) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.os.Libc, SockOptSys } fails { lg.core.Error } {
+    let ip_fam: std.sys.IpFamily = ip_family_for_socket_addr(target_addr)
+    let fd: std.os.Fd = std.sys.Net.socket(ip_fam, .Stream) catch {
+        e => fail .Io { detail: "${label}: socket() failed: ${std.text.show(e)}" }
+    }
+    if (try apply_tcp_socket_security(fd, ip_fam, sec, label)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io { detail: "${label}: set_nonblocking() failed: ${std.text.show(e)}" }
+    }
+
+    let in_progress: bool = match try std.sys.Net.connect_fd(fd, target_addr) {
+        .Ok(_) => false,
+        .Err(std.sys.IoError { kind: .WouldBlock, .. }) => true,
+        .Err(std.sys.IoError { kind: .Other { code }, .. }) if code == std.os.EINPROGRESS => true,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail .DeviceConnection {
+                device: label.clone(),
+                internal: "TCP connect failed: ${std.text.show(e)}",
+            }
+        },
+    }
+
+    if in_progress {
+        let poller: std.sys.Poller = match try std.sys.Poll.open() {
+            .Ok(p) => p,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move fd)
+                fail .Io { detail: "${label}: Poll.open() failed: ${std.text.show(e)}" }
+            },
+        }
+        if (try std.sys.Poll.register_fd(
+            mut poller,
+            fd.borrow(),
+            std.sys.Token { raw: 1u64 },
+            std.sys.Interest.of(.Writable),
+        )) is .Err(e) {
+            match try std.sys.Poll.close(mut poller) { .Ok(_) => (), .Err(_) => () }
+            std.sys.Net.close_quiet(move fd)
+            fail .Io { detail: "${label}: Poll.register_fd() failed: ${std.text.show(e)}" }
+        }
+
+        let wait_ns: u64 = (if timeout_ms == 0u32 { 5_000u64 } else { timeout_ms.to_u64() }) * 1_000_000u64
+        let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), wait_ns)
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+        let ready: bool = loop {
+            let now: u64 = std.perf.now_ns()
+            if now >= deadline_ns { break false }
+            events.clear()
+            match try std.sys.Poll.wait(mut poller, mut events, .Some(deadline_ns - now)) {
+                .Ok(n) if n > 0u64 => break true,
+                .Ok(_) => if !poller.was_interrupted() { break false },
+                .Err(_) => break false,
+            }
+        }
+        match try std.sys.Poll.close(mut poller) { .Ok(_) => (), .Err(_) => () }
+        if !ready {
+            std.sys.Net.close_quiet(move fd)
+            fail .DeviceTimeout {
+                device: label.clone(),
+                internal: "TCP connect timed out after ${timeout_ms}ms",
+            }
+        }
+    }
+
+    if (try std.sys.Net.connect_finish(fd)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .DeviceConnection {
+            device: label.clone(),
+            internal: "TCP connect_finish failed: ${std.text.show(e)}",
+        }
+    }
+    fd
+}
+
+/// Queries the remote peer `IpAddr` of `fd` via `std.os.Libc.getpeername`, canonicalizing
+/// IPv4-mapped IPv6 (`::ffff:a.b.c.d`) to `.V4(a.b.c.d)`.
+pub fn peer_ip_of_fd(fd: std.os.Fd) -> Option<std.sys.IpAddr> needs { std.os.Libc } {
+    if std.os.target() is .Windows || std.os.target() is .Wasm {
+        return .None
+    }
+    let raw_fd: i32 = fd.borrow().raw_fd()
+    let sin: std.os.SockAddrIn = std.os.SockAddrIn {
+        len: 0u8,
+        family: 0u8,
+        port: 0u16,
+        addr: 0u32,
+        zero: [0u8; 120],
+    }
+    let len: std.os.SockLen = std.os.SockLen { len: SOCKADDR_STORAGE_BYTES }
+    if (try std.os.Libc.getpeername(raw_fd, mut sin, mut len)).is_err() {
+        return .None
+    }
+    match try std.os.sockaddr_decode(sin, len.len) {
+        .Ok(sa) => .Some(net.prefix.canonicalize_ip(sa.ip())),
+        .Err(_) => .None,
+    }
+}

@@ -69,15 +69,30 @@ max_size_bytes = 262144
 
 [bmp]
 # Built-in BMP v3 collector (RFC 7854) serving sub-millisecond BGP routes & peer tables from RAM.
+# Supports RFC 5082 single/multi-hop GTSM (`IP_MINTTL = 256 - gtsm_max_hops`), DSCP (`48` = CS6),
+# VRF/interface binding (`bind_interface`), and RFC 2385 `TCP_MD5SIG` / CIDR `TCP_MD5SIG_EXT` (`[[bmp.peer]]`).
 enabled = true
 bind = "0.0.0.0:11019"
 max_routes_per_router = 250000
+# strict_peers = true                # Drop inbound TCP connections outside `[[bmp.peer]]`
+# gtsm = true                        # Enforce RFC 5082 GTSM (`TTL=255`, `MINTTL = 256 - gtsm_max_hops`)
+# gtsm_max_hops = 5                  # Allow up to 5 internal router hops (`MINTTL = 251`)
+# dscp = 48                          # CS6 Internetwork Control
+# bind_interface = "vrf-mgmt"        # Linux `SO_BINDTODEVICE` (requires `CAP_NET_RAW`)
+
+# [[bmp.peer]]
+# address = "198.51.100.0/24"        # Exact router IP or loopback CIDR (`TCP_MD5SIG_EXT`)
+# md5_password = "${BMP_MD5_KEY}"    # RFC 2385 TCP-MD5 (`1..=80` bytes; requires `CAP_NET_RAW`)
 
 [bgp]
 # Optional receive-only BGP-4 speaker collector (`[[bgp.peer]]` outbound + `listen` passive inbound)
 # for route servers or platforms without BMP v3 (e.g. BIRD 2, IXP RS feeds). Never advertises routes.
 enabled = false
 # listen = "0.0.0.0:1179"
+# gtsm = true                        # Default GTSM posture inherited by `[[bgp.peer]]`
+# gtsm_max_hops = 4                  # Multi-hop eBGP GTSM (`MINTTL = 252`)
+# dscp = 48                          # CS6 Internetwork Control
+# bind_interface = "vrf-mgmt"
 
 # [[bgp.peer]]
 # id = "ixp-rs1"
@@ -89,6 +104,9 @@ enabled = false
 # local_bgp_id = "203.0.113.1"
 # passive = false
 # add_path_rx = true
+# md5_password = "${BGP_RS1_MD5}"    # RFC 2385 TCP-MD5 signature (set before `connect` / `accept`)
+# gtsm = true
+# gtsm_max_hops = 4
 
 [rpki]
 # Built-in RPKI-to-Router (RFC 6810 / RFC 8210 v2 + v1 fallback) with incremental `SerialQuery`

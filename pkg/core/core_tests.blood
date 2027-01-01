@@ -514,3 +514,92 @@ address = \"192.0.2.1\"
         assert (try parse_config_toml(bad_toml)).is_err()
     }
 }
+
+test "tcp-md5, single and multi-hop gtsm, dscp, and bind_interface config validation" {
+    provide { std.sys.Env.Empty } {
+        let ok_toml: str = "
+[site]
+title = \"TCP-MD5 & GTSM Test\"
+primary_asn = 65000
+
+[bmp]
+enabled = true
+bind = \"0.0.0.0:11019\"
+strict_peers = true
+gtsm = true
+gtsm_max_hops = 5
+dscp = 48
+bind_interface = \"vrf-mgmt\"
+
+[[bmp.peer]]
+address = \"198.51.100.0/24\"
+md5_password = \"bmp-loopback-md5\"
+
+[[bmp.peer]]
+address = \"2001:db8:100::11\"
+md5_password = \"bmp-v6-md5\"
+
+[bgp]
+enabled = true
+listen = \"0.0.0.0:1179\"
+gtsm = true
+gtsm_max_hops = 3
+dscp = 48
+
+[[bgp.peer]]
+id = \"multihop-rs1\"
+address = \"198.51.100.53\"
+peer_asn = 65100
+md5_password = \"bgp-rs1-secret\"
+
+[[bgp.peer]]
+id = \"singlehop-peer\"
+address = \"198.51.100.54\"
+peer_asn = 65101
+gtsm_max_hops = 1
+dscp = 0
+
+[[device]]
+id = \"d1\"
+name = \"D1\"
+address = \"192.0.2.1\"
+"
+        let cfg: Config = parse_config_toml(ok_toml)?
+        assert cfg.bmp.strict_peers
+        assert cfg.bmp.gtsm
+        assert cfg.bmp.gtsm_max_hops == 5u8
+        assert cfg.bmp.dscp == .Some(48u8)
+        assert cfg.bmp.bind_interface == .Some("vrf-mgmt")
+        assert cfg.bmp.peers.len() == 2u64
+        assert cfg.bmp.peers[0].address == "198.51.100.0/24"
+        assert cfg.bmp.peers[0].md5_password == .Some("bmp-loopback-md5")
+
+        // Peer 0 inherits `[bgp]` defaults (`gtsm = true`, `gtsm_max_hops = 3`, `dscp = 48`);
+        // Peer 1 overrides `gtsm_max_hops = 1` and `dscp = 0`.
+        assert cfg.bgp.peers.len() == 2u64
+        assert cfg.bgp.peers[0].gtsm
+        assert cfg.bgp.peers[0].gtsm_max_hops == 3u8
+        assert cfg.bgp.peers[0].dscp == .Some(48u8)
+        assert cfg.bgp.peers[0].md5_password == .Some("bgp-rs1-secret")
+        assert cfg.bgp.peers[1].gtsm_max_hops == 1u8
+        assert cfg.bgp.peers[1].dscp == .Some(0u8)
+
+        // Reject md5_password > 80 bytes (RFC 2385 TCP_MD5SIG_MAXKEYLEN).
+        let over_80: str = "01234567890123456789012345678901234567890123456789012345678901234567890123456789X"
+        let bad_md5: str = "[bgp]\nenabled = true\n[[bgp.peer]]\nid = \"p1\"\naddress = \"198.51.100.1\"\npeer_asn = 65100\nmd5_password = \"${over_80}\"\n[[device]]\nid = \"d1\"\nname = \"D1\"\naddress = \"192.0.2.1\"\n"
+        assert (try parse_config_toml(bad_md5)).is_err()
+
+        // Reject gtsm_max_hops = 0, dscp > 63, bind_interface > 15 bytes, and strict_peers without peers.
+        let bad_hops: str = "[bmp]\ngtsm_max_hops = 0\n[[device]]\nid = \"d1\"\nname = \"D1\"\naddress = \"192.0.2.1\"\n"
+        assert (try parse_config_toml(bad_hops)).is_err()
+
+        let bad_dscp: str = "[bmp]\ndscp = 64\n[[device]]\nid = \"d1\"\nname = \"D1\"\naddress = \"192.0.2.1\"\n"
+        assert (try parse_config_toml(bad_dscp)).is_err()
+
+        let bad_iface: str = "[bmp]\nbind_interface = \"interface-name-way-too-long\"\n[[device]]\nid = \"d1\"\nname = \"D1\"\naddress = \"192.0.2.1\"\n"
+        assert (try parse_config_toml(bad_iface)).is_err()
+
+        let bad_strict: str = "[bmp]\nstrict_peers = true\n[[device]]\nid = \"d1\"\nname = \"D1\"\naddress = \"192.0.2.1\"\n"
+        assert (try parse_config_toml(bad_strict)).is_err()
+    }
+}

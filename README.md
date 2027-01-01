@@ -12,9 +12,10 @@ Built as a clean-room replacement for legacy Python/Node looking glasses with mu
   - **Juniper Junos** (`| display json`, `routing-instance` / `inet.0` & `inet6.0`), **FRRouting** (`vtysh` `json`), **BIRD 2** (`birdc -r` + Linux `ip vrf exec`), **Cisco IOS-XR**, and **Cisco NX-OS** (`| json`).
   - **Persistent SSH Session Pool (`SshSessionPool`)** — per-device warm PTY reuse with configurable `ssh_pool_max_idle` and `ssh_pool_ttl_secs`, automatic reconnect on stale VTY drop, tainted-session teardown on timeout/partial reads, and `SIGHUP` pool flush.
   - **Live SSE Streaming (`/api/v1/query/stream`)** — streams traceroute hops and ping replies incrementally to the browser as each probe completes on the router.
-- **Built-in BMP v3 & BGP-4 Speaker RIB (`net.bgp.io`):**
+- **Built-in BMP v3 & BGP-4 Speaker RIB (`net.bgp.io` + kernel socket hardening):**
   - Sub-millisecond BGP exact/LPM route, **`longer-prefixes` (`orlonger`)**, BGP community (standard, large, extended), linear-time AS-path regex, and **BGP Peer Summary (`bgp_peers`)** queries straight from RAM.
   - Supports both inbound **BMP v3** router feeds (`PeerUp`, `PeerDown`, `RouteMonitoring`, `StatisticsReport`) and **receive-only BGP-4 speaker** sessions (`[[bgp.peer]]` outbound + `[bgp].listen` passive inbound with IPv4/IPv6 Unicast, 4-byte ASN, and ADD-PATH Receive).
+  - **Multi-hop transport hardening:** RFC 2385 **TCP-MD5** (`TCP_MD5SIG` host keys and `TCP_MD5SIG_EXT` CIDR prefix keys on `[[bmp.peer]]` / `[[bgp.peer]]`), RFC 5082 single- and multi-hop **GTSM** (`TTL = 255`, `MINTTL = 256 - gtsm_max_hops`), DSCP (`48` / CS6), Linux `SO_BINDTODEVICE` (`bind_interface`), and `bmp.strict_peers` source IP/CIDR allowlisting applied strictly before `connect()` / `listen()`.
 - **Incremental RPKI-RTR (RFC 6810 / RFC 8210 v2 + v1 fallback):**
   - Live **ROV** (`Valid` / `Invalid` / `Unknown`) and **ASPA** upstream/downstream path verification overlaid onto BMP, BGP-4 speaker, and CLI/eAPI routes.
   - Uses fast incremental **`SerialQuery`** delta sync after initial `ResetQuery` and enforces RFC 8210 `EndOfData` **`expire_interval`** stale-cache expiry.

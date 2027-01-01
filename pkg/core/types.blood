@@ -358,12 +358,27 @@ pub struct ShareConfig {
     pub max_entries: u64 = 10_000u64,
 }
 
+/// Per-router or per-subnet TCP-MD5 / source allowlist entry for inbound BMP v3 feeds (`[[bmp.peer]]`).
+@derive(std.Eq, std.Show)
+pub struct BmpPeerAuthConfig {
+    /// Router source IP (`"198.51.100.11"`, `"2001:db8::11"`) or CIDR prefix (`"198.51.100.0/24"`, `"2001:db8::/48"`).
+    pub address: str,
+    /// Optional RFC 2385 `TCP_MD5SIG` / `TCP_MD5SIG_EXT` key (`1..=80` bytes; `${ENV_VAR}` expanded).
+    pub md5_password: Option<str> = .None,
+}
+
 /// Live BMP v3 collector settings.
 @derive(std.Eq, std.Show)
 pub struct BmpConfig {
     pub enabled: bool = false,
     pub bind: str = "127.0.0.1:11019",
     pub max_routes_per_router: u64 = 250_000u64,
+    pub strict_peers: bool = false,
+    pub gtsm: bool = false,
+    pub gtsm_max_hops: u8 = 1u8,
+    pub dscp: Option<u8> = .None,
+    pub bind_interface: Option<str> = .None,
+    pub peers: Vec<BmpPeerAuthConfig> = [],
 }
 
 /// Configured BGP-4 receive-only speaker session feeding `BmpRibStore`.
@@ -381,6 +396,11 @@ pub struct BgpSpeakerPeerConfig {
     pub ipv4_unicast: bool = true,
     pub ipv6_unicast: bool = true,
     pub add_path_rx: bool = true,
+    pub md5_password: Option<str> = .None,
+    pub gtsm: bool = false,
+    pub gtsm_max_hops: u8 = 1u8,
+    pub dscp: Option<u8> = .None,
+    pub bind_interface: Option<str> = .None,
 }
 
 /// Passive / outbound BGP-4 speaker collector settings (`[bgp]` and `[[bgp.peer]]`).
@@ -388,6 +408,10 @@ pub struct BgpSpeakerPeerConfig {
 pub struct BgpSpeakerConfig {
     pub enabled: bool = false,
     pub listen: str = "",
+    pub gtsm: bool = false,
+    pub gtsm_max_hops: u8 = 1u8,
+    pub dscp: Option<u8> = .None,
+    pub bind_interface: Option<str> = .None,
     pub peers: Vec<BgpSpeakerPeerConfig> = [],
 }
 

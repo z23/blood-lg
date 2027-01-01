@@ -698,7 +698,7 @@ priv fn run_fake_bgp_route_server(
 }
 
 priv fn run_bgp_speaker_loopback_check() needs {
-    std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, std.tasks.Tasks, SockOptSys
 } fails { std.Malformed, std.sys.IoError } {
     let bmp: BmpRibStore = BmpRibStore.new(lg.core.BmpConfig {})
     defer BmpRibStore.close(move bmp)
@@ -786,7 +786,7 @@ priv fn run_bgp_speaker_loopback_check() needs {
 }
 
 test "live loopback BGP-4 speaker session ingests routes and peer state into BmpRibStore" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SockOptSys } {
         run_bgp_speaker_loopback_check()?
     }
 }
@@ -966,5 +966,212 @@ test "rpki-rtr ResetQuery, incremental SerialQuery delta, and expire_interval ex
         assert rpki.enforce_expiry(exp_ts + 1i64)
         assert !rpki.status().synced
         assert rpki.status().vrp_count == 0u64
+    }
+}
+
+test "tcp-md5 target parsing, dual-stack ipv4-mapped adaptation, gtsm hop math, and bmp allowlist" {
+    assert gtsm_min_ttl(1u8) == 255u8
+    assert gtsm_min_ttl(2u8) == 254u8
+    assert gtsm_min_ttl(4u8) == 252u8
+    assert gtsm_min_ttl(255u8) == 1u8
+
+    let (h_ip, h_plen): (std.sys.IpAddr, u8) = parse_md5_target("198.51.100.11")?
+    assert std.text.show(h_ip) == "198.51.100.11"
+    assert h_plen == 0u8
+
+    let (p4_ip, p4_plen): (std.sys.IpAddr, u8) = parse_md5_target("198.51.100.0/24")?
+    assert std.text.show(p4_ip) == "198.51.100.0"
+    assert p4_plen == 24u8
+
+    let (_, host32_plen): (std.sys.IpAddr, u8) = parse_md5_target("198.51.100.11/32")?
+    assert host32_plen == 0u8
+
+    let (p6_ip, p6_plen): (std.sys.IpAddr, u8) = parse_md5_target("2001:db8:100::/48")?
+    assert p6_plen == 48u8
+    assert adapt_md5_peer_for_socket(.V4, p6_ip, p6_plen).is_none()
+
+    // Dual-stack IPv6 listener adapts IPv4 /24 MD5 CIDR to `::ffff:198.51.100.0/120`!
+    let .Some((mapped_ip, mapped_plen)) = adapt_md5_peer_for_socket(.V6, p4_ip, p4_plen) else {
+        assert false
+        return
+    }
+    assert mapped_plen == 120u8
+    assert std.text.show(net.prefix.canonicalize_ip(mapped_ip)) == "198.51.100.0"
+
+    let peers: Vec<lg.core.BmpPeerAuthConfig> = [
+        lg.core.BmpPeerAuthConfig { address: "198.51.100.0/24", md5_password: .Some("k1") },
+        lg.core.BmpPeerAuthConfig { address: "2001:db8:100::11", md5_password: .Some("k2") },
+    ]
+    assert bmp_peer_ip_allowed(peers.view_of(), std.sys.IpAddr.parse("198.51.100.42")?)
+    assert bmp_peer_ip_allowed(peers.view_of(), std.sys.IpAddr.parse("::ffff:198.51.100.42")?)
+    assert bmp_peer_ip_allowed(peers.view_of(), std.sys.IpAddr.parse("2001:db8:100::11")?)
+    assert !bmp_peer_ip_allowed(peers.view_of(), std.sys.IpAddr.parse("203.0.113.9")?)
+}
+
+priv fn run_live_gtsm_and_md5_kernel_checks() needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, std.tasks.Tasks, SockOptSys
+} fails { std.Malformed, std.sys.IoError, lg.core.Error } {
+    if !(std.os.target() is .Linux) {
+        return
+    }
+
+    // 1. Bind a multi-hop GTSM (`gtsm_max_hops = 4` -> `MINTTL = 252`, `TTL = 255`, `DSCP = 48` CS6)
+    //    listener on loopback and verify the Linux kernel drops low-TTL (`TTL = 64`) SYNs while
+    //    accepting a GTSM-enabled multi-hop BGP-4 speaker session!
+    let bind_sa: std.sys.SocketAddr = std.sys.SocketAddr.parse_bytes("127.0.0.1:0")?
+    let gtsm_sec: TcpSocketSecurity = TcpSocketSecurity {
+        gtsm: true,
+        gtsm_max_hops: 4u8,
+        dscp: .Some(48u8),
+    }
+    let listener: std.os.Fd = bind_secured_tcp_listener(bind_sa, gtsm_sec, "gtsm-test-listener")?
+    let port: u16 = std.sys.Net.local_port(listener) catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        },
+    }
+    let target_sa: std.sys.SocketAddr = std.sys.SocketAddr.parse_bytes("127.0.0.1:${port}") catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        },
+    }
+
+    // Spoofed distant attacker with default `TTL = 64 < MINTTL 252`: SYN is dropped by kernel!
+    let attacker_sec: TcpSocketSecurity = TcpSocketSecurity { gtsm: false }
+    let attacker_res: Result<std.os.Fd, lg.core.Error> =
+        try connect_secured_tcp_stream(target_sa, attacker_sec, 250u32, "low-ttl-attacker")
+    match move attacker_res {
+        .Ok(unexpected_fd) => {
+            std.sys.Net.close_quiet(move unexpected_fd)
+            std.sys.Net.close_quiet(move listener)
+            assert false
+            return
+        },
+        .Err(.DeviceTimeout { .. }) => (),
+        .Err(_) => (),
+    }
+
+    // Legitimate multi-hop BGP-4 speaker (`gtsm = true`, `gtsm_max_hops = 4`, `TTL = 255 >= 252`)
+    // connects cleanly and exchanges BGP OPEN / KEEPALIVE / UPDATE!
+    let bmp: BmpRibStore = BmpRibStore.new(lg.core.BmpConfig {})
+    defer BmpRibStore.close(move bmp)
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let peer_cfg: lg.core.BgpSpeakerPeerConfig = lg.core.BgpSpeakerPeerConfig {
+        id: "gtsm-multihop-rs",
+        router_id: "203.0.113.88",
+        address: "127.0.0.1",
+        port,
+        peer_asn: 65100u32,
+        local_asn: 65000u32,
+        local_bgp_id: "203.0.113.1",
+        hold_time: 90u16,
+        gtsm: true,
+        gtsm_max_hops: 4u8,
+        dscp: .Some(48u8),
+    }
+
+    let listener_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(1u64)
+    defer std.sync.Channel.close_drain<std.os.Fd>(move listener_ch, |move f: std.os.Fd| -> () {
+        std.sys.Net.close_quiet(move f)
+    })
+    let done_ch: std.sync.Channel<()> = std.sync.Channel.new<()>(1u64)
+    defer std.sync.Channel.release<()>(move done_ch)
+    match listener_ch.try_send(move listener) {
+        .Ok(_) => (),
+        .Err(err) => {
+            match move err {
+                .Full { item } => std.sys.Net.close_quiet(move item),
+                .Closed { item } => std.sys.Net.close_quiet(move item),
+            }
+            assert false
+        },
+    }
+
+    scope {
+        let srv_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            run_fake_bgp_route_server(listener_ch, done_ch)
+        }
+        let cli_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            match try run_outbound_bgp_peer_once(peer_cfg, 65000u32, bmp, stop) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+        }
+        let landed: bool = false
+        for _ in 0..120u64 {
+            if bmp.status().total_routes >= 1u64 {
+                landed = true
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(25i64))
+        }
+        assert landed
+        stop.store(true, .Release)
+        done_ch.close()
+        std.tasks.Task.join_ok<()>(move srv_task)
+        std.tasks.Task.join_ok<()>(move cli_task)
+    }
+
+    // 2. Exercise RFC 2385 `TCP_MD5SIG` / `TCP_MD5SIG_EXT`:
+    //    - With `CAP_NET_RAW`: verifies matching MD5 key connects while mismatched MD5 key times out!
+    //    - Without `CAP_NET_RAW` (unprivileged runner): verifies actionable `CAP_NET_RAW` diagnostic
+    //      without leaking the MD5 password!
+    let lo_ip: std.sys.IpAddr = std.sys.IpAddr.parse("127.0.0.1")?
+    let md5_listen_sec: TcpSocketSecurity = TcpSocketSecurity {
+        gtsm: true,
+        gtsm_max_hops: 2u8,
+        md5_entries: [TcpMd5Entry { ip: lo_ip, prefix_len: 0u8, password: "super-secret-md5-key" }],
+    }
+    match try bind_secured_tcp_listener(bind_sa, md5_listen_sec, "md5-test") {
+        .Ok(md5_listener) => {
+            let md5_port_res = try std.sys.Net.local_port(md5_listener)
+            if md5_port_res is .Ok(md5_port) {
+                let md5_sa: std.sys.SocketAddr = std.sys.SocketAddr.parse_bytes("127.0.0.1:${md5_port}") catch {
+                    e => {
+                        std.sys.Net.close_quiet(move md5_listener)
+                        fail e
+                    },
+                }
+                // Mismatched MD5 key must be dropped by kernel TCP_MD5SIG verification!
+                let bad_sec: TcpSocketSecurity = TcpSocketSecurity {
+                    gtsm: true,
+                    gtsm_max_hops: 2u8,
+                    md5_entries: [TcpMd5Entry { ip: lo_ip, prefix_len: 0u8, password: "wrong-md5-key" }],
+                }
+                match try connect_secured_tcp_stream(md5_sa, bad_sec, 200u32, "md5-bad") {
+                    .Ok(unexpected) => {
+                        std.sys.Net.close_quiet(move unexpected)
+                        std.sys.Net.close_quiet(move md5_listener)
+                        assert false
+                        return
+                    },
+                    .Err(_) => (),
+                }
+                // Matching MD5 key completes the signed 3-way TCP handshake!
+                let good_res = try connect_secured_tcp_stream(md5_sa, md5_listen_sec, 2_000u32, "md5-good")
+                match move good_res {
+                    .Ok(good_fd) => std.sys.Net.close_quiet(move good_fd),
+                    .Err(_) => {
+                        std.sys.Net.close_quiet(move md5_listener)
+                        assert false
+                        return
+                    },
+                }
+            }
+            std.sys.Net.close_quiet(move md5_listener)
+        },
+        .Err(err) => {
+            let msg: str = err.internal_detail()
+            assert !msg.contains("super-secret-md5-key")
+            assert msg.contains("CAP_NET_RAW") || msg.contains("unsupported")
+        },
+    }
+}
+
+test "live linux kernel multi-hop GTSM drops low-TTL SYNs and enforces TCP-MD5 socket hardening" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SockOptSys } {
+        run_live_gtsm_and_md5_kernel_checks()?
     }
 }

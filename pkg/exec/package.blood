@@ -52,5 +52,7 @@ Package {
         Dep { name: "regex", source: .Blood }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
-    ffi: Ffi {}
+    ffi: Ffi {
+        symbols: ["setsockopt", "if_nametoindex"]
+    }
 }

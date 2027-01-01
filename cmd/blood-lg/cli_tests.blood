@@ -43,6 +43,7 @@ test "run_cli help and version exit cleanly with 0" {
         pty.PtySys,
         net.dns.Dns.Mock([]),
         lg.enrich.EmptyWhoisTransport,
+        lg.exec.SockOptSys,
         http.Client.Stub(http.ClientStubConfig.empty()),
         tls.Disabled,
     } {
