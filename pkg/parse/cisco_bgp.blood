@@ -1,0 +1,594 @@
+/// Cisco NX-OS (`| json`) and Cisco IOS-XR (`show bgp ...`) BGP output parsers (`namespace lg.parse`).
+///
+/// - `parse_cisco_nxos_bgp_json`: handles NX-OS `TABLE_vrf` -> `TABLE_afi` -> `TABLE_safi` ->
+///   `TABLE_rd` -> `TABLE_prefix` -> `TABLE_path`, normalizing NX-OS's single-object vs array `ROW_*`
+///   serialization quirk automatically.
+/// - `parse_cisco_iosxr_bgp`: parses both IOS-XR detailed single-prefix (`BGP routing table entry for
+///   <pfx>` / `Path #N:`) and tabular (`*> <network> <nexthop> <metric> <locprf> <weight> <path>`)
+///   outputs. Pure, zero FFI.
+namespace lg.parse
+
+priv fn nxos_rows(parent: std.json.Value, table_key: str, row_key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Some(tbl_v) = parent.get_view(table_key) else { return out }
+    let tables: Vec<std.json.Value> = []
+    if tbl_v.is_array() {
+        for i in 0..tbl_v.len() {
+            if tbl_v.at_view(i) is .Some(el) { tables.push(el.to_owned()) }
+        }
+    } else if tbl_v.is_object() {
+        tables.push(tbl_v.to_owned())
+    }
+    for ti in 0..tables.len() {
+        let .Some(row_v) = tables[ti].get_view(row_key) else { continue }
+        if row_v.is_array() {
+            for ri in 0..row_v.len() {
+                if row_v.at_view(ri) is .Some(el) { out.push(el.to_owned()) }
+            }
+        } else if row_v.is_object() {
+            out.push(row_v.to_owned())
+        }
+    }
+    out
+}
+
+priv fn split_space_non_empty(s: str) -> Vec<str> {
+    let parts: Vec<str> = s.split(" ")
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        let t: str = parts[i].trim()
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+priv fn parse_nxos_path(
+    prefix: str,
+    pobj: std.json.Value,
+    local_asn: u32,
+    community_filter: lg.core.CommunityFilterConfig,
+) -> lg.core.BgpRoute {
+    let as_path_raw: str = json_str_or(pobj, "aspath", "")
+    let clean_as_raw: str = if as_path_raw == "none" || as_path_raw == "(empty)" {
+        ""
+    } else {
+        as_path_raw
+    }
+    let (as_path, as_set_origin, has_set_or_confed): (Vec<u32>, bool, bool) = parse_as_path_detail(clean_as_raw)
+    let origin_as: Option<u32> = if as_set_origin {
+        .None
+    } else if !as_path.is_empty() {
+        .Some(as_path[as_path.len() - 1u64])
+    } else if local_asn > 0u32 {
+        .Some(local_asn)
+    } else {
+        .None
+    }
+
+    let best_str: str = json_str_or(pobj, "best", "")
+    let best_status: str = json_str_or(pobj, "beststatus", "")
+    let active: bool = (json_opt_bool(pobj, "best") ?? false)
+        || best_str == "bestpath"
+        || best_str == "true"
+        || best_status.contains(">")
+    let valid_s: str = json_str_or(pobj, "valid", "")
+    let valid: bool = (json_opt_bool(pobj, "valid") ?? true) && valid_s != "false"
+
+    let next_hop_1: str = json_str_or(pobj, "ipnexthop", "")
+    let next_hop: str = if !next_hop_1.is_empty() {
+        next_hop_1
+    } else {
+        json_str_or(pobj, "nexthop", "")
+    }
+
+    let raw_comms: Vec<str> = split_space_non_empty(json_str_or(pobj, "community", ""))
+    let comm_rows: Vec<std.json.Value> = nxos_rows(pobj, "TABLE_community", "ROW_community")
+    for ci in 0..comm_rows.len() {
+        let c: str = json_str_or(comm_rows[ci], "each_community", "")
+        if !c.is_empty() { raw_comms.push(c) }
+    }
+    let ext_tokens: Vec<str> = split_space_non_empty(json_str_or(pobj, "extcommunity", ""))
+    let raw_ext: Vec<str> = []
+    for ei in 0..ext_tokens.len() {
+        let lower: str = std.text.ascii_lower_str(ext_tokens[ei])
+        if lower.starts_with("rt:") {
+            raw_ext.push("rt:${ext_tokens[ei][3u64..ext_tokens[ei].len()]}")
+        } else if lower.starts_with("soo:") {
+            raw_ext.push("soo:${ext_tokens[ei][4u64..ext_tokens[ei].len()]}")
+        } else {
+            raw_ext.push(ext_tokens[ei].clone())
+        }
+    }
+
+    lg.core.BgpRoute {
+        prefix: prefix.clone(),
+        active,
+        valid,
+        suppressed: json_opt_bool(pobj, "suppressed") ?? false,
+        next_hop,
+        as_path: as_path.clone(),
+        as_path_display: format_as_path_display(as_path, clean_as_raw),
+        as_set_origin,
+        has_as_set_or_confed: has_set_or_confed,
+        origin_as,
+        origin: json_str_or(pobj, "origin", "IGP"),
+        local_pref: json_u32_or(pobj, "localpref", 100u32),
+        med: json_u32_or(pobj, "metric", 0u32),
+        weight: json_u32_or(pobj, "weight", 0u32),
+        communities: filter_and_label_communities(raw_comms, community_filter),
+        ext_communities: filter_and_label_communities(raw_ext, community_filter),
+        peer_addr: json_str_or(pobj, "neighbor", ""),
+        peer_rid: json_str_or(pobj, "neighborid", ""),
+        age_secs: 0i64,
+        reason_not_best: if active { "" } else { json_str_or(pobj, "nonbestreason", "") },
+        rov: map_rpki_validity_str(json_str_or(pobj, "originvalidation", "")),
+        aspa: .Unverified,
+    }
+}
+
+/// Parses one or more Cisco NX-OS `show bgp ... | json` outputs into a unified [[lg.core.BgpTable]].
+pub fn parse_cisco_nxos_bgp_json(
+    responses: [str],
+    fallback_vrf: str,
+    community_filter: lg.core.CommunityFilterConfig,
+) -> lg.core.BgpTable fails { lg.core.Error } {
+    let merged: lg.core.BgpTable = lg.core.BgpTable {
+        vrf: if fallback_vrf.is_empty() { "default" } else { fallback_vrf.clone() },
+        router_id: "",
+        local_asn: 0u32,
+        source: "nxos_cli",
+        total_paths: 0u64,
+        routes: [],
+        graph: lg.core.AsPathGraph {},
+    }
+
+    let parsed_docs: u64 = 0u64
+    let non_empty_inputs: u64 = 0u64
+    let last_parse_err: Option<lg.core.Error> = .None
+
+    for r in 0..responses.len() {
+        let trimmed: str = responses[r].trim()
+        if trimmed.is_empty() { continue }
+        if trimmed.contains("Network not in table") {
+            parsed_docs += 1u64
+            continue
+        }
+        non_empty_inputs += 1u64
+        let json_slice: str = extract_json_object(trimmed)
+        let root: std.json.Value = match try std.json.Value.parse(json_slice) {
+            .Ok(v) => v,
+            .Err(_) => {
+                last_parse_err = .Some(.Parse { detail: "Cisco NX-OS BGP output was not valid JSON" })
+                continue
+            },
+        }
+        parsed_docs += 1u64
+        let vrfs: Vec<std.json.Value> = nxos_rows(root, "TABLE_vrf", "ROW_vrf")
+        for vi in 0..vrfs.len() {
+            let vobj: std.json.Value = vrfs[vi]
+            let vname: str = json_str_or(vobj, "vrf-name-out", "")
+            if !vname.is_empty() { merged.vrf = vname }
+            let rid: str = json_str_or(vobj, "vrf-router-id", "")
+            if !rid.is_empty() && merged.router_id.is_empty() { merged.router_id = rid }
+            let las: u32 = json_u32_or(vobj, "vrf-local-as", 0u32)
+            if las > 0u32 && merged.local_asn == 0u32 { merged.local_asn = las }
+
+            let afis: Vec<std.json.Value> = nxos_rows(vobj, "TABLE_afi", "ROW_afi")
+            for ai in 0..afis.len() {
+                let safis: Vec<std.json.Value> = nxos_rows(afis[ai], "TABLE_safi", "ROW_safi")
+                for si in 0..safis.len() {
+                    let rds: Vec<std.json.Value> = nxos_rows(safis[si], "TABLE_rd", "ROW_rd")
+                    let pfx_holders: Vec<std.json.Value> = if rds.is_empty() { [safis[si].clone()] } else { rds }
+                    for rdi in 0..pfx_holders.len() {
+                        let prefixes: Vec<std.json.Value> = nxos_rows(pfx_holders[rdi], "TABLE_prefix", "ROW_prefix")
+                        for pi in 0..prefixes.len() {
+                            let pfx_obj: std.json.Value = prefixes[pi]
+                            let ip_pfx: str = json_str_or(pfx_obj, "ipprefix", "")
+                            let paths: Vec<std.json.Value> = nxos_rows(pfx_obj, "TABLE_path", "ROW_path")
+                            for pj in 0..paths.len() {
+                                let route: lg.core.BgpRoute = parse_nxos_path(
+                                    ip_pfx,
+                                    paths[pj],
+                                    merged.local_asn,
+                                    community_filter,
+                                )
+                                merged.routes.push(route)
+                                merged.total_paths += 1u64
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if non_empty_inputs > 0u64 && parsed_docs == 0u64 {
+        if last_parse_err is .Some(err) { fail err }
+    }
+
+    merged.graph = build_as_path_graph(merged)
+    merged
+}
+
+priv struct XrPendingPath {
+    prefix: str,
+    expect_aspath_line: bool = false,
+    expect_nh_line: bool = false,
+    as_path_raw: str = "",
+    next_hop: str = "",
+    peer_addr: str = "",
+    peer_rid: str = "",
+    origin: str = "IGP",
+    med: u32 = 0u32,
+    local_pref: u32 = 100u32,
+    weight: u32 = 0u32,
+    valid: bool = true,
+    active: bool = false,
+    rov: lg.core.RovStatus = .Unverified,
+    raw_comms: Vec<str> = [],
+    raw_ext_comms: Vec<str> = [],
+}
+
+priv fn finalize_xr_path(
+    p: XrPendingPath,
+    local_asn: u32,
+    community_filter: lg.core.CommunityFilterConfig,
+) -> lg.core.BgpRoute {
+    let clean_as: str = if p.as_path_raw == "Local" || p.as_path_raw == "empty" {
+        ""
+    } else {
+        p.as_path_raw.clone()
+    }
+    let (as_path, as_set_origin, has_set_or_confed): (Vec<u32>, bool, bool) = parse_as_path_detail(clean_as)
+    let origin_as: Option<u32> = if as_set_origin {
+        .None
+    } else if !as_path.is_empty() {
+        .Some(as_path[as_path.len() - 1u64])
+    } else if local_asn > 0u32 {
+        .Some(local_asn)
+    } else {
+        .None
+    }
+    lg.core.BgpRoute {
+        prefix: p.prefix.clone(),
+        active: p.active,
+        valid: p.valid,
+        suppressed: false,
+        next_hop: p.next_hop.clone(),
+        as_path: as_path.clone(),
+        as_path_display: format_as_path_display(as_path, clean_as),
+        as_set_origin,
+        has_as_set_or_confed: has_set_or_confed,
+        origin_as,
+        origin: p.origin.clone(),
+        local_pref: p.local_pref,
+        med: p.med,
+        weight: p.weight,
+        communities: filter_and_label_communities(p.raw_comms, community_filter),
+        ext_communities: filter_and_label_communities(p.raw_ext_comms, community_filter),
+        peer_addr: p.peer_addr.clone(),
+        peer_rid: p.peer_rid.clone(),
+        age_secs: 0i64,
+        reason_not_best: "",
+        rov: p.rov,
+        aspa: .Unverified,
+    }
+}
+
+priv fn parse_xr_origin_attr_line(line: str, mut cur: XrPendingPath) {
+    let parts: Vec<str> = line.split(",")
+    for i in 0..parts.len() {
+        let item: str = parts[i].trim()
+        if item.starts_with("Origin ") {
+            let o: str = item[7u64..item.len()].trim()
+            cur.origin = if std.text.eq_ignore_ascii_case(o, "incomplete") { "Incomplete" } else { o }
+        } else if item.starts_with("metric ") {
+            if parse_asn_str(item[7u64..item.len()]) is .Some(m) { cur.med = m }
+        } else if item.starts_with("localpref ") {
+            if parse_asn_str(item[10u64..item.len()]) is .Some(lp) { cur.local_pref = lp }
+        } else if item.starts_with("weight ") {
+            if parse_asn_str(item[7u64..item.len()]) is .Some(w) { cur.weight = w }
+        } else if item == "best" {
+            cur.active = true
+        } else if item == "valid" {
+            cur.valid = true
+        } else if item == "invalid" {
+            cur.valid = false
+        }
+    }
+}
+
+priv fn is_ip_or_prefix_tok(tok: str) -> bool {
+    if tok.contains("/") {
+        return (try net.prefix.Ipv4Prefix.parse(tok)).is_ok()
+            || (try net.prefix.Ipv6Prefix.parse(tok)).is_ok()
+    }
+    (try std.sys.IpAddr.parse(tok)).is_ok()
+}
+
+priv fn try_parse_xr_table_row(
+    raw_line: str,
+    mut last_prefix: str,
+    local_asn: u32,
+    community_filter: lg.core.CommunityFilterConfig,
+) -> Option<lg.core.BgpRoute> {
+    let b: [u8] = raw_line
+    if b.len() < 4u64 { return .None }
+    let status_end: u64 = if b[0] == 0x2au8 || b[0] == 0x3eu8 || b[0] == 0x73u8 || b[0] == 0x68u8 || b[0] == 0x72u8 {
+        let k: u64 = 0u64
+        while k < b.len() && k < 4u64 && b[k] != 0x20u8 { k += 1u64 }
+        k
+    } else {
+        return .None
+    }
+    let status_tok: str = raw_line[0u64..status_end]
+    if !status_tok.contains("*") && !status_tok.contains(">") {
+        return .None
+    }
+    let active: bool = status_tok.contains(">")
+    let valid: bool = status_tok.contains("*")
+    let rest: str = raw_line[status_end..b.len()].trim()
+    let toks: Vec<str> = split_space_non_empty(rest)
+    if toks.is_empty() { return .None }
+
+    // Determine whether token 0 is Network + token 1 is Next Hop, or token 0 is Next Hop for `last_prefix`.
+    let idx: u64 = 0u64
+    let prefix: str = ""
+    if toks.len() >= 2u64 && toks[0].contains("/") && (try std.sys.IpAddr.parse(toks[1])).is_ok() {
+        prefix = toks[0].clone()
+        last_prefix = prefix.clone()
+        idx = 1u64
+    } else if toks.len() == 1u64 && toks[0].contains("/") {
+        last_prefix = toks[0].clone()
+        return .None
+    } else if !last_prefix.is_empty() && (try std.sys.IpAddr.parse(toks[0])).is_ok() {
+        prefix = last_prefix.clone()
+        idx = 0u64
+    } else if toks.len() >= 2u64 && is_ip_or_prefix_tok(toks[0]) && (try std.sys.IpAddr.parse(toks[1])).is_ok() {
+        prefix = toks[0].clone()
+        last_prefix = prefix.clone()
+        idx = 1u64
+    } else {
+        return .None
+    }
+
+    let next_hop: str = toks[idx].clone()
+    idx += 1u64
+
+    // Trailing token is origin (`i`, `e`, `?`). Remaining numeric tokens before AS-path are optional Metric, LocPrf, Weight.
+    let end_idx: u64 = toks.len()
+    let origin: str = "IGP"
+    if end_idx > idx {
+        let last_tok: str = toks[end_idx - 1u64]
+        if last_tok == "i" {
+            origin = "IGP"
+            end_idx -= 1u64
+        } else if last_tok == "e" {
+            origin = "EGP"
+            end_idx -= 1u64
+        } else if last_tok == "?" {
+            origin = "Incomplete"
+            end_idx -= 1u64
+        }
+    }
+
+    // Weight is always printed right before Path in Cisco tabular output (`Metric LocPrf Weight Path` or `LocPrf Weight Path` or `Weight Path`).
+    // If at least 3 numeric tokens precede the path, consume Metric, LocPrf, Weight; if 2, LocPrf + Weight; if 1, Weight.
+    let rem: u64 = if end_idx > idx { end_idx - idx } else { 0u64 }
+    let med: u32 = 0u32
+    let local_pref: u32 = 100u32
+    let weight: u32 = 0u32
+    if rem >= 3u64 && parse_asn_str(toks[idx]).is_some() && parse_asn_str(toks[idx + 1u64]).is_some() && parse_asn_str(toks[idx + 2u64]).is_some() {
+        med = parse_asn_str(toks[idx]) ?? 0u32
+        local_pref = parse_asn_str(toks[idx + 1u64]) ?? 100u32
+        weight = parse_asn_str(toks[idx + 2u64]) ?? 0u32
+        idx += 3u64
+    } else if rem >= 2u64 && parse_asn_str(toks[idx]).is_some() && parse_asn_str(toks[idx + 1u64]).is_some() {
+        local_pref = parse_asn_str(toks[idx]) ?? 100u32
+        weight = parse_asn_str(toks[idx + 1u64]) ?? 0u32
+        idx += 2u64
+    } else if rem >= 1u64 && parse_asn_str(toks[idx]).is_some() {
+        weight = parse_asn_str(toks[idx]) ?? 0u32
+        idx += 1u64
+    }
+
+    let as_raw: str = ""
+    for k in idx..end_idx {
+        if !as_raw.is_empty() { as_raw.push(" ") }
+        as_raw.push(toks[k])
+    }
+    let (as_path, as_set_origin, has_set_or_confed): (Vec<u32>, bool, bool) = parse_as_path_detail(as_raw)
+    let origin_as: Option<u32> = if as_set_origin {
+        .None
+    } else if !as_path.is_empty() {
+        .Some(as_path[as_path.len() - 1u64])
+    } else if local_asn > 0u32 {
+        .Some(local_asn)
+    } else {
+        .None
+    }
+
+    .Some(lg.core.BgpRoute {
+        prefix,
+        active,
+        valid,
+        suppressed: status_tok.contains("s"),
+        next_hop: next_hop.clone(),
+        as_path: as_path.clone(),
+        as_path_display: format_as_path_display(as_path, as_raw),
+        as_set_origin,
+        has_as_set_or_confed: has_set_or_confed,
+        origin_as,
+        origin,
+        local_pref,
+        med,
+        weight,
+        communities: filter_and_label_communities([], community_filter),
+        ext_communities: filter_and_label_communities([], community_filter),
+        peer_addr: next_hop,
+        peer_rid: "",
+        age_secs: 0i64,
+        reason_not_best: "",
+        rov: .Unverified,
+        aspa: .Unverified,
+    })
+}
+
+/// Parses Cisco IOS-XR `show bgp ...` output (both detailed `Path #N:` and tabular formats)
+/// into a structured [[lg.core.BgpTable]].
+pub fn parse_cisco_iosxr_bgp(
+    responses: [str],
+    fallback_vrf: str,
+    local_asn_hint: u32,
+    community_filter: lg.core.CommunityFilterConfig,
+) -> lg.core.BgpTable {
+    let table: lg.core.BgpTable = lg.core.BgpTable {
+        vrf: if fallback_vrf.is_empty() { "default" } else { fallback_vrf.clone() },
+        router_id: "",
+        local_asn: local_asn_hint,
+        source: "iosxr_cli",
+        total_paths: 0u64,
+        routes: [],
+        graph: lg.core.AsPathGraph {},
+    }
+
+    let current_prefix: str = ""
+    let current_path: Option<XrPendingPath> = .None
+    let tabular_last_prefix: str = ""
+
+    for r in 0..responses.len() {
+        let lines: Vec<str> = responses[r].lines()
+        for li in 0..lines.len() {
+            let raw_line: str = lines[li]
+            let trimmed: str = raw_line.trim()
+            if trimmed.is_empty() { continue }
+            if trimmed.contains("Network not in table") { continue }
+
+            // Router identifier / local AS header in tabular output.
+            if trimmed.starts_with("BGP router identifier ") {
+                let parts: Vec<str> = trimmed.split(",")
+                if !parts.is_empty() {
+                    let rid_part: str = parts[0][22u64..parts[0].len()].trim()
+                    if !rid_part.is_empty() && table.router_id.is_empty() {
+                        table.router_id = rid_part
+                    }
+                }
+                if parts.len() >= 2u64 {
+                    let as_part: str = parts[1].trim()
+                    if as_part.starts_with("local AS number ") {
+                        if parse_asn_str(as_part[16u64..as_part.len()]) is .Some(las) {
+                            if table.local_asn == 0u32 { table.local_asn = las }
+                        }
+                    }
+                }
+                continue
+            }
+
+            // Detailed header: `BGP routing table entry for 1.1.1.0/24` (optional `, Route Distinguisher: ...`).
+            if trimmed.starts_with("BGP routing table entry for ") {
+                if std.mem.replace<Option<XrPendingPath>>(mut current_path, .None) is .Some(prev) {
+                    table.routes.push(finalize_xr_path(prev, table.local_asn, community_filter))
+                    table.total_paths += 1u64
+                }
+                let rest: str = trimmed[28u64..trimmed.len()].trim()
+                let comma_split: Vec<str> = rest.split(",")
+                let pfx_toks: Vec<str> = split_space_non_empty(comma_split[0])
+                if !pfx_toks.is_empty() {
+                    current_prefix = pfx_toks[0].clone()
+                }
+                continue
+            }
+
+            // Detailed path block: `Path #1: Received by speaker 0`
+            if trimmed.starts_with("Path #") && trimmed.contains(":") {
+                if std.mem.replace<Option<XrPendingPath>>(mut current_path, .None) is .Some(prev) {
+                    table.routes.push(finalize_xr_path(prev, table.local_asn, community_filter))
+                    table.total_paths += 1u64
+                }
+                current_path = .Some(XrPendingPath {
+                    prefix: current_prefix.clone(),
+                    expect_aspath_line: true,
+                    expect_nh_line: false,
+                })
+                continue
+            }
+
+            if std.mem.replace<Option<XrPendingPath>>(mut current_path, .None) is .Some(cur_p) {
+                let mut_p: XrPendingPath = cur_p
+                if mut_p.expect_aspath_line {
+                    if trimmed.starts_with("Advertised to") || trimmed.starts_with("Not advertised") {
+                        // Stay waiting if IOS-XR printed advertisement note.
+                        current_path = .Some(mut_p)
+                        continue
+                    }
+                    mut_p.as_path_raw = trimmed.clone()
+                    mut_p.expect_aspath_line = false
+                    mut_p.expect_nh_line = true
+                    current_path = .Some(mut_p)
+                    continue
+                }
+                if mut_p.expect_nh_line {
+                    // `<nexthop> from <peer> (<peer_rid>)`
+                    let toks: Vec<str> = split_space_non_empty(trimmed)
+                    if !toks.is_empty() {
+                        mut_p.next_hop = toks[0].clone()
+                    }
+                    for ti in 0..toks.len() {
+                        if toks[ti] == "from" && ti + 1u64 < toks.len() {
+                            mut_p.peer_addr = toks[ti + 1u64].clone()
+                        }
+                        if toks[ti].starts_with("(") && toks[ti].ends_with(")") && toks[ti].len() > 2u64 {
+                            mut_p.peer_rid = toks[ti][1u64..toks[ti].len() - 1u64].clone()
+                        }
+                    }
+                    mut_p.expect_nh_line = false
+                    current_path = .Some(mut_p)
+                    continue
+                }
+                if trimmed.starts_with("Origin ") {
+                    parse_xr_origin_attr_line(trimmed, mut mut_p)
+                } else if trimmed.starts_with("Community:") {
+                    let cs: Vec<str> = split_space_non_empty(trimmed[10u64..trimmed.len()])
+                    for c in 0..cs.len() { mut_p.raw_comms.push(cs[c].clone()) }
+                } else if trimmed.starts_with("Large Community:") {
+                    let cs: Vec<str> = split_space_non_empty(trimmed[16u64..trimmed.len()])
+                    for c in 0..cs.len() { mut_p.raw_comms.push(cs[c].clone()) }
+                } else if trimmed.starts_with("Extended community:") {
+                    let cs: Vec<str> = split_space_non_empty(trimmed[19u64..trimmed.len()])
+                    for c in 0..cs.len() {
+                        let lc: str = std.text.ascii_lower_str(cs[c])
+                        if lc.starts_with("rt:") {
+                            mut_p.raw_ext_comms.push("rt:${cs[c][3u64..cs[c].len()]}")
+                        } else if lc.starts_with("soo:") {
+                            mut_p.raw_ext_comms.push("soo:${cs[c][4u64..cs[c].len()]}")
+                        } else {
+                            mut_p.raw_ext_comms.push(cs[c].clone())
+                        }
+                    }
+                } else if trimmed.starts_with("Origin-AS validity:") {
+                    let vs: str = trimmed[19u64..trimmed.len()].trim()
+                    let vtoks: Vec<str> = split_space_non_empty(vs)
+                    if !vtoks.is_empty() {
+                        mut_p.rov = map_rpki_validity_str(vtoks[0])
+                    }
+                }
+                current_path = .Some(mut_p)
+                continue
+            }
+
+            // Tabular IOS-XR output fallback (`*> 1.1.1.0/24 ...`).
+            if try_parse_xr_table_row(raw_line, mut tabular_last_prefix, table.local_asn, community_filter) is .Some(row_route) {
+                table.routes.push(row_route)
+                table.total_paths += 1u64
+            }
+        }
+    }
+
+    if current_path is .Some(last_p) {
+        table.routes.push(finalize_xr_path(last_p, table.local_asn, community_filter))
+        table.total_paths += 1u64
+    }
+
+    table.graph = build_as_path_graph(table)
+    table
+}

@@ -1,0 +1,240 @@
+/// Stateless Arista EOS eAPI (`POST /command-api` JSON-RPC 2.0 `runCmds`) transport over `http.Client`
+/// (`namespace lg.exec`).
+///
+/// Eliminates PTY/SSH session setup overhead for Arista EOS routers with eAPI enabled while supporting
+/// Basic Authentication (with automatic secret zeroization), privileged `enable` secret elevation,
+/// dual `"format": "json"` / `"text"` execution, and partial address-family tolerance. Zero FFI.
+namespace lg.exec
+
+/// Policy controlling multi-command partial-failure tolerance (e.g. dual-stack IPv4 + IPv6 queries
+/// where one address family is disabled on the router).
+@derive(std.Eq, std.Show, Copy)
+pub enum PartialPolicy {
+    Strict,
+    ToleratePartial,
+}
+
+/// Resolves the effective Arista eAPI JSON-RPC endpoint URL for `device`.
+pub fn resolve_eapi_url(device: lg.core.DeviceConfig) -> str {
+    match device.eapi_url {
+        .Some(u) if !u.is_empty() => u.clone(),
+        _ => {
+            let host: str = if device.address.contains(":") && !device.address.starts_with("[") {
+                "[${device.address}]"
+            } else {
+                device.address.clone()
+            }
+            if device.port == 443u16 {
+                "https://${host}/command-api"
+            } else {
+                "https://${host}:${device.port}/command-api"
+            }
+        },
+    }
+}
+
+priv fn build_eapi_rpc_body(device: lg.core.DeviceConfig, clean_cmd: str, format_str: str) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_str("method", "runCmds")
+    w.key("params")
+    w.begin_object()
+    w.field_u64("version", 1u64)
+    w.key("cmds")
+    w.begin_array()
+    if device.credential.auto_enable {
+        match device.credential.enable_secret {
+            .Some(sec) if !sec.is_empty() => {
+                w.begin_object()
+                w.field_str("cmd", "enable")
+                w.field_str("input", sec)
+                w.end_object()
+            },
+            _ => w.str("enable"),
+        }
+    }
+    w.str(clean_cmd)
+    w.end_array()
+    w.field_str("format", format_str)
+    w.end_object()
+    w.field_str("id", "blood-lg")
+    w.end_object()
+    w.finish()
+}
+
+priv fn map_eapi_client_error(device_name: str, err: http.ClientError) -> lg.core.Error {
+    if err.status() is .Some(st) {
+        if st == 401u16 || st == 403u16 {
+            return .DeviceAuth {
+                device: device_name.clone(),
+                internal: "eAPI HTTP ${st} authentication rejected",
+            }
+        }
+        return .DeviceConnection {
+            device: device_name.clone(),
+            internal: "eAPI HTTP status ${st}",
+        }
+    }
+    let desc: str = err.describe()
+    let lower: str = std.text.ascii_lower_str(desc)
+    if lower.contains("timeout") || lower.contains("timed out") {
+        return .DeviceTimeout {
+            device: device_name.clone(),
+            internal: "eAPI timeout: ${desc}",
+        }
+    }
+    .DeviceConnection {
+        device: device_name.clone(),
+        internal: "eAPI transport error: ${desc}",
+    }
+}
+
+priv fn execute_single_eapi_cmd(
+    device: lg.core.DeviceConfig,
+    url: str,
+    raw_cmd: str,
+    timeout: http.ClientTimeout,
+) -> str needs { http.Client } fails { lg.core.Error } {
+    let is_json_cmd: bool = raw_cmd.ends_with(" | json")
+    let clean_cmd: str = if is_json_cmd && raw_cmd.len() > 7u64 {
+        raw_cmd[0u64..raw_cmd.len() - 7u64].trim()
+    } else {
+        raw_cmd.trim()
+    }
+    let format_str: str = if is_json_cmd { "json" } else { "text" }
+    let rpc_body: str = build_eapi_rpc_body(device, clean_cmd, format_str)
+    defer std.text.zeroize(mut rpc_body)
+
+    let req: http.ClientRequest = http.ClientRequest.post(url)
+        .with_timeout(timeout)
+        .with_max_response_bytes(8_388_608u64)
+        .with_json_body(rpc_body)
+        .with_header("Accept", "application/json") catch {
+            _ => fail .DeviceConnection {
+                device: device.name.clone(),
+                internal: "invalid eAPI Accept header",
+            }
+        }
+
+    if !device.credential.username.is_empty() || device.credential.password.is_some() {
+        let pw: str = device.credential.password ?? ""
+        let user_pw: str = "${device.credential.username}:${pw}"
+        defer std.text.zeroize(mut user_pw)
+        let b64: str = std.enc.base64_str(user_pw, .Standard)
+        defer std.text.zeroize(mut b64)
+        let auth_hdr: str = "Basic ${b64}"
+        defer std.text.zeroize(mut auth_hdr)
+        req = req.with_header("Authorization", auth_hdr) catch {
+            _ => fail .DeviceAuth {
+                device: device.name.clone(),
+                internal: "invalid eAPI Basic Authorization header characters",
+            }
+        }
+    }
+
+    let resp: http.ClientResponse = http.Client.execute(req) catch {
+        e => fail map_eapi_client_error(device.name, e)
+    }
+
+    if resp.status == 401u16 || resp.status == 403u16 {
+        fail .DeviceAuth {
+            device: device.name.clone(),
+            internal: "eAPI HTTP ${resp.status} unauthorized",
+        }
+    }
+    if !resp.is_ok() {
+        fail .DeviceConnection {
+            device: device.name.clone(),
+            internal: "eAPI HTTP ${resp.status}",
+        }
+    }
+
+    let body_text: str = resp.text() catch {
+        _ => fail .Parse { detail: "eAPI response body was not valid UTF-8" }
+    }
+    let root: std.json.Value = std.json.Value.parse(body_text) catch {
+        _ => fail .Parse { detail: "eAPI response body was not valid JSON-RPC" }
+    }
+
+    if root.get_view("error") is .Some(err_obj) {
+        if !err_obj.is_null() {
+            let msg: str = match err_obj.get_view("message") {
+                .Some(mv) => mv.as_str() ?? "eAPI command error",
+                .None => "eAPI command error",
+            }
+            fail .DeviceCommand {
+                device: device.name.clone(),
+                internal: "eAPI command '${clean_cmd}' failed: ${msg}",
+            }
+        }
+    }
+
+    let .Some(res_arr) = root.get_view("result") else {
+        fail .Parse { detail: "eAPI JSON-RPC response missing 'result' array" }
+    }
+    if !res_arr.is_array() || res_arr.len() == 0u64 {
+        fail .Parse { detail: "eAPI JSON-RPC 'result' array was empty" }
+    }
+    let target_idx: u64 = res_arr.len() - 1u64
+    let .Some(cmd_res) = res_arr.at_view(target_idx) else {
+        fail .Parse { detail: "eAPI JSON-RPC missing command result element" }
+    }
+
+    if is_json_cmd {
+        cmd_res.encode()
+    } else {
+        if cmd_res.is_object() {
+            if cmd_res.get_view("output") is .Some(ov) {
+                return ov.as_str() ?? ""
+            }
+        }
+        cmd_res.as_str() ?? cmd_res.encode()
+    }
+}
+
+/// Executes `commands` against an Arista EOS eAPI endpoint over `http.Client`.
+pub fn run_eapi_commands(
+    device: lg.core.DeviceConfig,
+    commands: [str],
+    policy: PartialPolicy,
+) -> Vec<str> needs { http.Client } fails { lg.core.Error } {
+    let url: str = resolve_eapi_url(device)
+    let total_ms: u64 = if device.timeout_secs == 0u64 {
+        20_000u64
+    } else {
+        device.timeout_secs * 1_000u64
+    }
+    let connect_ms: u64 = if total_ms > 10_000u64 { 10_000u64 } else { total_ms }
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms,
+        headers_ms: total_ms,
+        total_ms,
+        idle_ms: total_ms,
+    }
+
+    let outputs: Vec<str> = Vec.with_capacity(commands.len())
+    let last_partial_err: Option<lg.core.Error> = .None
+    let allow_partial: bool = policy == .ToleratePartial && commands.len() > 1u64
+
+    for i in 0..commands.len() {
+        match try execute_single_eapi_cmd(device, url, commands[i], timeout) {
+            .Ok(out) => outputs.push(out),
+            .Err(err) => {
+                match err {
+                    .DeviceCommand { .. } if allow_partial => {
+                        last_partial_err = .Some(err)
+                    },
+                    _ => fail err,
+                }
+            },
+        }
+    }
+
+    if outputs.is_empty() {
+        if last_partial_err is .Some(err) {
+            fail err
+        }
+    }
+    outputs
+}

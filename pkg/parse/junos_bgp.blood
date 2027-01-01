@@ -1,0 +1,309 @@
+/// Juniper Junos `| display json` BGP route, community, and AS-path parser (`namespace lg.parse`).
+///
+/// Handles Junos XML-to-JSON arrays (`[{"data": ...}]`) as well as compact Junos JSON values,
+/// routing-instance tables (`<VRF>.inet.0` / `<VRF>.inet6.0`), `AS path: ... I|E|?`, `large:...`
+/// and `target:`/`origin:` communities, `validation-state`, and AS-path DAG generation. Pure.
+namespace lg.parse
+
+priv fn junos_unwrap_first(v: std.json.Value) -> Option<std.json.Value> {
+    if v.is_array() {
+        match v.at_view(0u64) {
+            .Some(el) => .Some(el.to_owned()),
+            .None => .None,
+        }
+    } else {
+        .Some(v.clone())
+    }
+}
+
+priv fn junos_str(obj: std.json.Value, key: str, fallback: str) -> str {
+    let .Some(field_v) = obj.get_view(key) else { return fallback.clone() }
+    let .Some(item) = junos_unwrap_first(field_v.to_owned()) else { return fallback.clone() }
+    if item.is_str() {
+        return item.as_str() ?? fallback.clone()
+    }
+    if item.is_number() {
+        if item.as_i64() is .Some(n) { return std.text.show(n) }
+    }
+    if item.is_object() {
+        if item.get_view("data") is .Some(dv) {
+            if dv.as_str() is .Some(s) { return s }
+            if dv.as_i64() is .Some(n) { return std.text.show(n) }
+        }
+    }
+    fallback.clone()
+}
+
+priv fn junos_u32(obj: std.json.Value, key: str, fallback: u32) -> u32 {
+    let raw: str = junos_str(obj, key, "")
+    if raw.is_empty() { return fallback }
+    parse_asn_str(raw) ?? fallback
+}
+
+priv fn junos_age_secs(entry: std.json.Value) -> i64 {
+    let .Some(age_v) = entry.get_view("age") else { return 0i64 }
+    let .Some(item) = junos_unwrap_first(age_v.to_owned()) else { return 0i64 }
+    if item.is_object() {
+        if item.get_view("attributes") is .Some(attrs) {
+            let s: i64 = json_i64_or(attrs, "junos:seconds", -1i64)
+            if s >= 0i64 { return s }
+            let s_str: str = json_str_or(attrs, "junos:seconds", "")
+            if !s_str.is_empty() {
+                if parse_asn_str(s_str) is .Some(n) { return n.to_i64() }
+            }
+        }
+    }
+    0i64
+}
+
+priv fn junos_table_to_vrf(table_name: str, fallback_vrf: str) -> str {
+    if table_name == "inet.0" || table_name == "inet6.0" || table_name.is_empty() {
+        return if fallback_vrf.is_empty() { "default" } else { fallback_vrf.clone() }
+    }
+    if table_name.ends_with(".inet.0") && table_name.len() > 7u64 {
+        return table_name[0u64..table_name.len() - 7u64].clone()
+    }
+    if table_name.ends_with(".inet6.0") && table_name.len() > 8u64 {
+        return table_name[0u64..table_name.len() - 8u64].clone()
+    }
+    if fallback_vrf.is_empty() { table_name.clone() } else { fallback_vrf.clone() }
+}
+
+/// Strips Junos `"AS path: "` prefix and trailing `"I"` / `"E"` / `"?"` origin code.
+priv fn clean_junos_aspath(raw: str) -> (str, str) {
+    let s: str = raw.trim()
+    if s.starts_with("AS path:") {
+        s = s[8u64..s.len()].trim()
+    }
+    // Strip optional trailing `(Originator)` or `[...]` notes after origin marker if present.
+    if (try s.find(" (")) is .Ok(paren_pos) {
+        // Keep `(confed)` at start, only strip trailing `(Originator...)` after origin code.
+        let tail: str = s[paren_pos..s.len()]
+        if tail.contains("Originator") || tail.contains("atomic") {
+            s = s[0u64..paren_pos].trim()
+        }
+    }
+    let origin: str = "IGP"
+    if s == "I" || s.ends_with(" I") {
+        origin = "IGP"
+        s = if s == "I" { "" } else { s[0u64..s.len() - 2u64].trim() }
+    } else if s == "E" || s.ends_with(" E") {
+        origin = "EGP"
+        s = if s == "E" { "" } else { s[0u64..s.len() - 2u64].trim() }
+    } else if s == "?" || s.ends_with(" ?") {
+        origin = "Incomplete"
+        s = if s == "?" { "" } else { s[0u64..s.len() - 2u64].trim() }
+    }
+    (s, origin)
+}
+
+priv fn extract_junos_nexthop(entry: std.json.Value) -> str {
+    let .Some(nhs) = entry.get_view("nh") else { return "" }
+    if !nhs.is_array() { return "" }
+    let first: str = ""
+    for i in 0..nhs.len() {
+        let .Some(nh) = nhs.at_view(i) else { continue }
+        let to_ip: str = junos_str(nh, "to", "")
+        if to_ip.is_empty() { continue }
+        if first.is_empty() { first = to_ip.clone() }
+        if nh.get_view("selected-next-hop").is_some() {
+            return to_ip
+        }
+    }
+    first
+}
+
+priv fn push_junos_comm_token(
+    tok: str,
+    mut std_and_large: Vec<str>,
+    mut ext: Vec<str>,
+) {
+    let t: str = tok.trim()
+    if t.is_empty() { return }
+    let lower: str = std.text.ascii_lower_str(t)
+    if lower.starts_with("large:") && t.len() > 6u64 {
+        std_and_large.push(t[6u64..t.len()].clone())
+    } else if lower.starts_with("target:") && t.len() > 7u64 {
+        ext.push("rt:${t[7u64..t.len()]}")
+    } else if lower.starts_with("origin:") && t.len() > 7u64 {
+        ext.push("soo:${t[7u64..t.len()]}")
+    } else if lower.starts_with("rt:") || lower.starts_with("soo:") {
+        ext.push(t)
+    } else {
+        std_and_large.push(t)
+    }
+}
+
+priv fn extract_junos_communities(entry: std.json.Value) -> (Vec<str>, Vec<str>) {
+    let std_and_large: Vec<str> = []
+    let ext: Vec<str> = []
+
+    if entry.get_view("communities") is .Some(comms_arr) {
+        if comms_arr.is_array() {
+            for i in 0..comms_arr.len() {
+                let .Some(cobj) = comms_arr.at_view(i) else { continue }
+                if cobj.get_view("community") is .Some(carr) {
+                    if carr.is_array() {
+                        for j in 0..carr.len() {
+                            let .Some(cel) = carr.at_view(j) else { continue }
+                            if cel.is_str() {
+                                if cel.as_str() is .Some(s) {
+                                    push_junos_comm_token(s, mut std_and_large, mut ext)
+                                }
+                            } else if cel.is_object() {
+                                let s: str = json_str_or(cel, "data", "")
+                                push_junos_comm_token(s, mut std_and_large, mut ext)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let comm_list_s: str = junos_str(entry, "comm-list", "")
+    if !comm_list_s.is_empty() && std_and_large.is_empty() && ext.is_empty() {
+        let parts: Vec<str> = comm_list_s.split(" ")
+        for i in 0..parts.len() {
+            push_junos_comm_token(parts[i], mut std_and_large, mut ext)
+        }
+    }
+
+    (std_and_large, ext)
+}
+
+priv fn parse_junos_rt_entry(
+    prefix: str,
+    entry: std.json.Value,
+    local_asn: u32,
+    community_filter: lg.core.CommunityFilterConfig,
+) -> Option<lg.core.BgpRoute> {
+    let proto: str = junos_str(entry, "protocol-name", "BGP")
+    if !std.text.eq_ignore_ascii_case(proto, "BGP") {
+        return .None
+    }
+    let raw_aspath_field: str = junos_str(entry, "as-path", "")
+    let (cleaned_aspath, origin_str): (str, str) = clean_junos_aspath(raw_aspath_field)
+    let (as_path, as_set_origin, has_set_or_confed): (Vec<u32>, bool, bool) = parse_as_path_detail(cleaned_aspath)
+    let origin_as: Option<u32> = if as_set_origin {
+        .None
+    } else if !as_path.is_empty() {
+        .Some(as_path[as_path.len() - 1u64])
+    } else if local_asn > 0u32 {
+        .Some(local_asn)
+    } else {
+        .None
+    }
+
+    let active_tag: str = junos_str(entry, "active-tag", "")
+    let active: bool = entry.get_view("current-active").is_some()
+        || active_tag == "*"
+        || active_tag == "+"
+    let hidden: bool = entry.get_view("hidden").is_some()
+    let valid: bool = !hidden
+    let rov: lg.core.RovStatus = map_rpki_validity_str(junos_str(entry, "validation-state", ""))
+    let (raw_comms, raw_ext): (Vec<str>, Vec<str>) = extract_junos_communities(entry)
+
+    .Some(lg.core.BgpRoute {
+        prefix: prefix.clone(),
+        active,
+        valid,
+        suppressed: false,
+        next_hop: extract_junos_nexthop(entry),
+        as_path: as_path.clone(),
+        as_path_display: format_as_path_display(as_path, cleaned_aspath),
+        as_set_origin,
+        has_as_set_or_confed: has_set_or_confed,
+        origin_as,
+        origin: origin_str,
+        local_pref: junos_u32(entry, "local-preference", 100u32),
+        med: junos_u32(entry, "med", 0u32),
+        weight: 0u32,
+        communities: filter_and_label_communities(raw_comms, community_filter),
+        ext_communities: filter_and_label_communities(raw_ext, community_filter),
+        peer_addr: junos_str(entry, "learned-from", ""),
+        peer_rid: junos_str(entry, "peer-id", ""),
+        age_secs: junos_age_secs(entry),
+        reason_not_best: if active { "" } else { junos_str(entry, "inactive-reason", "") },
+        rov,
+        aspa: .Unverified,
+    })
+}
+
+/// Parses one or more Juniper Junos `show route ... | display json` outputs into a unified [[lg.core.BgpTable]].
+pub fn parse_junos_bgp_json(
+    responses: [str],
+    fallback_vrf: str,
+    local_asn_hint: u32,
+    community_filter: lg.core.CommunityFilterConfig,
+) -> lg.core.BgpTable fails { lg.core.Error } {
+    let merged: lg.core.BgpTable = lg.core.BgpTable {
+        vrf: if fallback_vrf.is_empty() { "default" } else { fallback_vrf.clone() },
+        router_id: "",
+        local_asn: local_asn_hint,
+        source: "junos_cli",
+        total_paths: 0u64,
+        routes: [],
+        graph: lg.core.AsPathGraph {},
+    }
+
+    let parsed_docs: u64 = 0u64
+    let non_empty_inputs: u64 = 0u64
+    let last_parse_err: Option<lg.core.Error> = .None
+
+    for r in 0..responses.len() {
+        let trimmed: str = responses[r].trim()
+        if trimmed.is_empty() { continue }
+        non_empty_inputs += 1u64
+        let json_slice: str = extract_json_object(trimmed)
+        let root: std.json.Value = match try std.json.Value.parse(json_slice) {
+            .Ok(v) => v,
+            .Err(_) => {
+                last_parse_err = .Some(.Parse { detail: "Juniper Junos BGP output was not valid JSON" })
+                continue
+            },
+        }
+        let .Some(ri_arr) = root.get_view("route-information") else {
+            last_parse_err = .Some(.Parse { detail: "Juniper Junos JSON missing 'route-information'" })
+            continue
+        }
+        parsed_docs += 1u64
+        for ri_idx in 0..ri_arr.len() {
+            let .Some(ri_obj) = ri_arr.at_view(ri_idx) else { continue }
+            let .Some(tables_arr) = ri_obj.get_view("route-table") else { continue }
+            for ti in 0..tables_arr.len() {
+                let .Some(tbl_obj) = tables_arr.at_view(ti) else { continue }
+                let tbl_name: str = junos_str(tbl_obj, "table-name", "")
+                if !tbl_name.is_empty() {
+                    merged.vrf = junos_table_to_vrf(tbl_name, fallback_vrf)
+                }
+                let .Some(rt_arr) = tbl_obj.get_view("rt") else { continue }
+                for rti in 0..rt_arr.len() {
+                    let .Some(rt_obj) = rt_arr.at_view(rti) else { continue }
+                    let dest: str = junos_str(rt_obj, "rt-destination", "")
+                    let plen: str = junos_str(rt_obj, "rt-prefix-length", "")
+                    let pfx: str = if !dest.contains("/") && !plen.is_empty() {
+                        "${dest}/${plen}"
+                    } else {
+                        dest
+                    }
+                    let .Some(entries_arr) = rt_obj.get_view("rt-entry") else { continue }
+                    for ei in 0..entries_arr.len() {
+                        let .Some(entry_obj) = entries_arr.at_view(ei) else { continue }
+                        if parse_junos_rt_entry(pfx, entry_obj, merged.local_asn, community_filter) is .Some(route) {
+                            merged.routes.push(route)
+                            merged.total_paths += 1u64
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if non_empty_inputs > 0u64 && parsed_docs == 0u64 {
+        if last_parse_err is .Some(err) { fail err }
+    }
+
+    merged.graph = build_as_path_graph(merged)
+    merged
+}

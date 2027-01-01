@@ -12,7 +12,7 @@ Package {
     deps: [
         Dep { name: "lg.core", source: .Path { path: "../../pkg/core" }, caps: [.Env, .Fs] }
         Dep { name: "lg.parse", source: .Path { path: "../../pkg/parse" }, caps: [.Env, .Fs] }
-        Dep { name: "lg.exec", source: .Path { path: "../../pkg/exec" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler], allow_ffi: true }
+        Dep { name: "lg.exec", source: .Path { path: "../../pkg/exec" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "lg.enrich", source: .Path { path: "../../pkg/enrich" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "lg.store", source: .Path { path: "../../pkg/store" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
         Dep { name: "lg.web", source: .Path { path: "../../pkg/web" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
@@ -20,13 +20,24 @@ Package {
             name: "net.dns"
             source: .Git {
                 url: "https://github.com/z23/blood-net.git"
-                tag: "v0.9.0"
+                tag: "v0.9.1"
                 path: "pkg/dns"
+            }
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+        Dep {
+            name: "net.whois"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.9.1"
+                path: "pkg/whois"
             }
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
         }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
     ]
     ffi: Ffi {}
 }

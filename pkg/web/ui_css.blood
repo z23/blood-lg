@@ -552,6 +552,17 @@ table.data-table tr.best-row { background: color-mix(in srgb, var(--emerald-soft
 table.data-table tr.invalid-row { background: color-mix(in srgb, var(--rose-soft) 32%, transparent); }
 .mono { font-family: var(--mono); }
 .comm-wrap { display: flex; gap: 0.28rem; flex-wrap: wrap; max-width: 300px; }
+.whois-link {
+  cursor: pointer;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  padding: 0;
+  text-decoration: underline dotted var(--border-strong);
+  text-underline-offset: 3px;
+}
+.whois-link:hover { color: var(--accent); text-decoration-color: var(--accent); }
 
 /* AS-Path SVG Graph */
 .graph-wrap {

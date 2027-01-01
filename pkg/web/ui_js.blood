@@ -155,7 +155,9 @@ pub const UI_APP_JS: str = r"(function() {
         badges.push(badge('BMP RIB', 'emerald'));
       }
       if (dev.platform === 'arista_eos') {
-        badges.push(badge('Arista EOS', 'blue'));
+        badges.push(badge(dev.transport === 'arista_eapi' ? 'Arista eAPI' : 'Arista EOS', 'blue'));
+      } else if (dev.platform && dev.platform !== 'bmp_only') {
+        badges.push(badge(dev.platform_label || dev.platform, 'blue'));
       }
       if (dev.group) badges.push(badge(dev.group, 'slate'));
 
@@ -214,6 +216,11 @@ pub const UI_APP_JS: str = r"(function() {
     var cur = activeDirective();
     if (cur) {
       byId('query-help').textContent = cur.description || '';
+      var routeOpts = byId('bgp-route-opts');
+      if (routeOpts) {
+        if (cur.id === 'bgp_route') routeOpts.classList.remove('hidden');
+        else routeOpts.classList.add('hidden');
+      }
       var textWrap = byId('target-text-wrap');
       var sel = byId('target-select');
       if (cur.field_kind === 'select') {
@@ -306,6 +313,12 @@ pub const UI_APP_JS: str = r"(function() {
       samples = [
         { label: '_13335$ (Cloudflare)', val: '_13335$' },
         { label: '_3356_', val: '_3356_' }
+      ];
+    } else if (cur.id === 'bgp_peers') {
+      samples = [
+        { label: 'all', val: 'all' },
+        { label: 'established', val: 'established' },
+        { label: 'AS65100', val: 'AS65100' }
       ];
     } else if (cur.id === 'ping' || cur.id === 'traceroute') {
       samples = [
@@ -426,6 +439,47 @@ pub const UI_APP_JS: str = r"(function() {
         body.appendChild(buildStatusModalBody());
       }
     }).catch(function() {});
+  }
+
+  function showWhoisModal(queryStr) {
+    if (!queryStr || (state.info && state.info.whois_enabled === false)) return;
+    var loading = el('div', { style: 'display:flex;align-items:center;gap:0.6rem;padding:0.75rem 0;' }, [
+      el('span', { 'class': 'spinner' }),
+      el('span', { text: 'Querying WHOIS / RDAP for ' + queryStr + '…' })
+    ]);
+    openModal('WHOIS / RDAP Inspector · ' + queryStr, loading);
+    apiFetch('/api/v1/whois?q=' + encodeURIComponent(queryStr)).then(function(w) {
+      var wrap = el('div', { style: 'display:flex;flex-direction:column;gap:0.85rem;' });
+      wrap.appendChild(el('div', { 'class': 'kpi-grid' }, [
+        el('div', { 'class': 'kpi-card' }, [el('div', { 'class': 'kpi-label', text: 'Handle / Resource' }), el('div', { 'class': 'kpi-val mono', text: w.handle || w.query })]),
+        el('div', { 'class': 'kpi-card' }, [el('div', { 'class': 'kpi-label', text: 'Organization' }), el('div', { 'class': 'kpi-val', style: 'font-size:0.95rem;', text: w.org_name || w.name || '-' })]),
+        w.country ? el('div', { 'class': 'kpi-card' }, [el('div', { 'class': 'kpi-label', text: 'Country' }), el('div', { 'class': 'kpi-val mono', text: w.country })]) : null,
+        el('div', { 'class': 'kpi-card' }, [el('div', { 'class': 'kpi-label', text: 'Source' }), el('div', { 'class': 'kpi-val mono', style: 'font-size:0.88rem;', text: (w.source || 'whois').toUpperCase() + (w.server ? ' · ' + w.server : '') })])
+      ]));
+      if (w.raw) {
+        wrap.appendChild(el('pre', { 'class': 'raw-box', style: 'max-height:360px;overflow:auto;', text: w.raw }));
+      }
+      var body = byId('modal-body');
+      clear(body);
+      body.appendChild(wrap);
+    }).catch(function(err) {
+      var body = byId('modal-body');
+      clear(body);
+      body.appendChild(el('div', { 'class': 'form-error', style: 'margin-top:0;', text: err.message }));
+    });
+  }
+
+  function whoisLink(label, targetQuery) {
+    if (state.info && state.info.whois_enabled === false) {
+      return el('span', { text: label });
+    }
+    return el('button', {
+      type: 'button',
+      'class': 'whois-link',
+      title: 'Inspect WHOIS / RDAP for ' + targetQuery,
+      text: label,
+      onClick: function() { showWhoisModal(targetQuery); }
+    });
   }
 
   function loadHistory() {
@@ -622,10 +676,13 @@ pub const UI_APP_JS: str = r"(function() {
         }, n.org.length > 18 ? n.org.slice(0, 17) + '…' : n.org) : null
       ]);
       var showInfo = function() {
-        inspector.textContent = n.label + (n.org ? ' · ' + n.org : '') + ' [' + n.role + (n.active_path ? ', best path' : '') + ']';
+        inspector.textContent = n.label + (n.org ? ' · ' + n.org : '') + ' [' + n.role + (n.active_path ? ', best path' : '') + '] (click for WHOIS)';
       };
       g.addEventListener('mouseenter', showInfo);
-      g.addEventListener('click', showInfo);
+      g.addEventListener('click', function() {
+        showInfo();
+        showWhoisModal('AS' + n.asn);
+      });
       svg.appendChild(g);
     });
 
@@ -682,14 +739,25 @@ pub const UI_APP_JS: str = r"(function() {
         var commBadges = (r.communities || []).map(function(c) {
           return badge(c.label ? (c.raw + ' · ' + c.label) : c.raw, c.color || 'slate');
         });
+        var asPathNode;
+        if (r.as_path && r.as_path.length > 0) {
+          var asChildren = [];
+          r.as_path.forEach(function(asn, idx) {
+            if (idx > 0) asChildren.push(' ');
+            asChildren.push(whoisLink(String(asn), 'AS' + asn));
+          });
+          asPathNode = el('span', null, asChildren);
+        } else {
+          asPathNode = el('span', { text: r.as_path_display || '(local / iBGP)' });
+        }
         var cells = [
           el('td', null, r.active ? badge('BEST', 'emerald') : badge('ALT', 'slate')),
-          el('td', { 'class': 'mono', style: 'font-weight:650;', text: r.prefix }),
+          el('td', { 'class': 'mono', style: 'font-weight:650;' }, whoisLink(r.prefix, r.prefix)),
           el('td', null, el('div', { style: 'display:flex;gap:0.28rem;flex-wrap:wrap;' }, [
             badge('ROV ' + r.rov.toUpperCase(), rovTone(r.rov)),
             r.aspa && r.aspa !== 'unverified' ? badge('ASPA ' + r.aspa.toUpperCase(), rovTone(r.aspa)) : null
           ])),
-          el('td', { 'class': 'mono', text: r.as_path_display || '(local / iBGP)' }),
+          el('td', { 'class': 'mono' }, asPathNode),
           el('td', { 'class': 'mono', text: r.next_hop || '-' }),
           el('td', { 'class': 'mono', text: r.local_pref + ' / ' + r.med }),
           el('td', null, commBadges.length ? el('div', { 'class': 'comm-wrap' }, commBadges) : el('span', { 'class': 'loc-desc', text: '-' }))
@@ -784,7 +852,7 @@ pub const UI_APP_JS: str = r"(function() {
             flagBadges.push(badge('ICMP ' + h.icmp_code, 'rose'));
           }
           var asnCell = h.asn
-            ? badge('AS' + h.asn + (h.org ? ' · ' + h.org : ''), 'blue')
+            ? el('span', { style: 'cursor:pointer;', title: 'Inspect WHOIS for AS' + h.asn, onClick: function() { showWhoisModal('AS' + h.asn); } }, [badge('AS' + h.asn + (h.org ? ' · ' + h.org : ''), 'blue')])
             : el('span', { 'class': 'loc-desc', text: '-' });
           return el('tr', null, [
             el('td', { 'class': 'mono', text: String(h.hop) }),
@@ -818,6 +886,46 @@ pub const UI_APP_JS: str = r"(function() {
     return container;
   }
 
+  function renderPeersBody(res) {
+    var pt = res.peers;
+    var peers = (pt && pt.peers) ? pt.peers : [];
+    if (peers.length === 0) {
+      return el('div', { 'class': 'empty-state', text: 'No matching BGP neighbors found in VRF ' + (pt ? pt.vrf : res.vrf) + '.' });
+    }
+    var kpis = el('div', { 'class': 'kpi-grid' }, [
+      el('div', { 'class': 'kpi-card' }, [el('div', { 'class': 'kpi-label', text: 'Total Neighbors' }), el('div', { 'class': 'kpi-val', text: String(pt.total_peers || peers.length) })]),
+      el('div', { 'class': 'kpi-card' }, [el('div', { 'class': 'kpi-label', text: 'Established' }), el('div', { 'class': 'kpi-val', text: String(pt.established_peers || 0) })]),
+      pt.router_id ? el('div', { 'class': 'kpi-card' }, [el('div', { 'class': 'kpi-label', text: 'Router ID' }), el('div', { 'class': 'kpi-val mono', text: pt.router_id })]) : null,
+      pt.local_asn ? el('div', { 'class': 'kpi-card' }, [el('div', { 'class': 'kpi-label', text: 'Local ASN' }), el('div', { 'class': 'kpi-val mono', text: 'AS' + pt.local_asn })]) : null
+    ]);
+    var tbl = el('table', { 'class': 'data-table' }, [
+      el('thead', null, el('tr', null, [
+        el('th', { text: 'State' }),
+        el('th', { text: 'Neighbor' }),
+        el('th', { text: 'Remote AS' }),
+        el('th', { text: 'IPv4 Pfx' }),
+        el('th', { text: 'IPv6 Pfx' }),
+        el('th', { text: 'Rejected / Dup' }),
+        el('th', { text: 'Uptime' }),
+        el('th', { text: 'Description' })
+      ])),
+      el('tbody', null, peers.map(function(p) {
+        var isUp = /^estab|^up$/i.test(p.state || '');
+        return el('tr', null, [
+          el('td', null, badge(p.state || 'Unknown', isUp ? 'emerald' : 'rose')),
+          el('td', { 'class': 'mono', style: 'font-weight:650;', text: p.peer_addr }),
+          el('td', { 'class': 'mono' }, p.peer_asn ? whoisLink('AS' + p.peer_asn, 'AS' + p.peer_asn) : '-'),
+          el('td', { 'class': 'mono', text: String(p.prefixes_v4 || 0) }),
+          el('td', { 'class': 'mono', text: String(p.prefixes_v6 || 0) }),
+          el('td', { 'class': 'mono', text: (p.rejected_prefixes || 0) + ' / ' + (p.duplicate_updates || 0) }),
+          el('td', { 'class': 'mono', text: fmtAge(p.uptime_secs) }),
+          el('td', { text: p.description || '-' })
+        ]);
+      }))
+    ]);
+    return el('div', null, [kpis, el('div', { 'class': 'table-scroll' }, tbl)]);
+  }
+
   function renderPingBody(res) {
     var p = res.ping;
     var loss = (p.loss_pct_x10 / 10).toFixed(1) + '%';
@@ -833,8 +941,20 @@ pub const UI_APP_JS: str = r"(function() {
     ]);
   }
 
+  function formatDataSourceLabel(src) {
+    if (src === 'bmp_rib') return 'BMP RIB';
+    if (src === 'arista_eapi') return 'Arista eAPI';
+    if (src === 'arista_cli') return 'Arista CLI';
+    if (src === 'junos_cli') return 'Junos CLI';
+    if (src === 'frr_cli') return 'FRR CLI';
+    if (src === 'bird_cli') return 'BIRD CLI';
+    if (src === 'iosxr_cli') return 'IOS-XR CLI';
+    if (src === 'nxos_cli') return 'NX-OS CLI';
+    return src || 'Router CLI';
+  }
+
   function renderResultCard(entry) {
-    if (entry.loading) {
+    if (entry.loading && !entry.data) {
       return el('article', { 'class': 'result-card' }, [
         el('div', { 'class': 'result-head' }, [
           el('div', { 'class': 'result-title-group' }, [
@@ -860,9 +980,11 @@ pub const UI_APP_JS: str = r"(function() {
     }
 
     var res = entry.data;
-    var srcLabel = (res.data_source === 'bmp_rib' ? 'BMP RIB' : 'Arista CLI') + ' · ' + res.runtime_ms + 'ms';
+    var srcLabel = entry.streaming
+      ? 'LIVE STREAM'
+      : (formatDataSourceLabel(res.data_source) + ' · ' + res.runtime_ms + 'ms');
     var actions = [];
-    if (state.info && state.info.refresh_enabled && !state.shareView) {
+    if (!entry.streaming && state.info && state.info.refresh_enabled && !state.shareView) {
       actions.push(el('button', {
         type: 'button',
         'class': 'action-btn',
@@ -876,6 +998,7 @@ pub const UI_APP_JS: str = r"(function() {
       text: 'Copy Text',
       onClick: function() {
         var txt = res.kind === 'bgp' ? formatBgpAsText(res)
+          : res.kind === 'peers' ? JSON.stringify(res.peers, null, 2)
           : res.kind === 'traceroute' ? (res.traceroute.raw_text || '')
           : res.kind === 'ping' ? (res.ping.raw_text || '')
           : (res.text || '');
@@ -918,6 +1041,7 @@ pub const UI_APP_JS: str = r"(function() {
     }
 
     var bodyNode = res.kind === 'bgp' ? renderBgpBody(res)
+      : res.kind === 'peers' ? renderPeersBody(res)
       : res.kind === 'traceroute' ? renderTracerouteBody(res)
       : res.kind === 'ping' ? renderPingBody(res)
       : el('pre', { 'class': 'raw-box', text: res.text || '' });
@@ -926,10 +1050,11 @@ pub const UI_APP_JS: str = r"(function() {
       el('div', { 'class': 'result-head' }, [
         el('div', { 'class': 'result-title-group' }, [
           el('span', { 'class': 'result-loc', text: res.location_name }),
+          entry.streaming ? el('span', { 'class': 'spinner' }) : null,
           res.vrf && res.vrf !== 'default' ? badge('VRF ' + res.vrf, 'violet') : null,
           badge(res.query_name, 'blue'),
           el('span', { 'class': 'result-target', text: res.target }),
-          badge(srcLabel, res.data_source === 'bmp_rib' ? 'emerald' : 'slate'),
+          badge(srcLabel, entry.streaming ? 'blue' : (res.data_source === 'bmp_rib' ? 'emerald' : 'slate')),
           res.cached ? badge('CACHED · ' + res.cache_expires_in + 's', 'amber') : null
         ]),
         el('div', { 'class': 'result-actions' }, actions)
@@ -946,18 +1071,133 @@ pub const UI_APP_JS: str = r"(function() {
     });
   }
 
-  function runSingleLocation(locId, locName, qtype, target, force, existingEntry) {
-    var dispTarget = Array.isArray(target) ? target.join(' ') : String(target);
-    var entry = existingEntry || { location_id: locId, location_name: locName, query_type: qtype, target: dispTarget, loading: true, data: null, error: null };
-    entry.loading = true;
-    entry.error = null;
-    if (!existingEntry) state.results.push(entry);
-    renderResults();
-
-    return apiFetch('/api/v1/query', {
+  function runSingleLocationStream(locId, locName, qtype, target, force, entry) {
+    return fetch('/api/v1/query/stream', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ location: locId, query_type: qtype, target: target, force: !!force })
+    }).then(function(res) {
+      if (!res.ok || !res.body || !res.body.getReader) {
+        return res.text().then(function(text) {
+          var data = null;
+          try { data = JSON.parse(text); } catch (_) { data = { message: text }; }
+          var err = new Error((data && data.message) ? data.message : ('HTTP ' + res.status));
+          throw err;
+        });
+      }
+      var reader = res.body.getReader();
+      var decoder = new TextDecoder('utf-8');
+      var buf = '';
+
+      function handleSseBlock(block) {
+        var evName = 'message';
+        var dataLines = [];
+        block.split(/\r?\n/).forEach(function(line) {
+          if (line.indexOf('event:') === 0) evName = line.slice(6).trim();
+          else if (line.indexOf('data:') === 0) dataLines.push(line.slice(5).replace(/^ /, ''));
+        });
+        if (dataLines.length === 0) return;
+        var payload = null;
+        try { payload = JSON.parse(dataLines.join('\n')); } catch (_) { return; }
+
+        if (evName === 'start') {
+          entry.streaming = true;
+          entry.data = {
+            location_id: payload.location_id || locId,
+            location_name: payload.location_name || locName,
+            vrf: payload.vrf || 'default',
+            query_type: payload.query_type || qtype,
+            query_name: payload.query_name || qtype,
+            target: payload.target || entry.target,
+            data_source: 'stream',
+            runtime_ms: 0,
+            cached: false,
+            retain: false,
+            kind: qtype === 'traceroute' ? 'traceroute' : 'ping',
+            traceroute: { target: payload.target || entry.target, vrf: payload.vrf || 'default', hops: [], raw_text: '' },
+            ping: { target: payload.target || entry.target, vrf: payload.vrf || 'default', transmitted: 0, received: 0, loss_pct_x10: 0, min_ms_x100: null, avg_ms_x100: null, max_ms_x100: null, raw_text: '' }
+          };
+          renderResults();
+        } else if (evName === 'hop' && entry.data && entry.data.traceroute) {
+          var hops = entry.data.traceroute.hops;
+          var replaced = false;
+          for (var hi = 0; hi < hops.length; hi++) {
+            if (hops[hi].hop === payload.hop) { hops[hi] = payload; replaced = true; break; }
+          }
+          if (!replaced) hops.push(payload);
+          renderResults();
+        } else if (evName === 'progress' && entry.data && entry.data.ping && payload.line) {
+          entry.data.ping.raw_text += payload.line + '\n';
+          if (payload.line.indexOf('bytes from ') !== -1) {
+            entry.data.ping.received += 1;
+            entry.data.ping.transmitted = Math.max(entry.data.ping.transmitted, entry.data.ping.received);
+          }
+          renderResults();
+        } else if (evName === 'result') {
+          entry.streaming = false;
+          entry.loading = false;
+          entry.data = payload;
+          if (force && payload && payload.cached && payload.refresh_in > 0) {
+            toast('Refresh cooldown active — try again in ' + payload.refresh_in + 's');
+          }
+          renderResults();
+        } else if (evName === 'error') {
+          entry.streaming = false;
+          entry.loading = false;
+          entry.error = payload.message || 'Streaming query failed';
+          renderResults();
+        }
+      }
+
+      function pump() {
+        return reader.read().then(function(chunk) {
+          if (chunk.done) {
+            buf += decoder.decode();
+            if (buf.trim()) {
+              buf.split(/\r?\n\r?\n/).forEach(function(b) { if (b.trim()) handleSseBlock(b); });
+            }
+            entry.streaming = false;
+            entry.loading = false;
+            renderResults();
+            return entry.data;
+          }
+          buf += decoder.decode(chunk.value, { stream: true });
+          var parts = buf.split(/\r?\n\r?\n/);
+          buf = parts.pop() || '';
+          parts.forEach(function(b) { if (b.trim()) handleSseBlock(b); });
+          return pump();
+        });
+      }
+
+      return pump();
+    }).catch(function(err) {
+      entry.streaming = false;
+      entry.loading = false;
+      entry.error = err.message;
+      renderResults();
+    });
+  }
+
+  function runSingleLocation(locId, locName, qtype, target, force, existingEntry) {
+    var dispTarget = Array.isArray(target) ? target.join(' ') : String(target);
+    var entry = existingEntry || { location_id: locId, location_name: locName, query_type: qtype, target: dispTarget, loading: true, streaming: false, data: null, error: null };
+    entry.loading = true;
+    entry.streaming = false;
+    entry.error = null;
+    if (existingEntry) entry.data = null;
+    if (!existingEntry) state.results.push(entry);
+    renderResults();
+
+    if ((qtype === 'traceroute' || qtype === 'ping') && typeof window.ReadableStream !== 'undefined' && typeof window.TextDecoder !== 'undefined') {
+      return runSingleLocationStream(locId, locName, qtype, target, force, entry);
+    }
+
+    var lpChk = byId('longer-prefixes-chk');
+    var longerPrefixes = !!(lpChk && lpChk.checked && qtype === 'bgp_route');
+    return apiFetch('/api/v1/query', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ location: locId, query_type: qtype, target: target, force: !!force, longer_prefixes: longerPrefixes })
     }).then(function(data) {
       entry.loading = false;
       entry.data = data;
@@ -983,6 +1223,9 @@ pub const UI_APP_JS: str = r"(function() {
       return;
     }
     var target = readTargetPayload(cur);
+    if (!target && cur.id === 'bgp_peers') {
+      target = 'all';
+    }
     var isEmpty = Array.isArray(target) ? target.length === 0 : !target;
     if (isEmpty) {
       errEl.textContent = 'Enter a query target first.';

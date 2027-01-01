@@ -1,0 +1,287 @@
+/// FRRouting (`vtysh` / `bgpd`) `json` BGP route, community, and AS-path parser (`namespace lg.parse`).
+///
+/// Supports both FRR single-prefix JSON (`{"prefix":"1.1.1.0/24","paths":[...]}`) and FRR table-level
+/// JSON (`{"vrfName":"default","routerId":"...","localAS":65000,"routes":{"1.1.1.0/24":[...]}}`),
+/// as well as empty `{}` or `"% Network not in table"` responses. Pure, zero FFI.
+namespace lg.parse
+
+priv fn split_ws_tokens(raw: str) -> Vec<str> {
+    let b: [u8] = raw
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < b.len() {
+        while i < b.len() && (b[i] == 0x20u8 || b[i] == 0x09u8 || b[i] == 0x2cu8) {
+            i += 1u64
+        }
+        let s: u64 = i
+        while i < b.len() && b[i] != 0x20u8 && b[i] != 0x09u8 && b[i] != 0x2cu8 {
+            i += 1u64
+        }
+        if i > s {
+            out.push(raw[s..i].clone())
+        }
+    }
+    out
+}
+
+priv fn normalize_ext_comm_token(tok: str) -> str {
+    let lower: str = std.text.ascii_lower_str(tok)
+    if lower.starts_with("rt:") {
+        return "rt:${tok[3u64..tok.len()]}"
+    }
+    if lower.starts_with("soo:") {
+        return "soo:${tok[4u64..tok.len()]}"
+    }
+    tok.clone()
+}
+
+priv fn extract_frr_comm_field(path_obj: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(cval) = path_obj.get_view(key) else { return out }
+    if cval.is_str() {
+        if cval.as_str() is .Some(s) {
+            let toks: Vec<str> = split_ws_tokens(s)
+            for i in 0..toks.len() { out.push(toks[i].clone()) }
+        }
+        return out
+    }
+    if cval.is_object() {
+        let lst: Vec<str> = extract_string_array(cval, "list")
+        if !lst.is_empty() {
+            return lst
+        }
+        let s: str = json_str_or(cval, "string", "")
+        if !s.is_empty() {
+            let toks: Vec<str> = split_ws_tokens(s)
+            for i in 0..toks.len() { out.push(toks[i].clone()) }
+        }
+    }
+    out
+}
+
+priv fn extract_frr_nexthop(path_obj: std.json.Value) -> str {
+    let .Some(nhs) = path_obj.get_view("nexthops") else {
+        return json_str_or(path_obj, "nexthop", "")
+    }
+    let n: u64 = nhs.len()
+    let first_ip: str = ""
+    for i in 0..n {
+        let .Some(nh) = nhs.at_view(i) else { continue }
+        let ip: str = json_str_or(nh, "ip", "")
+        if ip.is_empty() { continue }
+        if first_ip.is_empty() { first_ip = ip.clone() }
+        // Prefer global IPv6 next-hop or explicitly `used: true` next-hop over link-local fe80::.
+        let afi: str = json_str_or(nh, "afi", "")
+        let scope_s: str = json_str_or(nh, "scope", "")
+        let is_used: bool = json_opt_bool(nh, "used") ?? false
+        if is_used && scope_s != "link-local" && !ip.starts_with("fe80:") {
+            return ip
+        }
+        if afi == "ipv6" && scope_s == "global" {
+            return ip
+        }
+    }
+    first_ip
+}
+
+priv fn parse_frr_path(
+    prefix: str,
+    path_obj: std.json.Value,
+    local_asn: u32,
+    now_unix: i64,
+    community_filter: lg.core.CommunityFilterConfig,
+) -> lg.core.BgpRoute {
+    let as_path_raw: str = match path_obj.get_view("aspath") {
+        .Some(ap) => if ap.is_object() {
+            json_str_or(ap, "string", "")
+        } else {
+            ap.as_str() ?? ""
+        },
+        .None => json_str_or(path_obj, "path", ""),
+    }
+    let (as_path, as_set_origin, has_set_or_confed): (Vec<u32>, bool, bool) = parse_as_path_detail(as_path_raw)
+    let origin_as: Option<u32> = if as_set_origin {
+        .None
+    } else if !as_path.is_empty() {
+        .Some(as_path[as_path.len() - 1u64])
+    } else if local_asn > 0u32 {
+        .Some(local_asn)
+    } else {
+        .None
+    }
+
+    let active: bool = match path_obj.get_view("bestpath") {
+        .Some(bp) => if bp.is_bool() {
+            bp.as_bool() ?? false
+        } else if bp.is_object() {
+            json_opt_bool(bp, "overall") ?? false
+        } else {
+            false
+        },
+        .None => json_opt_bool(path_obj, "multipath") ?? false,
+    }
+    let reason_not_best: str = if active {
+        ""
+    } else {
+        match path_obj.get_view("bestpath") {
+            .Some(bp) if bp.is_object() => json_str_or(bp, "selectionReason", ""),
+            _ => "",
+        }
+    }
+    let valid: bool = json_opt_bool(path_obj, "valid") ?? true
+    let suppressed: bool = json_opt_bool(path_obj, "damped") ?? false
+    let origin_str: str = json_str_or(path_obj, "origin", "IGP")
+    let rov: lg.core.RovStatus = map_rpki_validity_str(json_str_or(path_obj, "rpkiValidationState", ""))
+
+    let peer_addr: str = match path_obj.get_view("peer") {
+        .Some(pe) if pe.is_object() => json_str_or(pe, "peerId", ""),
+        _ => json_str_or(path_obj, "peerId", ""),
+    }
+    let peer_rid: str = match path_obj.get_view("peer") {
+        .Some(pe) if pe.is_object() => json_str_or(pe, "routerId", ""),
+        _ => "",
+    }
+
+    let raw_comms: Vec<str> = extract_frr_comm_field(path_obj, "community")
+    let lg_comms: Vec<str> = extract_frr_comm_field(path_obj, "largeCommunity")
+    for i in 0..lg_comms.len() { raw_comms.push(lg_comms[i].clone()) }
+    let ext_raw: Vec<str> = extract_frr_comm_field(path_obj, "extendedCommunity")
+    let raw_ext_comms: Vec<str> = Vec.with_capacity(ext_raw.len())
+    for i in 0..ext_raw.len() {
+        raw_ext_comms.push(normalize_ext_comm_token(ext_raw[i]))
+    }
+
+    let age_secs: i64 = match path_obj.get_view("lastUpdate") {
+        .Some(lu) if lu.is_object() => {
+            let epoch: i64 = json_i64_or(lu, "epoch", 0i64)
+            if epoch > 0i64 && now_unix > epoch { now_unix - epoch } else { 0i64 }
+        },
+        _ => 0i64,
+    }
+
+    lg.core.BgpRoute {
+        prefix: prefix.clone(),
+        active,
+        valid,
+        suppressed,
+        next_hop: extract_frr_nexthop(path_obj),
+        as_path: as_path.clone(),
+        as_path_display: format_as_path_display(as_path, as_path_raw),
+        as_set_origin,
+        has_as_set_or_confed: has_set_or_confed,
+        origin_as,
+        origin: origin_str,
+        local_pref: json_u32_or(path_obj, "locPrf", 100u32),
+        med: json_u32_or(path_obj, "metric", 0u32),
+        weight: json_u32_or(path_obj, "weight", 0u32),
+        communities: filter_and_label_communities(raw_comms, community_filter),
+        ext_communities: filter_and_label_communities(raw_ext_comms, community_filter),
+        peer_addr,
+        peer_rid,
+        age_secs,
+        reason_not_best,
+        rov,
+        aspa: .Unverified,
+    }
+}
+
+/// Parses one or more FRRouting `show bgp ... json` responses into a unified [[lg.core.BgpTable]].
+pub fn parse_frr_bgp_json(
+    responses: [str],
+    now_unix: i64,
+    fallback_vrf: str,
+    community_filter: lg.core.CommunityFilterConfig,
+) -> lg.core.BgpTable fails { lg.core.Error } {
+    let merged: lg.core.BgpTable = lg.core.BgpTable {
+        vrf: if fallback_vrf.is_empty() { "default" } else { fallback_vrf.clone() },
+        router_id: "",
+        local_asn: 0u32,
+        source: "frr_cli",
+        total_paths: 0u64,
+        routes: [],
+        graph: lg.core.AsPathGraph {},
+    }
+
+    let parsed_docs: u64 = 0u64
+    let non_empty_inputs: u64 = 0u64
+    let last_parse_err: Option<lg.core.Error> = .None
+
+    for r in 0..responses.len() {
+        let trimmed: str = responses[r].trim()
+        if trimmed.is_empty() { continue }
+        if trimmed.contains("Network not in table") || trimmed.contains("No BGP network exists") {
+            parsed_docs += 1u64
+            continue
+        }
+        non_empty_inputs += 1u64
+        let json_slice: str = extract_json_object(trimmed)
+        let root: std.json.Value = match try std.json.Value.parse(json_slice) {
+            .Ok(v) => v,
+            .Err(_) => {
+                last_parse_err = .Some(.Parse { detail: "FRRouting BGP output was not valid JSON" })
+                continue
+            },
+        }
+        parsed_docs += 1u64
+
+        let vrf_name: str = json_str_or(root, "vrfName", "")
+        if !vrf_name.is_empty() { merged.vrf = vrf_name }
+        let rid: str = json_str_or(root, "routerId", "")
+        if !rid.is_empty() && merged.router_id.is_empty() { merged.router_id = rid }
+        let local_as: u32 = json_u32_or(root, "localAS", 0u32)
+        if local_as > 0u32 && merged.local_asn == 0u32 { merged.local_asn = local_as }
+
+        // Shape 1: Single-prefix response `{"prefix":"1.1.1.0/24","paths":[...]}`.
+        if root.get_view("paths") is .Some(paths_arr) {
+            let pfx_base: str = json_str_or(root, "prefix", "")
+            let pfx: str = if !pfx_base.is_empty() && !pfx_base.contains("/") {
+                let plen: u32 = json_u32_or(root, "prefixLen", 0u32)
+                if plen > 0u32 { "${pfx_base}/${plen}" } else { pfx_base }
+            } else {
+                pfx_base
+            }
+            let pcount: u64 = paths_arr.len()
+            for j in 0..pcount {
+                let .Some(path_obj) = paths_arr.at_view(j) else { continue }
+                let route: lg.core.BgpRoute = parse_frr_path(
+                    pfx,
+                    path_obj,
+                    merged.local_asn,
+                    now_unix,
+                    community_filter,
+                )
+                merged.routes.push(route)
+                merged.total_paths += 1u64
+            }
+        }
+
+        // Shape 2: Multi-prefix table response `{"routes":{"1.1.1.0/24":[...]}}`.
+        if root.get_view("routes") is .Some(routes_obj) {
+            let prefixes: Vec<str> = json_object_keys(routes_obj)
+            for pi in 0..prefixes.len() {
+                let pfx: str = prefixes[pi]
+                let .Some(paths_arr) = routes_obj.get_view(pfx) else { continue }
+                let pcount: u64 = paths_arr.len()
+                for j in 0..pcount {
+                    let .Some(path_obj) = paths_arr.at_view(j) else { continue }
+                    let route: lg.core.BgpRoute = parse_frr_path(
+                        pfx,
+                        path_obj,
+                        merged.local_asn,
+                        now_unix,
+                        community_filter,
+                    )
+                    merged.routes.push(route)
+                    merged.total_paths += 1u64
+                }
+            }
+        }
+    }
+
+    if non_empty_inputs > 0u64 && parsed_docs == 0u64 {
+        if last_parse_err is .Some(err) { fail err }
+    }
+
+    merged.graph = build_as_path_graph(merged)
+    merged
+}

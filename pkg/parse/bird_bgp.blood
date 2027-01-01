@@ -1,0 +1,300 @@
+/// BIRD 2.x (`birdc -r 'show route ... all'`) BGP output parser (`namespace lg.parse`).
+///
+/// Parses multi-path BIRD `show route ... all` output including primary (`*`) indicator, peer IP
+/// (`from <ip>`), `via <ip>`, `BGP.origin`, `BGP.as_path`, `BGP.next_hop`, `BGP.local_pref`,
+/// `BGP.med`, `BGP.community`, `BGP.large_community`, and `BGP.ext_community` tuples, with optional
+/// linear-time AS-path regex post-filtering and AS-path DAG generation. Pure, zero FFI.
+namespace lg.parse
+
+priv struct BirdPendingRoute {
+    prefix: str,
+    active: bool = false,
+    peer_addr: str = "",
+    next_hop: str = "",
+    as_path_raw: str = "",
+    origin: str = "IGP",
+    local_pref: u32 = 100u32,
+    med: u32 = 0u32,
+    raw_comms: Vec<str> = [],
+    raw_ext_comms: Vec<str> = [],
+}
+
+priv fn parse_bird_tuple_groups(raw: str) -> Vec<Vec<str>> {
+    let b: [u8] = raw
+    let groups: Vec<Vec<str>> = []
+    let i: u64 = 0u64
+    while i < b.len() {
+        while i < b.len() && b[i] != 0x28u8 { i += 1u64 }
+        if i >= b.len() { break }
+        let start: u64 = i + 1u64
+        i = start
+        while i < b.len() && b[i] != 0x29u8 { i += 1u64 }
+        if i <= b.len() && i > start {
+            let inner: str = raw[start..i].clone()
+            let raw_parts: Vec<str> = inner.split(",")
+            let cleaned: Vec<str> = Vec.with_capacity(raw_parts.len())
+            for k in 0..raw_parts.len() {
+                let t: str = raw_parts[k].trim()
+                if !t.is_empty() { cleaned.push(t) }
+            }
+            if !cleaned.is_empty() {
+                groups.push(cleaned)
+            }
+        }
+        i += 1u64
+    }
+    groups
+}
+
+priv fn extract_bird_header_peer(bracket_body: str) -> str {
+    let toks: Vec<str> = bracket_body.split(" ")
+    for i in 0..toks.len() {
+        if toks[i] == "from" && i + 1u64 < toks.len() {
+            let cand: str = toks[i + 1u64].trim()
+            if !cand.is_empty() { return cand }
+        }
+    }
+    ""
+}
+
+priv fn is_bird_route_type_word(w: str) -> bool {
+    w == "unicast" || w == "blackhole" || w == "unreachable" || w == "prohibit" || w == "multicast"
+}
+
+priv fn finalize_bird_route(
+    pending: BirdPendingRoute,
+    local_asn: u32,
+    community_filter: lg.core.CommunityFilterConfig,
+) -> lg.core.BgpRoute {
+    let (as_path, as_set_origin, has_set_or_confed): (Vec<u32>, bool, bool) = parse_as_path_detail(pending.as_path_raw)
+    let origin_as: Option<u32> = if as_set_origin {
+        .None
+    } else if !as_path.is_empty() {
+        .Some(as_path[as_path.len() - 1u64])
+    } else if local_asn > 0u32 {
+        .Some(local_asn)
+    } else {
+        .None
+    }
+    lg.core.BgpRoute {
+        prefix: pending.prefix.clone(),
+        active: pending.active,
+        valid: true,
+        suppressed: false,
+        next_hop: pending.next_hop.clone(),
+        as_path: as_path.clone(),
+        as_path_display: format_as_path_display(as_path, pending.as_path_raw),
+        as_set_origin,
+        has_as_set_or_confed: has_set_or_confed,
+        origin_as,
+        origin: pending.origin.clone(),
+        local_pref: pending.local_pref,
+        med: pending.med,
+        weight: 0u32,
+        communities: filter_and_label_communities(pending.raw_comms, community_filter),
+        ext_communities: filter_and_label_communities(pending.raw_ext_comms, community_filter),
+        peer_addr: pending.peer_addr.clone(),
+        peer_rid: "",
+        age_secs: 0i64,
+        reason_not_best: "",
+        rov: .Unverified,
+        aspa: .Unverified,
+    }
+}
+
+/// Parses BIRD 2.x `birdc -r 'show route ... all'` output into a [[lg.core.BgpTable]].
+/// When `aspath_filter` is `.Some(expr)`, routes are verified against `aspath_to_linear_regex(expr)`.
+pub fn parse_bird_bgp(
+    responses: [str],
+    fallback_vrf: str,
+    local_asn_hint: u32,
+    aspath_filter: Option<str>,
+    community_filter: lg.core.CommunityFilterConfig,
+) -> lg.core.BgpTable fails { lg.core.Error } {
+    let aspath_matcher: Option<regex.Matcher> = match aspath_filter {
+        .Some(expr) => {
+            let pat: str = lg.core.aspath_to_linear_regex(expr)
+            let m: regex.Matcher = regex.Matcher.compile(pat, regex.CompileOptions {}) catch {
+                _ => fail .Parse { detail: "invalid AS-path filter regex" }
+            }
+            .Some(m)
+        },
+        .None => .None,
+    }
+
+    let table: lg.core.BgpTable = lg.core.BgpTable {
+        vrf: if fallback_vrf.is_empty() { "default" } else { fallback_vrf.clone() },
+        router_id: "",
+        local_asn: local_asn_hint,
+        source: "bird_cli",
+        total_paths: 0u64,
+        routes: [],
+        graph: lg.core.AsPathGraph {},
+    }
+
+    let current_prefix: str = ""
+    let current: Option<BirdPendingRoute> = .None
+
+    for r in 0..responses.len() {
+        let lines: Vec<str> = responses[r].lines()
+        for li in 0..lines.len() {
+            let raw_line: str = lines[li]
+            let trimmed: str = raw_line.trim()
+            if trimmed.is_empty() { continue }
+            if trimmed.starts_with("BIRD ") && trimmed.contains("ready") { continue }
+            if trimmed == "Network not found" || trimmed.starts_with("No routes") { continue }
+            if trimmed.starts_with("Table ") && trimmed.ends_with(":") {
+                let tname: str = trimmed[6u64..trimmed.len() - 1u64].trim()
+                if !tname.is_empty() && tname != "master4" && tname != "master6" {
+                    table.vrf = tname
+                }
+                continue
+            }
+
+            let lb: [u8] = raw_line
+            let is_indented: bool = lb[0] == 0x20u8 || lb[0] == 0x09u8
+
+            // Detect route header line: either `<prefix>  unicast [proto ...]` at col 0
+            // or `          unicast [proto ...]` indented for an additional path of `current_prefix`.
+            let header_info: Option<(str, str)> = if !is_indented && trimmed.contains("[") {
+                let sp: Option<u64> = for k in 0..trimmed.len() {
+                    let ch: u8 = trimmed.byte(k)
+                    if ch == 0x20u8 || ch == 0x09u8 { break .Some(k) }
+                } else {
+                    .None
+                }
+                if sp is .Some(pos) {
+                    let pfx_cand: str = trimmed[0u64..pos].trim()
+                    let rest: str = trimmed[pos..trimmed.len()].trim()
+                    if pfx_cand.contains("/") || (try std.sys.IpAddr.parse(pfx_cand)).is_ok() {
+                        .Some((pfx_cand, rest))
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+            } else if is_indented && trimmed.contains("[") {
+                let first_sp: Option<u64> = for k in 0..trimmed.len() {
+                    let ch: u8 = trimmed.byte(k)
+                    if ch == 0x20u8 || ch == 0x09u8 { break .Some(k) }
+                } else {
+                    .None
+                }
+                match first_sp {
+                    .Some(pos) => {
+                        let word: str = trimmed[0u64..pos]
+                        if is_bird_route_type_word(word) && !current_prefix.is_empty() {
+                            .Some((current_prefix.clone(), trimmed.clone()))
+                        } else {
+                            .None
+                        }
+                    },
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+
+            if header_info is .Some((pfx, rest)) {
+                if std.mem.replace<Option<BirdPendingRoute>>(mut current, .None) is .Some(prev) {
+                    let built: lg.core.BgpRoute = finalize_bird_route(prev, table.local_asn, community_filter)
+                    let keep: bool = match aspath_matcher {
+                        .Some(m) => m.is_match_bytes_at(built.as_path_display, 0u64),
+                        .None => true,
+                    }
+                    if keep {
+                        table.routes.push(built)
+                        table.total_paths += 1u64
+                    }
+                }
+                current_prefix = pfx.clone()
+                let peer_addr: str = ""
+                let active: bool = false
+                if (try rest.find("[")) is .Ok(b_open) {
+                    let after_open: str = rest[b_open + 1u64..rest.len()].clone()
+                    if (try after_open.find("]")) is .Ok(b_close) {
+                        peer_addr = extract_bird_header_peer(after_open[0u64..b_close])
+                        let after_bracket: str = after_open[b_close + 1u64..after_open.len()].trim()
+                        if after_bracket.starts_with("*") {
+                            active = true
+                        }
+                    }
+                }
+                current = .Some(BirdPendingRoute {
+                    prefix: pfx,
+                    active,
+                    peer_addr,
+                })
+                continue
+            }
+
+            // Indented BGP attribute lines for `current`.
+            if std.mem.replace<Option<BirdPendingRoute>>(mut current, .None) is .Some(cur_route) {
+                let mut_cur: BirdPendingRoute = cur_route
+                if trimmed.starts_with("via ") {
+                    let rest_via: str = trimmed[4u64..trimmed.len()].trim()
+                    let toks: Vec<str> = rest_via.split(" ")
+                    if !toks.is_empty() && mut_cur.next_hop.is_empty() {
+                        mut_cur.next_hop = toks[0].clone()
+                    }
+                } else if trimmed.starts_with("BGP.origin:") {
+                    mut_cur.origin = trimmed[11u64..trimmed.len()].trim()
+                } else if trimmed.starts_with("BGP.as_path:") {
+                    mut_cur.as_path_raw = trimmed[12u64..trimmed.len()].trim()
+                } else if trimmed.starts_with("BGP.next_hop:") {
+                    let nh_raw: str = trimmed[13u64..trimmed.len()].trim()
+                    let toks: Vec<str> = nh_raw.split(" ")
+                    if !toks.is_empty() && !toks[0].is_empty() {
+                        mut_cur.next_hop = toks[0].clone()
+                    }
+                } else if trimmed.starts_with("BGP.local_pref:") {
+                    let v: str = trimmed[15u64..trimmed.len()].trim()
+                    if parse_asn_str(v) is .Some(n) { mut_cur.local_pref = n }
+                } else if trimmed.starts_with("BGP.med:") {
+                    let v: str = trimmed[8u64..trimmed.len()].trim()
+                    if parse_asn_str(v) is .Some(n) { mut_cur.med = n }
+                } else if trimmed.starts_with("BGP.community:") {
+                    let groups: Vec<Vec<str>> = parse_bird_tuple_groups(trimmed[14u64..trimmed.len()])
+                    for g in 0..groups.len() {
+                        if groups[g].len() == 2u64 {
+                            mut_cur.raw_comms.push("${groups[g][0]}:${groups[g][1]}")
+                        }
+                    }
+                } else if trimmed.starts_with("BGP.large_community:") {
+                    let groups: Vec<Vec<str>> = parse_bird_tuple_groups(trimmed[20u64..trimmed.len()])
+                    for g in 0..groups.len() {
+                        if groups[g].len() == 3u64 {
+                            mut_cur.raw_comms.push("${groups[g][0]}:${groups[g][1]}:${groups[g][2]}")
+                        }
+                    }
+                } else if trimmed.starts_with("BGP.ext_community:") {
+                    let groups: Vec<Vec<str>> = parse_bird_tuple_groups(trimmed[18u64..trimmed.len()])
+                    for g in 0..groups.len() {
+                        if groups[g].len() == 3u64 {
+                            let kind_lc: str = std.text.ascii_lower_str(groups[g][0])
+                            let pfx_tag: str = if kind_lc == "ro" || kind_lc == "soo" { "soo" } else { "rt" }
+                            mut_cur.raw_ext_comms.push("${pfx_tag}:${groups[g][1]}:${groups[g][2]}")
+                        }
+                    }
+                }
+                current = .Some(mut_cur)
+            }
+        }
+    }
+
+    if current is .Some(last_pending) {
+        let built: lg.core.BgpRoute = finalize_bird_route(last_pending, table.local_asn, community_filter)
+        let keep: bool = match aspath_matcher {
+            .Some(m) => m.is_match_bytes_at(built.as_path_display, 0u64),
+            .None => true,
+        }
+        if keep {
+            table.routes.push(built)
+            table.total_paths += 1u64
+        }
+    }
+
+    table.graph = build_as_path_graph(table)
+    table
+}

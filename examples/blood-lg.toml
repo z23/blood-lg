@@ -6,10 +6,14 @@
 #
 # Test live router connectivity before going public:
 #   blood-lg test --config /etc/blood-lg/blood-lg.toml syd-edge01-inet --target 1.1.1.1
+#
+# Hot-reload configuration (devices, directives, communities, rate limits, auth) without dropping
+# active BMP/BGP RIBs or RPKI-RTR state:
+#   kill -HUP $(pidof blood-lg)
 
 [site]
 title = "AS65000 Looking Glass"
-description = "Live BGP routing tables, RPKI ROV & ASPA validation, ping, and traceroute."
+description = "Live multi-vendor BGP routing tables, RPKI ROV & ASPA validation, ping, and live-streaming traceroute."
 org_name = "AS65000 Network Operations"
 primary_asn = 65000
 accent_color = "#e11d48"
@@ -30,14 +34,17 @@ workers = 8
 request_timeout_secs = 20
 max_body_bytes = 16384
 # Only trust forwarded client-IP headers from your own reverse proxy CIDR(s).
-# Note: forwarding headers are honored only when `bind` is loopback (`127.0.0.0/8` or `::1`).
+# By default, forwarding headers are honored ONLY on loopback binds (`127.0.0.0/8` or `::1`).
+# Set `trust_forwarded_headers = true` ONLY when binding `0.0.0.0` inside an isolated container/K8s pod
+# behind a trusted ingress proxy that strips/overwrites untrusted `X-Forwarded-For` hops.
 trusted_proxies = ["127.0.0.1/32", "::1/128"]
+trust_forwarded_headers = false
 client_ip_header = "x-forwarded-for"
-# Optional cross-origin allowlist (empty disables CORS headers).
 cors_origins = []
 metrics_enabled = true
 metrics_path = "/metrics"
-# Persistent SQLite WAL store for query cache, share snapshots, and anonymized query audit log.
+# Optional constant-time Bearer token protecting `/metrics` (`Authorization: Bearer <token>`):
+# metrics_token = "${BLOOD_LG_METRICS_TOKEN}"
 db_path = "/var/lib/blood-lg/blood-lg.db"
 
 [cache]
@@ -61,33 +68,50 @@ max_entries = 10000
 max_size_bytes = 262144
 
 [bmp]
-# Built-in BMP v3 collector (RFC 7854) serving sub-millisecond BGP queries from RAM.
-# Configure your Arista EOS routers with:
-#   router bgp 65000
-#      monitoring station blood-lg 10.0.0.50 port 11019
+# Built-in BMP v3 collector (RFC 7854) serving sub-millisecond BGP routes & peer tables from RAM.
 enabled = true
 bind = "0.0.0.0:11019"
 max_routes_per_router = 250000
 
+[bgp]
+# Optional receive-only BGP-4 speaker collector (`[[bgp.peer]]` outbound + `listen` passive inbound)
+# for route servers or platforms without BMP v3 (e.g. BIRD 2, IXP RS feeds). Never advertises routes.
+enabled = false
+# listen = "0.0.0.0:1179"
+
+# [[bgp.peer]]
+# id = "ixp-rs1"
+# router_id = "198.51.100.53"
+# address = "198.51.100.53"
+# port = 179
+# peer_asn = 65100
+# local_asn = 65000
+# local_bgp_id = "203.0.113.1"
+# passive = false
+# add_path_rx = true
+
 [rpki]
-# Built-in RPKI-to-Router (RFC 6810 / RFC 8210 v2 + v1 fallback) for ROV and ASPA overlays.
-# Point at Routinator, StayRTR, or OctoRPKI.
+# Built-in RPKI-to-Router (RFC 6810 / RFC 8210 v2 + v1 fallback) with incremental `SerialQuery`
+# delta sync and `EndOfData` `expire_interval` enforcement for ROV and ASPA overlays.
 enabled = true
 rtr_server = "127.0.0.1:3323"
 refresh_secs = 300
 aspa_enabled = true
-# Optional upstream transit provider ASNs for `site.primary_asn` (selects ASPA downstream vs upstream verification).
 provider_asns = [174, 3356]
 aspa_default_role = "auto"
 
 [enrichment]
 dns_enabled = true
 ptr_enabled = true
+asn_cymru_enabled = true
+whois_enabled = true
+# dns_server = "1.1.1.1:53"
+# whois_server = "whois.iana.org"
+# rdap_base_url = "https://rdap.arin.net/registry"
 timeout_ms = 2000
 max_concurrent = 4
 
 [communities]
-# Filter internal/sensitive communities before displaying results (`deny` or `permit`).
 mode = "deny"
 patterns = ["^(?i)(rt|target):65000:9999$"]
 
@@ -113,65 +137,66 @@ color = "rose"
 
 # ---------------------------------------------------------------------------
 # Vantage Points (`[[device]]`)
+# Supported `platform` values:
+#   "arista_eos" (SSH or `transport = "arista_eapi"`), "juniper_junos", "frr",
+#   "bird", "cisco_iosxr", "cisco_nxos", "bmp_only"
 # ---------------------------------------------------------------------------
 
-# 1. Arista EOS Global Table — hybrid BMP RIB (instant BGP) + SSH CLI (ping/traceroute/fallback)
+# 1. Arista EOS Global Table — hybrid BMP RIB (instant BGP) + pooled SSH CLI (live SSE ping/traceroute)
 [[device]]
 id = "syd-edge01"
 name = "Sydney Edge 01"
 group = "Australia"
-description = "Arista 7280R3 — Global Table (BMP v3 + SSH)"
+description = "Arista 7280R3 — Global Table (BMP v3 + Pooled SSH)"
 platform = "arista_eos"
+transport = "ssh"
 address = "198.51.100.11"
 port = 22
 source4 = "203.0.113.11"
 source6 = "2001:db8:11::1"
 structured_output = true
 bmp_router_id = "198.51.100.11"
-bgp_source = "auto"                  # "auto" (BMP if synced, else CLI), "bmp", or "cli"
-host_key_policy = "strict"           # "strict" (recommended), "accept_new", or "ignore"
-known_hosts_file = "/etc/blood-lg/known_hosts"
+bgp_source = "auto"                  # "auto" (BMP if synced, else CLI/eAPI), "bmp", or "cli"
+host_key_policy = "accept_new"       # Production recommendation: "strict" + `known_hosts_file`
+# known_hosts_file = "/etc/blood-lg/known_hosts"
+ssh_pool_max_idle = 2                # Persistent warm PTY sessions per router (`0` disables pooling)
+ssh_pool_ttl_secs = 300
 timeout_secs = 20
 max_concurrent_queries = 4
-directives = ["bgp_route", "bgp_community", "bgp_aspath", "ping", "traceroute", "bgp_summary"]
+directives = ["bgp_route", "bgp_community", "bgp_aspath", "bgp_peers", "ping", "traceroute", "bgp_summary"]
 
 [device.credential]
 username = "lg-ro"
-identity_file = "/etc/blood-lg/id_ed25519"
-# password = "${EOS_PASSWORD}"       # Optional if using password auth
-# enable_secret = "${EOS_ENABLE}"    # Optional if your EOS account needs `enable`
+# identity_file = "/etc/blood-lg/id_ed25519"
+# password = "${EOS_PASSWORD}"
+# enable_secret = "${EOS_ENABLE}"
 
-# 2. Arista EOS VRF vantage point (same physical switch, scoped to VRF INET via bastion jump)
+# 2. Arista EOS VRF vantage point over stateless HTTPS JSON-RPC eAPI (`transport = "arista_eapi"`)
 [[device]]
 id = "syd-edge01-inet"
 name = "Sydney Edge 01 (VRF INET)"
 group = "Australia"
-description = "Arista 7280R3 — VRF INET (EOS JSON + VRF)"
+description = "Arista 7280R3 — VRF INET (HTTPS JSON-RPC eAPI)"
 platform = "arista_eos"
+transport = "arista_eapi"
 address = "198.51.100.11"
-port = 22
+port = 443
+# eapi_url = "https://198.51.100.11/command-api"
 vrf = "INET"
 source4 = "203.0.113.12"
 source6 = "2001:db8:12::1"
-source_in_vrf = true                 # Renders `ping vrf INET <dst> source <src>` cleanly on EOS
+source_in_vrf = true
 structured_output = true
 bgp_source = "cli"
-host_key_policy = "strict"
-known_hosts_file = "/etc/blood-lg/known_hosts"
 timeout_secs = 20
 max_concurrent_queries = 4
-directives = ["bgp_route", "bgp_community", "bgp_aspath", "ping", "traceroute", "bgp_summary"]
+directives = ["bgp_route", "bgp_community", "bgp_aspath", "bgp_peers", "ping", "traceroute", "bgp_summary"]
 
 [device.credential]
-username = "lg-ro"
-identity_file = "/etc/blood-lg/id_ed25519"
+username = "lg-eapi"
+# password = "${EOS_EAPI_PASSWORD}"
 
-[device.proxy]
-address = "bastion.example.net"
-port = 22
-username = "lg-jump"
-
-# 3. Pure BMP v3 vantage point (zero SSH credentials, instant BGP lookups)
+# 3. Pure BMP v3 vantage point (zero router credentials, instant BGP routes & peer summaries)
 [[device]]
 id = "mel-core01"
 name = "Melbourne Core 01"
@@ -182,14 +207,39 @@ address = "198.51.100.21"
 bmp_router_id = "198.51.100.21"
 bgp_source = "bmp"
 
+# 4. Juniper Junos MX Edge (`| display json` structured BGP + routing-instance VRF support)
+[[device]]
+id = "tyo-mx01"
+name = "Tokyo Core MX01"
+group = "Japan"
+description = "Juniper MX204 — Global Table (Junos JSON)"
+platform = "juniper_junos"
+address = "198.51.100.31"
+port = 22
+source4 = "203.0.113.31"
+structured_output = true
+host_key_policy = "accept_new"
+ssh_pool_max_idle = 2
+ssh_pool_ttl_secs = 300
+
+[device.credential]
+username = "lg-ro"
+
+# 5. FRRouting / BIRD 2 / Cisco IOS-XR / Cisco NX-OS examples (uncomment to enable):
+# [[device]]
+# id = "sin-frr01"
+# name = "Singapore FRR Route Server"
+# platform = "frr"                   # or "bird", "cisco_iosxr", "cisco_nxos"
+# address = "198.51.100.41"
+
 # ---------------------------------------------------------------------------
 # Custom Directives (`[[directive]]`) — server-validated Select / Text queries
 # ---------------------------------------------------------------------------
 
 [[directive]]
 id = "bgp_summary"
-name = "BGP Peer Table"
-description = "View BGP neighbor summary by address family"
+name = "BGP Family Summary"
+description = "View raw BGP family summary by address family"
 field = "select"
 retain = true
 

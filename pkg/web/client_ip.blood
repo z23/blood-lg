@@ -131,6 +131,42 @@ pub fn resolve_client_ip(
     peer_canon
 }
 
+/// Extracts the rightmost untrusted client IP from `X-Forwarded-For` (or `header_name`) when
+/// an operator explicitly opts into `server.trust_forwarded_headers = true` behind a container /
+/// Kubernetes ingress proxy. Returns `"direct"` if the header is absent or malformed.
+pub fn resolve_forwarded_header_ip(
+    req: http.Request,
+    trusted_proxies: [str],
+    header_name: str,
+) -> str {
+    if trusted_proxies.is_empty() {
+        return "direct"
+    }
+    let hdr_key: str = if header_name.is_empty() { "x-forwarded-for" } else { header_name }
+    if !std.text.eq_ignore_ascii_case(hdr_key, "x-forwarded-for") {
+        if req.header(hdr_key) is .Some(val) {
+            if unwrap_ip(val) is .Some(client) {
+                return std.text.show(client)
+            }
+        }
+        return "direct"
+    }
+    if req.header("X-Forwarded-For") is .Some(xff) {
+        let entries: Vec<str> = split_commas(xff)
+        let idx: u64 = entries.len()
+        while idx > 0u64 {
+            idx -= 1u64
+            let .Some(addr) = unwrap_ip(entries[idx]) else {
+                return "direct"
+            }
+            if !ip_in_trusted_list(addr, trusted_proxies) {
+                return std.text.show(addr)
+            }
+        }
+    }
+    "direct"
+}
+
 /// Normalizes a client IP into its rate-limit quota bucket:
 /// - IPv4 (and IPv4-mapped IPv6): per `/32` address
 /// - IPv6: per `/64` prefix so one host cannot evade limits by rotating interface IDs
@@ -167,29 +203,36 @@ priv struct WindowCounter {
 }
 
 priv struct RateLimitState {
+    priv config: lg.core.RateLimitConfig,
     priv global: WindowCounter,
     priv clients: Map<str, WindowCounter>,
 }
 
 /// Thread-safe per-client (IPv4 /32, IPv6 /64) and global fixed-window rate limiter.
 pub struct RateLimiter {
-    priv config: lg.core.RateLimitConfig,
     priv state: std.sync.Mutex<RateLimitState>,
 }
 
 pub fn RateLimiter.new(config: lg.core.RateLimitConfig) -> RateLimiter {
     RateLimiter {
-        config,
         state: std.sync.Mutex.new(RateLimitState {
+            config,
             global: WindowCounter {},
             clients: Map.new(),
         }),
     }
 }
 
+/// Atomically updates rate-limit settings on `SIGHUP` reload while preserving active counters.
+pub fn RateLimiter.update_config(limiter: RateLimiter, config: lg.core.RateLimitConfig) {
+    let _ = std.sync.Mutex.with<RateLimitState, ()>(limiter.state, |mut st: RateLimitState| -> () {
+        st.config = config
+    })
+}
+
 /// Releases the rate limiter's mutex.
 pub fn RateLimiter.close(move limiter: RateLimiter) {
-    let RateLimiter { state, .. } = move limiter
+    let RateLimiter { state } = move limiter
     let _ = std.sync.Mutex.into_inner<RateLimitState>(move state)
 }
 
@@ -204,16 +247,15 @@ pub fn RateLimiter.check_and_take(
     client_hash: str,
     now_unix: i64,
 ) fails { lg.core.Error } {
-    if !limiter.config.enabled {
-        return
-    }
-    let win: i64 = limiter.config.window_secs.to_i64()
-    let c_lim: u64 = limiter.config.client_limit
-    let g_lim: u64 = limiter.config.global_limit
-
     let retry_opt: Option<u64> = std.sync.Mutex.with<RateLimitState, Option<u64>>(
         limiter.state,
         |mut st: RateLimitState| -> Option<u64> {
+            if !st.config.enabled {
+                return .None
+            }
+            let win: i64 = st.config.window_secs.to_i64()
+            let c_lim: u64 = st.config.client_limit
+            let g_lim: u64 = st.config.global_limit
             // Reset global window if expired.
             if st.global.window_start == 0i64 || now_unix - st.global.window_start >= win {
                 st.global = WindowCounter { count: 0u64, window_start: now_unix }

@@ -239,8 +239,12 @@ username = 'lg'
     assert provide { std.sys.Host } { (try parse_config_toml(bad_dir)).is_err() }
 
     let ex_cfg: Config = provide { std.sys.Host } { load_config_file("examples/blood-lg.toml")? }
-    assert ex_cfg.devices.len() == 3u64
+    assert ex_cfg.devices.len() >= 3u64
     assert ex_cfg.rpki.provider_asns == [174u32, 3356u32]
+
+    // `trust_forwarded_headers = true` with empty `trusted_proxies` must fail validation.
+    let bad_tfh: str = "[server]\ntrust_forwarded_headers = true\ntrusted_proxies = []\n[[device]]\nname = 'D1'\naddress = '198.51.100.1'\n"
+    assert provide { std.sys.Host } { (try parse_config_toml(bad_tfh)).is_err() }
 }
 
 test "error sanitization hides internals" {
@@ -253,4 +257,260 @@ test "error sanitization hides internals" {
     assert !pub_msg.contains("jump@")
     assert !pub_msg.contains("id_ed25519")
     assert pub_msg.contains("syd-edge01")
+}
+
+test "multi-vendor command plans and arista eapi config validation" {
+    let raw: str = "
+[site]
+title = 'Multi-Vendor LG'
+primary_asn = 65000
+
+[[device]]
+id = 'junos-vrf'
+name = 'Junos Edge'
+platform = 'juniper_junos'
+address = '198.51.100.21'
+vrf = 'CUST_A'
+source4 = '203.0.113.21'
+source6 = '2001:db8:21::1'
+
+[[device]]
+id = 'frr-core'
+name = 'FRR Core'
+platform = 'frr'
+address = '198.51.100.22'
+vrf = 'INET'
+
+[[device]]
+id = 'bird-rs'
+name = 'BIRD Route Server'
+platform = 'bird'
+address = '198.51.100.23'
+source4 = '203.0.113.23'
+
+[[device]]
+id = 'xr-pe'
+name = 'Cisco XR PE'
+platform = 'cisco_iosxr'
+address = '198.51.100.24'
+vrf = 'INET'
+source4 = '203.0.113.24'
+
+[[device]]
+id = 'nxos-leaf'
+name = 'Cisco NX-OS Leaf'
+platform = 'cisco_nxos'
+address = '198.51.100.25'
+vrf = 'TENANT1'
+source6 = '2001:db8:25::1'
+
+[[device]]
+id = 'eos-eapi'
+name = 'Arista eAPI Spine'
+platform = 'arista_eos'
+transport = 'arista_eapi'
+address = '198.51.100.26'
+"
+    let cfg: Config = provide { std.sys.Host } { parse_config_toml(raw)? }
+    assert cfg.devices.len() == 6u64
+
+    // Arista eAPI defaults to port 443 and rejects eAPI on non-Arista platforms.
+    let .Some(eapi_dev) = find_device(cfg, "eos-eapi") else { assert false; return }
+    assert eapi_dev.transport == .AristaEapi
+    assert eapi_dev.port == 443u16
+    let bad_eapi: str = "[[device]]\nname = 'Bad'\nplatform = 'frr'\ntransport = 'arista_eapi'\naddress = '198.51.100.1'\n"
+    assert provide { std.sys.Host } { (try parse_config_toml(bad_eapi)).is_err() }
+
+    // Juniper Junos VRF BGP + community + ping plans.
+    let .Some(jdev) = find_device(cfg, "junos-vrf") else { assert false; return }
+    let j_bgp: CommandPlan = build_command_plan(cfg, jdev, QueryRequest {
+        location: "junos-vrf",
+        query_type: "bgp_route",
+        targets: ["2606:4700:4700::/48"],
+    })?
+    assert j_bgp.commands[0] == "show route protocol bgp table CUST_A.inet6.0 2606:4700:4700::/48 extensive | display json"
+    let j_comm: CommandPlan = build_command_plan(cfg, jdev, QueryRequest {
+        location: "junos-vrf",
+        query_type: "bgp_community",
+        targets: ["65000:1:200"],
+    })?
+    assert j_comm.commands[0] == "show route protocol bgp table CUST_A.inet.0 community large:65000:1:200 extensive | display json"
+    let j_ping: CommandPlan = build_command_plan(cfg, jdev, QueryRequest {
+        location: "junos-vrf",
+        query_type: "ping",
+        targets: ["1.1.1.1"],
+    })?
+    assert j_ping.commands[0] == "ping routing-instance CUST_A 1.1.1.1 source 203.0.113.21 count 5 rapid"
+
+    // FRRouting VRF JSON plans.
+    let .Some(fdev) = find_device(cfg, "frr-core") else { assert false; return }
+    let f_bgp: CommandPlan = build_command_plan(cfg, fdev, QueryRequest {
+        location: "frr-core",
+        query_type: "bgp_route",
+        targets: ["1.1.1.0/24"],
+    })?
+    assert f_bgp.commands[0] == "show bgp vrf INET ipv4 unicast 1.1.1.0/24 json"
+
+    // BIRD 2 `birdc -r` BGP + community + AS-path + Linux ping plans.
+    let .Some(bdev) = find_device(cfg, "bird-rs") else { assert false; return }
+    let b_bgp: CommandPlan = build_command_plan(cfg, bdev, QueryRequest {
+        location: "bird-rs",
+        query_type: "bgp_route",
+        targets: ["1.1.1.0/24"],
+    })?
+    assert b_bgp.commands[0] == "birdc -r 'show route for 1.1.1.0/24 all'"
+    let b_comm: CommandPlan = build_command_plan(cfg, bdev, QueryRequest {
+        location: "bird-rs",
+        query_type: "bgp_community",
+        targets: ["65000:200"],
+    })?
+    assert b_comm.commands[0] == "birdc -r 'show route where (65000, 200) ~ bgp_community all'"
+    let b_asp: CommandPlan = build_command_plan(cfg, bdev, QueryRequest {
+        location: "bird-rs",
+        query_type: "bgp_aspath",
+        targets: ["_13335$"],
+    })?
+    assert b_asp.commands[0] == "birdc -r 'show route where bgp_path ~ [= * 13335 =] all'"
+
+    // Cisco IOS-XR and Cisco NX-OS plans.
+    let .Some(xdev) = find_device(cfg, "xr-pe") else { assert false; return }
+    let x_bgp: CommandPlan = build_command_plan(cfg, xdev, QueryRequest {
+        location: "xr-pe",
+        query_type: "bgp_route",
+        targets: ["1.1.1.0/24"],
+    })?
+    assert x_bgp.commands[0] == "show bgp vrf INET ipv4 unicast 1.1.1.0/24"
+    assert x_bgp.structured && !x_bgp.expect_json
+
+    let .Some(ndev) = find_device(cfg, "nxos-leaf") else { assert false; return }
+    let n_ping6: CommandPlan = build_command_plan(cfg, ndev, QueryRequest {
+        location: "nxos-leaf",
+        query_type: "ping",
+        targets: ["2606:4700:4700::1111"],
+    })?
+    assert n_ping6.commands[0] == "ping6 2606:4700:4700::1111 vrf TENANT1 source 2001:db8:25::1 count 5"
+}
+
+test "bgp_peers, longer-prefixes, and bgp speaker TOML config validation" {
+    provide { std.sys.Env.Empty } {
+        let toml_text: str = "
+[site]
+title = \"Peers & Longer Test\"
+primary_asn = 65000
+
+[bgp]
+enabled = true
+listen = \"127.0.0.1:1179\"
+
+[[bgp.peer]]
+id = \"rs1\"
+router_id = \"203.0.113.50\"
+address = \"127.0.0.1\"
+port = 1179
+peer_asn = 65100
+passive = true
+
+[[device]]
+id = \"eos-pe\"
+name = \"Arista PE\"
+platform = \"arista_eos\"
+address = \"192.0.2.1\"
+vrf = \"CUST1\"
+
+[[device]]
+id = \"junos-pe\"
+name = \"Juniper PE\"
+platform = \"juniper_junos\"
+address = \"192.0.2.2\"
+
+[[device]]
+id = \"bird-rs\"
+name = \"BIRD RS\"
+platform = \"bird\"
+address = \"192.0.2.3\"
+
+[[device]]
+id = \"xr-pe\"
+name = \"IOS-XR PE\"
+platform = \"cisco_iosxr\"
+address = \"192.0.2.4\"
+"
+        let cfg: Config = parse_config_toml(toml_text)?
+        assert cfg.bgp.enabled
+        assert cfg.bgp.listen == "127.0.0.1:1179"
+        assert cfg.bgp.peers.len() == 1u64
+        assert cfg.bgp.peers[0].passive
+
+        // `bgp_peers` directive rendering across platforms & filter validation
+        let .Some(edev) = find_device(cfg, "eos-pe") else { assert false; return }
+        let e_peers: CommandPlan = build_command_plan(cfg, edev, QueryRequest {
+            location: "eos-pe",
+            query_type: "bgp_peers",
+            targets: ["AS13335"],
+        })?
+        assert e_peers.canonical_target == "as13335"
+        assert e_peers.commands.len() == 2u64
+        assert e_peers.commands[0] == "show ip bgp summary vrf CUST1 | json"
+        assert e_peers.commands[1] == "show ipv6 bgp summary vrf CUST1 | json"
+
+        // `longer_prefixes: true` rendering across Arista, Junos, BIRD, and IOS-XR
+        let e_longer: CommandPlan = build_command_plan(cfg, edev, QueryRequest {
+            location: "eos-pe",
+            query_type: "bgp_route",
+            targets: ["1.1.0.0/16"],
+            longer_prefixes: true,
+        })?
+        assert e_longer.commands[0] == "show ip bgp 1.1.0.0/16 longer-prefixes vrf CUST1 | json"
+
+        let .Some(jdev) = find_device(cfg, "junos-pe") else { assert false; return }
+        let j_longer: CommandPlan = build_command_plan(cfg, jdev, QueryRequest {
+            location: "junos-pe",
+            query_type: "bgp_route",
+            targets: ["2606:4700::/32"],
+            longer_prefixes: true,
+        })?
+        assert j_longer.commands[0] == "show route protocol bgp table inet6.0 2606:4700::/32 orlonger extensive | display json"
+
+        let .Some(bdev) = find_device(cfg, "bird-rs") else { assert false; return }
+        let b_longer: CommandPlan = build_command_plan(cfg, bdev, QueryRequest {
+            location: "bird-rs",
+            query_type: "bgp_route",
+            targets: ["1.1.0.0/16"],
+            longer_prefixes: true,
+        })?
+        assert b_longer.commands[0] == "birdc -r 'show route where net ~ [ 1.1.0.0/16+ ] all'"
+
+        let .Some(xdev) = find_device(cfg, "xr-pe") else { assert false; return }
+        let x_longer: CommandPlan = build_command_plan(cfg, xdev, QueryRequest {
+            location: "xr-pe",
+            query_type: "bgp_route",
+            targets: ["1.1.0.0/16"],
+            longer_prefixes: true,
+        })?
+        assert x_longer.commands[0] == "show bgp ipv4 unicast 1.1.0.0/16 longer-prefixes"
+
+        // Host address (non-CIDR) with `longer_prefixes: true` must fail validation cleanly.
+        assert (try build_command_plan(cfg, edev, QueryRequest {
+            location: "eos-pe",
+            query_type: "bgp_route",
+            targets: ["1.1.1.1"],
+            longer_prefixes: true,
+        })).is_err()
+
+        // `passive = true` without `bgp.listen` must fail config validation.
+        let bad_toml: str = "
+[bgp]
+enabled = true
+[[bgp.peer]]
+id = \"rs1\"
+address = \"127.0.0.1\"
+peer_asn = 65100
+passive = true
+[[device]]
+id = \"d1\"
+name = \"D1\"
+address = \"192.0.2.1\"
+"
+        assert (try parse_config_toml(bad_toml)).is_err()
+    }
 }

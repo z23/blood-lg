@@ -27,6 +27,11 @@ pub fn encode_query_response_json(resp: lg.core.QueryResponse) -> str {
             w.key("bgp")
             write_bgp_table(mut w, table)
         },
+        .Peers { table } => {
+            w.field_str("kind", "peers")
+            w.key("peers")
+            write_peer_table(mut w, table)
+        },
         .Traceroute { trace } => {
             w.field_str("kind", "traceroute")
             w.key("traceroute")
@@ -153,6 +158,68 @@ priv fn write_opt_i64(mut w: std.json.Writer, key: str, val: Option<i64>) {
     }
 }
 
+priv fn write_traceroute_hop(mut w: std.json.Writer, h: lg.core.TracerouteHop) {
+    w.begin_object()
+    w.field_u64("hop", h.hop.to_u64())
+    w.field_str("responder", h.responder)
+    w.key("responders")
+    w.begin_array()
+    for ri in 0..h.responders.len() {
+        w.str(h.responders[ri])
+    }
+    w.end_array()
+    w.field_str("hostname", h.hostname)
+    match h.asn {
+        .Some(a) => w.field_u64("asn", a.to_u64()),
+        .None => {
+            w.key("asn")
+            w.null()
+        },
+    }
+    w.field_str("org", h.org)
+    w.field_str("icmp_code", h.icmp_code)
+    w.field_u64("sent", h.sent.to_u64())
+    w.field_u64("received", h.received.to_u64())
+    w.field_u64("loss_pct_x10", h.loss_pct_x10.to_u64())
+    write_opt_i64(mut w, "min_ms_x100", h.min_ms_x100)
+    write_opt_i64(mut w, "avg_ms_x100", h.avg_ms_x100)
+    write_opt_i64(mut w, "max_ms_x100", h.max_ms_x100)
+    write_opt_i64(mut w, "last_ms_x100", h.last_ms_x100)
+    w.key("mpls_labels")
+    w.begin_array()
+    for m in 0..h.mpls_labels.len() {
+        w.str(h.mpls_labels[m])
+    }
+    w.end_array()
+    w.key("probes")
+    w.begin_array()
+    for p in 0..h.probes.len() {
+        let pr: lg.core.TracerouteProbe = h.probes[p]
+        w.begin_object()
+        w.field_str("responder", pr.responder)
+        w.field_str("hostname", pr.hostname)
+        write_opt_i64(mut w, "rtt_ms_x100", pr.rtt_ms_x100)
+        w.field_bool("timeout", pr.timeout)
+        w.field_str("icmp_code", pr.icmp_code)
+        w.key("mpls_labels")
+        w.begin_array()
+        for pm in 0..pr.mpls_labels.len() {
+            w.str(pr.mpls_labels[pm])
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+/// Encodes a single [[lg.core.TracerouteHop]] into canonical JSON (for SSE `event: hop` frames).
+pub fn encode_traceroute_hop_json(hop: lg.core.TracerouteHop) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(384u64)
+    write_traceroute_hop(mut w, hop)
+    w.finish()
+}
+
 priv fn write_traceroute(mut w: std.json.Writer, tr: lg.core.TracerouteResult) {
     w.begin_object()
     w.field_str("target", tr.target)
@@ -162,58 +229,36 @@ priv fn write_traceroute(mut w: std.json.Writer, tr: lg.core.TracerouteResult) {
     w.key("hops")
     w.begin_array()
     for i in 0..tr.hops.len() {
-        let h: lg.core.TracerouteHop = tr.hops[i]
+        write_traceroute_hop(mut w, tr.hops[i])
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn write_peer_table(mut w: std.json.Writer, table: lg.core.BgpPeerTable) {
+    w.begin_object()
+    w.field_str("vrf", table.vrf)
+    w.field_str("router_id", table.router_id)
+    w.field_u64("local_asn", table.local_asn.to_u64())
+    w.field_str("source", table.source)
+    w.field_u64("total_peers", table.total_peers)
+    w.field_u64("established_peers", table.established_peers)
+    w.key("peers")
+    w.begin_array()
+    for i in 0..table.peers.len() {
+        let p: lg.core.BgpPeerSummary = table.peers[i]
         w.begin_object()
-        w.field_u64("hop", h.hop.to_u64())
-        w.field_str("responder", h.responder)
-        w.key("responders")
-        w.begin_array()
-        for ri in 0..h.responders.len() {
-            w.str(h.responders[ri])
-        }
-        w.end_array()
-        w.field_str("hostname", h.hostname)
-        match h.asn {
-            .Some(a) => w.field_u64("asn", a.to_u64()),
-            .None => {
-                w.key("asn")
-                w.null()
-            },
-        }
-        w.field_str("org", h.org)
-        w.field_str("icmp_code", h.icmp_code)
-        w.field_u64("sent", h.sent.to_u64())
-        w.field_u64("received", h.received.to_u64())
-        w.field_u64("loss_pct_x10", h.loss_pct_x10.to_u64())
-        write_opt_i64(mut w, "min_ms_x100", h.min_ms_x100)
-        write_opt_i64(mut w, "avg_ms_x100", h.avg_ms_x100)
-        write_opt_i64(mut w, "max_ms_x100", h.max_ms_x100)
-        write_opt_i64(mut w, "last_ms_x100", h.last_ms_x100)
-        w.key("mpls_labels")
-        w.begin_array()
-        for m in 0..h.mpls_labels.len() {
-            w.str(h.mpls_labels[m])
-        }
-        w.end_array()
-        w.key("probes")
-        w.begin_array()
-        for p in 0..h.probes.len() {
-            let pr: lg.core.TracerouteProbe = h.probes[p]
-            w.begin_object()
-            w.field_str("responder", pr.responder)
-            w.field_str("hostname", pr.hostname)
-            write_opt_i64(mut w, "rtt_ms_x100", pr.rtt_ms_x100)
-            w.field_bool("timeout", pr.timeout)
-            w.field_str("icmp_code", pr.icmp_code)
-            w.key("mpls_labels")
-            w.begin_array()
-            for pm in 0..pr.mpls_labels.len() {
-                w.str(pr.mpls_labels[pm])
-            }
-            w.end_array()
-            w.end_object()
-        }
-        w.end_array()
+        w.field_str("peer_addr", p.peer_addr)
+        w.field_u64("peer_asn", p.peer_asn.to_u64())
+        w.field_str("peer_rid", p.peer_rid)
+        w.field_str("state", p.state)
+        w.field_i64("uptime_secs", p.uptime_secs)
+        w.field_u64("prefixes_v4", p.prefixes_v4)
+        w.field_u64("prefixes_v6", p.prefixes_v6)
+        w.field_u64("prefixes_total", p.prefixes_total)
+        w.field_u64("rejected_prefixes", p.rejected_prefixes)
+        w.field_u64("duplicate_updates", p.duplicate_updates)
+        w.field_str("description", p.description)
         w.end_object()
     }
     w.end_array()

@@ -1,6 +1,14 @@
-/// Offline unit tests for `lg.enrich` (public-only DNS filtering, ASN org annotations, and
-/// PTR enrichment skipping private/RFC1918 hops).
+/// Offline unit tests for `lg.enrich`: public-only DNS filtering, `dns_server`-aware A/AAAA
+/// resolution, Team Cymru DNS TXT ASN/Org enrichment, PTR enrichment, and RFC 3912 WHOIS +
+/// RFC 9083 RDAP lookups.
 namespace lg.enrich
+
+priv fn make_dns_msg(move records: Vec<net.dns.Record>) -> net.dns.Message {
+    net.dns.Message {
+        header: net.dns.Header { id: 1u16, is_response: true },
+        answers: move records,
+    }
+}
 
 test "asn graph annotation populates known org names" {
     let tbl: lg.core.BgpTable = lg.core.BgpTable {
@@ -30,9 +38,128 @@ test "dns resolver filters out private and loopback addresses" {
     assert res.ipv6[0] == "2606:4700:4700::1111"
 }
 
+test "dns_server-aware forward A and AAAA resolution strips non-public records" {
+    let enricher: Enricher = Enricher.new(lg.core.EnrichmentConfig {
+        dns_enabled: true,
+        dns_server: "9.9.9.9:53",
+        timeout_ms: 1000u32,
+    })
+    defer Enricher.close(move enricher)
+
+    let priv4: std.sys.Ipv4Addr = std.sys.Ipv4Addr.parse("10.20.30.40")?
+    let pub4: std.sys.Ipv4Addr = std.sys.Ipv4Addr.parse("1.1.1.1")?
+    let pub6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("2606:4700:4700::1111")?
+
+    let rules: Vec<net.dns.MockRule> = [
+        net.dns.MockRule {
+            name: .Some("target.example.net"),
+            qtype: .Some(.A),
+            response: make_dns_msg([
+                net.dns.Record { name: "target.example.net", rtype: .A, rdata: .A(priv4) },
+                net.dns.Record { name: "target.example.net", rtype: .A, rdata: .A(pub4) },
+            ]),
+        },
+        net.dns.MockRule {
+            name: .Some("target.example.net"),
+            qtype: .Some(.Aaaa),
+            response: make_dns_msg([
+                net.dns.Record { name: "target.example.net", rtype: .Aaaa, rdata: .Aaaa(pub6) },
+            ]),
+        },
+    ]
+
+    provide { std.sys.Host, net.dns.Dns.Mock(rules) } {
+        let out: DnsLookupResult = enricher.resolve_hostname("Target.Example.NET")?
+        assert out.hostname == "target.example.net"
+        assert out.ipv4 == ["1.1.1.1"]
+        assert out.ipv6 == ["2606:4700:4700::1111"]
+    }
+}
+
+test "team cymru dns txt asn and origin enrichment with caching" {
+    let ip4: std.sys.IpAddr = std.sys.IpAddr.parse("45.33.32.156")?
+    assert cymru_origin_qname(ip4) == "156.32.33.45.origin.asn.cymru.com"
+
+    let ip6: std.sys.IpAddr = std.sys.IpAddr.parse("2606:4700:4700::1111")?
+    assert cymru_origin_qname(ip6).ends_with(".0.0.7.4.6.0.6.2.origin6.asn.cymru.com")
+
+    assert parse_cymru_origin_txt("63949 | 45.33.32.0/24 | US | arin | 2015-01-23") == .Some((63949u32, "45.33.32.0/24", "US"))
+    assert parse_cymru_asn_txt("63949 | US | arin | 2012-09-28 | AKAMAI-LINODE-AP Akamai Connected Cloud, US")
+        == .Some((63949u32, "US", "arin", "AKAMAI-LINODE-AP Akamai Connected Cloud, US"))
+
+    let enricher: Enricher = Enricher.new(lg.core.EnrichmentConfig {
+        ptr_enabled: false,
+        asn_cymru_enabled: true,
+        dns_server: "1.1.1.1:53",
+        timeout_ms: 1000u32,
+        max_concurrent: 4u64,
+    })
+    defer Enricher.close(move enricher)
+
+    let origin_txt: Vec<u8> = std.bytes.of_str("63949 | 45.33.32.0/24 | US | arin | 2015-01-23")
+    let asn_txt: Vec<u8> = std.bytes.of_str("63949 | US | arin | 2012-09-28 | Akamai Connected Cloud")
+    let rules: Vec<net.dns.MockRule> = [
+        net.dns.MockRule {
+            name: .Some("156.32.33.45.origin.asn.cymru.com"),
+            qtype: .Some(.Txt),
+            response: make_dns_msg([
+                net.dns.Record {
+                    name: "156.32.33.45.origin.asn.cymru.com",
+                    rtype: .Txt,
+                    rdata: .Txt([origin_txt]),
+                },
+            ]),
+        },
+        net.dns.MockRule {
+            name: .Some("AS63949.asn.cymru.com"),
+            qtype: .Some(.Txt),
+            response: make_dns_msg([
+                net.dns.Record {
+                    name: "AS63949.asn.cymru.com",
+                    rtype: .Txt,
+                    rdata: .Txt([asn_txt]),
+                },
+            ]),
+        },
+    ]
+
+    provide { net.dns.Dns.Mock(rules) } {
+        let tr: lg.core.TracerouteResult = lg.core.TracerouteResult {
+            target: "45.33.32.156",
+            hops: [
+                lg.core.TracerouteHop { hop: 1u32, responder: "10.0.0.1" },
+                lg.core.TracerouteHop { hop: 2u32, responder: "45.33.32.156" },
+            ],
+        }
+        let enriched_tr: lg.core.TracerouteResult = enricher.enrich_traceroute(move tr, 2000i64)
+        assert enriched_tr.hops[0].asn.is_none()
+        assert enriched_tr.hops[1].asn == .Some(63949u32)
+        assert enriched_tr.hops[1].org == "Akamai Connected Cloud"
+
+        let tbl: lg.core.BgpTable = lg.core.BgpTable {
+            local_asn: 65000u32,
+            graph: lg.core.AsPathGraph {
+                local_asn: 65000u32,
+                nodes: [
+                    lg.core.AsGraphNode { asn: 63949u32, label: "AS63949", role: "origin" },
+                ],
+                edges: [],
+            },
+        }
+        let enriched_tbl: lg.core.BgpTable = enricher.enrich_bgp_table(move tbl, 2010i64)
+        assert enriched_tbl.graph.nodes[0].org == "Akamai Connected Cloud"
+    }
+
+    // Subsequent lookup within 3600s TTL succeeds from cache even with empty DNS mock!
+    provide { net.dns.Dns.Mock([]) } {
+        assert enricher.lookup_asn_org(63949u32, 2050i64) == "Akamai Connected Cloud"
+    }
+}
+
 test "ptr enrichment preserves router hostnames and skips non-public hops" {
     let enricher: Enricher = Enricher.new(lg.core.EnrichmentConfig {
         ptr_enabled: true,
+        asn_cymru_enabled: false,
         dns_server: "1.1.1.1:53",
         timeout_ms: 1000u32,
         max_concurrent: 4u64,
@@ -50,5 +177,88 @@ test "ptr enrichment preserves router hostnames and skips non-public hops" {
         let out: lg.core.TracerouteResult = enricher.enrich_traceroute(move tr, 1000i64)
         assert out.hops[0].hostname == ""
         assert out.hops[1].hostname == "router-given.example"
+    }
+}
+
+test "whois and rdap lookups enforce public-only targets, chase referrals, and cache responses" {
+    // Reject private IPs, private prefixes, AS0, and WHOIS flag injection (`-h ...`)
+    assert (try validate_whois_target("10.0.0.1")).is_err()
+    assert (try validate_whois_target("192.168.1.0/24")).is_err()
+    assert (try validate_whois_target("127.0.0.1")).is_err()
+    assert (try validate_whois_target("AS0")).is_err()
+    assert (try validate_whois_target("-h internal.corp")).is_err()
+    assert validate_whois_target("as13335")? == .Asn(13335u32)
+
+    // 1. Port 43 RFC 3912 WHOIS referral chasing (`whois.iana.org` -> `whois.arin.net`)
+    let mock_st: net.whois.MockState = net.whois.MockState.new()
+    mock_st.on_server(
+        net.whois.Server.iana(),
+        "refer: whois.arin.net\n",
+    )
+    mock_st.on_server(
+        net.whois.Server.arin(),
+        "ASNumber:       13335\nASName:         CLOUDFLARENET\nOrgName:        Cloudflare, Inc.\nCountry:        US\nUpdated:        2024-05-01\n",
+    )
+    let shared_mock: std.sync.Shared<std.sync.Mutex<net.whois.MockState>> =
+        std.sync.Shared.new(std.sync.Mutex.new(move mock_st))
+    defer std.sync.Shared.release_with<std.sync.Mutex<net.whois.MockState>>(
+        move shared_mock,
+        |move m: std.sync.Mutex<net.whois.MockState>| -> () {
+            let _ = std.sync.Mutex.into_inner<net.whois.MockState>(move m)
+        },
+    )
+
+    let whois_enricher: Enricher = Enricher.new(lg.core.EnrichmentConfig {
+        whois_enabled: true,
+        timeout_ms: 2000u32,
+    })
+    defer Enricher.close(move whois_enricher)
+
+    let empty_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide {
+        std.sys.Host,
+        net.whois.Transport.Mock(shared_mock),
+        http.Client.Stub(move empty_stub),
+    } {
+        let w1: WhoisLookupResult = whois_enricher.lookup_whois("AS13335", false, 5000i64)?
+        assert w1.source == "whois"
+        assert w1.server == "whois.arin.net"
+        assert w1.org_name == "Cloudflare, Inc."
+        assert w1.country == "US"
+        assert !w1.cached
+
+        let w2: WhoisLookupResult = whois_enricher.lookup_whois("13335", false, 5010i64)?
+        assert w2.cached
+        assert w2.org_name == "Cloudflare, Inc."
+    }
+
+    // 2. HTTPS RFC 9083 RDAP lookup via `rdap_base_url`
+    let rdap_enricher: Enricher = Enricher.new(lg.core.EnrichmentConfig {
+        whois_enabled: true,
+        rdap_base_url: "https://rdap.example.test",
+        timeout_ms: 2000u32,
+    })
+    defer Enricher.close(move rdap_enricher)
+
+    let rdap_json: str = "{\"objectClassName\":\"autnum\",\"handle\":\"AS15169\",\"startAutnum\":15169,\"endAutnum\":15169,\"name\":\"GOOGLE\",\"country\":\"US\",\"port43\":\"whois.arin.net\",\"events\":[{\"eventAction\":\"last changed\",\"eventDate\":\"2025-02-10T00:00:00Z\"}],\"entities\":[{\"objectClassName\":\"entity\",\"handle\":\"GOGL\",\"vcardArray\":[\"vcard\",[[\"version\",{},\"text\",\"4.0\"],[\"fn\",{},\"text\",\"Google LLC\"]]]}]}"
+    let rdap_stub: http.ClientStubConfig = http.ClientStubConfig.empty().with_route(
+        http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Url { url: "https://rdap.example.test/autnum/15169" },
+            200u16,
+            rdap_json,
+        ),
+    )
+    provide {
+        std.sys.Host,
+        EmptyWhoisTransport,
+        http.Client.Stub(move rdap_stub),
+    } {
+        let r1: WhoisLookupResult = rdap_enricher.lookup_whois("AS15169", false, 6000i64)?
+        assert r1.source == "rdap"
+        assert r1.handle == "AS15169"
+        assert r1.org_name == "Google LLC"
+        assert r1.country == "US"
+        assert r1.updated == "2025-02-10T00:00:00Z"
     }
 }

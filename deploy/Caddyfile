@@ -1,0 +1,27 @@
+# Example Caddy TLS reverse-proxy configuration for blood-lg
+#
+# Run blood-lg bound to loopback (`bind = "127.0.0.1:8080"` in `/etc/blood-lg/blood-lg.toml`)
+# with `trusted_proxies = ["127.0.0.1/32", "::1/128"]`.
+
+lg.example.net {
+	encode zstd gzip
+
+	# Block unauthenticated public Internet access to Prometheus `/metrics`
+	# (or authenticate scrapers using `[server].metrics_token` Bearer auth).
+	@public_metrics {
+		path /metrics
+		not remote_ip 127.0.0.1 ::1 10.0.0.0/8 192.168.0.0/16
+	}
+	respond @public_metrics 403
+
+	# Zero-buffering SSE live streaming for ping & traceroute (`/api/v1/query/stream`)
+	handle /api/v1/query/stream* {
+		reverse_proxy 127.0.0.1:8080 {
+			flush_interval -1
+		}
+	}
+
+	handle {
+		reverse_proxy 127.0.0.1:8080
+	}
+}

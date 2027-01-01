@@ -1,0 +1,463 @@
+/// Server-Sent Events (`text/event-stream`) incremental diagnostic streaming (`POST` / `GET`
+/// `/api/v1/query/stream`) backed by `http.Outcome.Pull`, `http.sse_event`, and `http.ServerHandle.wake`
+/// (`namespace lg.web`). Zero FFI, zero `std.Unsafe`.
+namespace lg.web
+
+/// One queued SSE frame awaiting chunked `Exchange.pull` flush.
+@derive(std.Eq, std.Show)
+pub struct SseEventItem {
+    pub event: str,
+    pub data: str,
+}
+
+/// Validated streaming query job dispatched to background streaming workers (or run inline in `TestServer`).
+pub struct StreamJob {
+    pub stream_id: u64,
+    pub qreq: lg.core.QueryRequest,
+    pub device: lg.core.DeviceConfig,
+    pub plan: lg.core.CommandPlan,
+    pub client_hash: str,
+    pub bypass_cache: bool,
+}
+
+priv struct StreamSlot {
+    stream_id: u64,
+    pending: Vec<SseEventItem> = [],
+    read_idx: u64 = 0u64,
+    finished: bool = false,
+    cancelled: bool = false,
+}
+
+priv struct StreamTable {
+    next_id: u64 = 1u64,
+    slots: Vec<StreamSlot> = [],
+}
+
+/// Thread-safe registry of active SSE diagnostic streams and background job queue.
+pub struct StreamRegistry {
+    priv state: std.sync.Mutex<StreamTable>,
+    pub jobs: std.sync.Channel<StreamJob>,
+    pub live_workers: std.sync.Atomic<bool>,
+}
+
+pub fn StreamRegistry.new() -> StreamRegistry {
+    StreamRegistry {
+        state: std.sync.Mutex.new(StreamTable {}),
+        jobs: std.sync.Channel.new<StreamJob>(128u64),
+        live_workers: std.sync.Atomic.new<bool>(false),
+    }
+}
+
+pub fn StreamRegistry.close(move reg: StreamRegistry) {
+    let StreamRegistry { state, jobs, .. } = move reg
+    std.sync.Channel.release<StreamJob>(move jobs)
+    let _ = std.sync.Mutex.into_inner<StreamTable>(move state)
+}
+
+/// Allocates a new SSE stream slot and returns its non-zero `stream_id` (used as `http.FlightId`).
+pub fn StreamRegistry.open_slot(reg: StreamRegistry) -> u64 {
+    std.sync.Mutex.with<StreamTable, u64>(reg.state, |mut tbl: StreamTable| -> u64 {
+        let id: u64 = tbl.next_id
+        tbl.next_id = if id >= std.u64.MAX - 1u64 { 1u64 } else { id + 1u64 }
+        tbl.slots.push(StreamSlot { stream_id: id })
+        id
+    })
+}
+
+/// Appends an SSE frame to `stream_id`. Returns `false` if the client already disconnected.
+pub fn StreamRegistry.push_event(reg: StreamRegistry, stream_id: u64, event: str, data: str) -> bool {
+    std.sync.Mutex.with<StreamTable, bool>(reg.state, |mut tbl: StreamTable| -> bool {
+        for i in 0..tbl.slots.len() {
+            if tbl.slots[i].stream_id == stream_id {
+                if tbl.slots[i].cancelled || tbl.slots[i].pending.len() >= 1024u64 {
+                    return false
+                }
+                tbl.slots[i].pending.push(SseEventItem {
+                    event: event.clone(),
+                    data: data.clone(),
+                })
+                return true
+            }
+        }
+        false
+    })
+}
+
+/// Marks `stream_id` as complete so `pull_into` returns `PullStep.Done` once remaining frames drain.
+pub fn StreamRegistry.finish_slot(reg: StreamRegistry, stream_id: u64) {
+    std.sync.Mutex.with<StreamTable, ()>(reg.state, |mut tbl: StreamTable| -> () {
+        for i in 0..tbl.slots.len() {
+            if tbl.slots[i].stream_id == stream_id {
+                tbl.slots[i].finished = true
+                return
+            }
+        }
+    })
+}
+
+/// Cancels and removes `stream_id` when the client disconnects or the stream closes.
+pub fn StreamRegistry.remove_slot(reg: StreamRegistry, stream_id: u64) {
+    if stream_id == 0u64 { return }
+    std.sync.Mutex.with<StreamTable, ()>(reg.state, |mut tbl: StreamTable| -> () {
+        let kept: Vec<StreamSlot> = []
+        let old: Vec<StreamSlot> = std.mem.replace<Vec<StreamSlot>>(mut tbl.slots, [])
+        for item in move old {
+            if item.stream_id != stream_id {
+                kept.push(move item)
+            }
+        }
+        tbl.slots = move kept
+    })
+}
+
+/// Drains queued SSE frames for `stream_id` into `out` as WHATWG `text/event-stream` wire frames.
+pub fn StreamRegistry.pull_into(
+    reg: StreamRegistry,
+    stream_id: u64,
+    mut out: std.bytes.Bytes,
+) -> http.PullStep {
+    let (frames, is_finished, missing): (Vec<SseEventItem>, bool, bool) =
+        std.sync.Mutex.with<StreamTable, (Vec<SseEventItem>, bool, bool)>(
+            reg.state,
+            |mut tbl: StreamTable| -> (Vec<SseEventItem>, bool, bool) {
+                let found_idx: Option<u64> = for i in 0..tbl.slots.len() {
+                    if tbl.slots[i].stream_id == stream_id {
+                        break .Some(i)
+                    }
+                } else {
+                    .None
+                }
+                let .Some(idx) = found_idx else {
+                    return ([], true, true)
+                }
+                let drained: Vec<SseEventItem> = []
+                let r: u64 = tbl.slots[idx].read_idx
+                while r < tbl.slots[idx].pending.len() {
+                    drained.push(tbl.slots[idx].pending[r].clone())
+                    r += 1u64
+                }
+                tbl.slots[idx].pending.clear()
+                tbl.slots[idx].read_idx = 0u64
+                let fin: bool = tbl.slots[idx].finished
+                if fin {
+                    let kept: Vec<StreamSlot> = []
+                    let old: Vec<StreamSlot> = std.mem.replace<Vec<StreamSlot>>(mut tbl.slots, [])
+                    for item in move old {
+                        if item.stream_id != stream_id {
+                            kept.push(move item)
+                        }
+                    }
+                    tbl.slots = move kept
+                }
+                (drained, fin, false)
+            },
+        )
+
+    if missing {
+        return http.PullStep.Done
+    }
+    for i in 0..frames.len() {
+        http.sse_event(mut out, frames[i].event, "", frames[i].data)
+    }
+    if is_finished {
+        http.PullStep.Done
+    } else if !frames.is_empty() {
+        http.PullStep.More
+    } else {
+        http.PullStep.Wait
+    }
+}
+
+priv fn encode_sse_start_json(device: lg.core.DeviceConfig, plan: lg.core.CommandPlan, vrf_name: str) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(192u64)
+    w.begin_object()
+    w.field_str("location_id", device.id)
+    w.field_str("location_name", device.name)
+    w.field_str("vrf", vrf_name)
+    w.field_str("query_type", plan.directive_id)
+    w.field_str("query_name", plan.directive_name)
+    w.field_str("target", plan.canonical_target)
+    w.end_object()
+    w.finish()
+}
+
+priv fn encode_sse_progress_json(line: str) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(line.len() + 32u64)
+    w.begin_object()
+    w.field_str("line", line)
+    w.end_object()
+    w.finish()
+}
+
+priv fn encode_sse_error_json(err: lg.core.Error) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(160u64)
+    w.begin_object()
+    w.field_str("error", err.code())
+    w.field_str("message", err.public_message())
+    w.end_object()
+    w.finish()
+}
+
+priv fn enrich_single_hop(
+    rt: Runtime,
+    move hop: lg.core.TracerouteHop,
+    now_unix: i64,
+) -> lg.core.TracerouteHop needs { net.dns.Dns } {
+    let wrapped: lg.core.TracerouteResult = rt.enricher.enrich_traceroute(
+        lg.core.TracerouteResult {
+            target: hop.responder.clone(),
+            hops: [move hop],
+        },
+        now_unix,
+    )
+    let h: lg.core.TracerouteHop = if !wrapped.hops.is_empty() {
+        wrapped.hops[0].clone()
+    } else {
+        lg.core.TracerouteHop { hop: 0u32 }
+    }
+    if h.asn.is_none() && !h.responder.is_empty() {
+        if (try std.sys.IpAddr.parse(h.responder)) is .Ok(hip) {
+            if rt.engine.bmp.lookup_origin_asn(hip) is .Some(bmp_asn) {
+                h.asn = .Some(bmp_asn)
+                h.org = lg.enrich.well_known_asn_org(bmp_asn)
+            }
+        }
+    }
+    if h.asn is .Some(a) && h.org.is_empty() {
+        h.org = lg.enrich.well_known_asn_org(a)
+    }
+    h
+}
+
+priv fn process_incremental_line(
+    rt: Runtime,
+    job: StreamJob,
+    raw_line: str,
+    mut partial_text: str,
+    mut emitted_hops: u64,
+    vrf_name: str,
+    now_unix: i64,
+    wake_handle: Option<view http.ServerHandle>,
+) needs { net.dns.Dns } {
+    partial_text.push(raw_line)
+    partial_text.push("\n")
+    if job.plan.kind == .Traceroute {
+        let tr: lg.core.TracerouteResult = lg.parse.parse_traceroute(
+            job.plan.canonical_target,
+            vrf_name,
+            partial_text,
+        )
+        while emitted_hops < tr.hops.len() {
+            let h: lg.core.TracerouteHop = tr.hops[emitted_hops].clone()
+            let hop_complete: bool = h.sent >= 3u32 || (emitted_hops + 1u64 < tr.hops.len())
+            if !hop_complete {
+                break
+            }
+            let enriched_h: lg.core.TracerouteHop = enrich_single_hop(rt, move h, now_unix)
+            let hop_json: str = lg.store.encode_traceroute_hop_json(enriched_h)
+            let _ = rt.streams.push_event(job.stream_id, "hop", hop_json)
+            if wake_handle is .Some(wh) { wh.wake() }
+            emitted_hops += 1u64
+        }
+    } else if job.plan.kind == .Ping {
+        let t: str = raw_line.trim()
+        if !t.is_empty() {
+            let _ = rt.streams.push_event(job.stream_id, "progress", encode_sse_progress_json(t))
+            if wake_handle is .Some(wh) { wh.wake() }
+        }
+    }
+}
+
+priv fn flush_remaining_hops_and_finalize(
+    rt: Runtime,
+    job: StreamJob,
+    partial_text: str,
+    emitted_hops: u64,
+    vrf_name: str,
+    now_unix: i64,
+    started_ns: u64,
+    move exec_res: Result<lg.core.QueryResponse, lg.core.Error>,
+    wake_handle: Option<view http.ServerHandle>,
+) needs { std.sys.Fs, net.dns.Dns } {
+    if job.plan.kind == .Traceroute && !partial_text.is_empty() {
+        let tr: lg.core.TracerouteResult = lg.parse.parse_traceroute(
+            job.plan.canonical_target,
+            vrf_name,
+            partial_text,
+        )
+        let idx: u64 = emitted_hops
+        while idx < tr.hops.len() {
+            let enriched_h: lg.core.TracerouteHop = enrich_single_hop(rt, tr.hops[idx].clone(), now_unix)
+            let _ = rt.streams.push_event(job.stream_id, "hop", lg.store.encode_traceroute_hop_json(enriched_h))
+            idx += 1u64
+        }
+    }
+
+    match move exec_res {
+        .Ok(resp_in) => {
+            let cur_cfg: lg.core.Config = rt.current_config()
+            let resp: lg.core.QueryResponse = move resp_in
+            let req_budget_secs: u64 = cur_cfg.server.request_timeout_secs
+            let elapsed_secs: u64 = (std.perf.now_ns() - started_ns) / 1_000_000_000u64
+            let can_enrich_ptr: bool = req_budget_secs == 0u64 || elapsed_secs < req_budget_secs
+            resp.payload = enrich_response_payload(rt, move resp.payload, can_enrich_ptr, now_unix)
+
+            let encoded: str = lg.store.encode_query_response_json(resp)
+            let _ = match try rt.store.put_cached(resp, encoded, now_unix, cur_cfg.cache.ttl_secs) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            rt.metrics.inc_exec(resp.data_source, job.bypass_cache)
+            rt.store.record_audit(lg.store.QueryAuditInput {
+                ts_unix: now_unix,
+                client_hash: job.client_hash.clone(),
+                location_id: resp.location_id.clone(),
+                query_type: resp.query_type.clone(),
+                target: resp.target.clone(),
+                data_source: resp.data_source.clone(),
+                cached: false,
+                status: "ok",
+                runtime_ms: resp.runtime_ms,
+            })
+            let _ = rt.streams.push_event(job.stream_id, "result", encoded)
+            let _ = rt.streams.push_event(job.stream_id, "done", "{}")
+            rt.streams.finish_slot(job.stream_id)
+            if wake_handle is .Some(wh) { wh.wake() }
+        },
+        .Err(err) => {
+            rt.metrics.inc_error(false)
+            rt.store.record_audit(lg.store.QueryAuditInput {
+                ts_unix: now_unix,
+                client_hash: job.client_hash.clone(),
+                location_id: job.device.id.clone(),
+                query_type: job.plan.directive_id.clone(),
+                target: job.plan.canonical_target.clone(),
+                data_source: "error",
+                cached: false,
+                status: err.code(),
+                runtime_ms: 0u64,
+            })
+            let _ = rt.streams.push_event(job.stream_id, "error", encode_sse_error_json(err))
+            let _ = rt.streams.push_event(job.stream_id, "done", "{}")
+            rt.streams.finish_slot(job.stream_id)
+            if wake_handle is .Some(wh) { wh.wake() }
+        },
+    }
+}
+
+priv fn clamped_exec_config(rt: Runtime) -> lg.core.Config {
+    let exec_cfg: lg.core.Config = rt.current_config()
+    let req_budget_secs: u64 = exec_cfg.server.request_timeout_secs
+    if req_budget_secs > 0u64 {
+        for di in 0..exec_cfg.devices.len() {
+            if exec_cfg.devices[di].timeout_secs == 0u64 || exec_cfg.devices[di].timeout_secs > req_budget_secs {
+                exec_cfg.devices[di].timeout_secs = req_budget_secs
+            }
+        }
+    }
+    exec_cfg
+}
+
+/// Runs a streaming query inline (for `http.TestServer` when background stream workers are not active).
+pub fn execute_stream_job_sync(
+    rt: Runtime,
+    job: StreamJob,
+) needs { std.sys.Clock, std.sys.Fs, lg.exec.DeviceCli, net.dns.Dns } {
+    let started_ns: u64 = std.perf.now_ns()
+    let now_unix: i64 = now_unix_secs()
+    let vrf_name: str = job.device.vrf ?? "default"
+    let _ = rt.streams.push_event(job.stream_id, "start", encode_sse_start_json(job.device, job.plan, vrf_name))
+
+    let line_ch: std.sync.Channel<str> = std.sync.Channel.new<str>(256u64)
+    defer std.sync.Channel.release<str>(move line_ch)
+
+    let exec_cfg: lg.core.Config = clamped_exec_config(rt)
+    let exec_res: Result<lg.core.QueryResponse, lg.core.Error> =
+        try lg.exec.execute_query_streaming(rt.engine, exec_cfg, job.qreq, line_ch)
+
+    let partial_text: str = ""
+    let emitted_hops: u64 = 0u64
+    while line_ch.try_recv() is .Ok(raw_line) {
+        process_incremental_line(
+            rt,
+            job,
+            raw_line,
+            mut partial_text,
+            mut emitted_hops,
+            vrf_name,
+            now_unix,
+            .None,
+        )
+    }
+
+    flush_remaining_hops_and_finalize(
+        rt,
+        job,
+        partial_text,
+        emitted_hops,
+        vrf_name,
+        now_unix,
+        started_ns,
+        move exec_res,
+        .None,
+    )
+}
+
+/// Runs a streaming query asynchronously inside a background worker task, waking `handle` on each
+/// newly arrived traceroute hop or ping packet line so the HTTP reactor flushes SSE frames live.
+pub fn execute_stream_job_async(
+    rt: Runtime,
+    job: StreamJob,
+    handle: http.ServerHandle,
+) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, lg.exec.DeviceCli, net.dns.Dns } {
+    let started_ns: u64 = std.perf.now_ns()
+    let now_unix: i64 = now_unix_secs()
+    let vrf_name: str = job.device.vrf ?? "default"
+    let _ = rt.streams.push_event(job.stream_id, "start", encode_sse_start_json(job.device, job.plan, vrf_name))
+    handle.wake()
+
+    let line_ch: std.sync.Channel<str> = std.sync.Channel.new<str>(256u64)
+    defer std.sync.Channel.release<str>(move line_ch)
+    let exec_cfg: lg.core.Config = clamped_exec_config(rt)
+    let qreq_copy: lg.core.QueryRequest = job.qreq.clone()
+
+    let partial_text: str = ""
+    let emitted_hops: u64 = 0u64
+    let final_res: Result<lg.core.QueryResponse, lg.core.Error> = .Err(.Io { detail: "stream task cancelled" })
+
+    scope {
+        let cmd_task: std.tasks.Task<Result<lg.core.QueryResponse, lg.core.Error>, std.tasks.NoError> = fork {
+            let r: Result<lg.core.QueryResponse, lg.core.Error> =
+                try lg.exec.execute_query_streaming(rt.engine, exec_cfg, qreq_copy, line_ch)
+            line_ch.close()
+            r
+        }
+
+        while (try line_ch.recv()) is .Ok(raw_line) {
+            process_incremental_line(
+                rt,
+                job,
+                raw_line,
+                mut partial_text,
+                mut emitted_hops,
+                vrf_name,
+                now_unix,
+                .Some(handle),
+            )
+        }
+
+        final_res = std.tasks.Task.join_ok<Result<lg.core.QueryResponse, lg.core.Error>>(move cmd_task)
+    }
+
+    flush_remaining_hops_and_finalize(
+        rt,
+        job,
+        partial_text,
+        emitted_hops,
+        vrf_name,
+        now_unix,
+        started_ns,
+        move final_res,
+        .Some(handle),
+    )
+}

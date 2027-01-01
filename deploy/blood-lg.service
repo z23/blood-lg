@@ -1,0 +1,40 @@
+[Unit]
+Description=blood-lg — Hardened Network Looking Glass (Multi-Vendor CLI/eAPI, BMP v3/BGP RIB, RPKI-RTR)
+Documentation=https://github.com/z23/blood-lg
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=blood-lg
+Group=blood-lg
+EnvironmentFile=-/etc/blood-lg/blood-lg.env
+ExecStartPre=/usr/local/bin/blood-lg check --config /etc/blood-lg/blood-lg.toml
+ExecStart=/usr/local/bin/blood-lg serve --config /etc/blood-lg/blood-lg.toml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3s
+
+StateDirectory=blood-lg
+ConfigurationDirectory=blood-lg
+WorkingDirectory=/var/lib/blood-lg
+
+# Sandboxing & privilege hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHostname=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

@@ -152,3 +152,203 @@ rtt min/avg/max/mdev = 1.420/1.550/1.800/0.120 ms
     assert ecmp_tr.hops[0].mpls_labels.len() == 1u64
     assert ecmp_tr.hops[0].icmp_code == "!X"
 }
+
+test "frr, junos, bird, nxos, and iosxr structured bgp parsers" {
+    let cf: lg.core.CommunityFilterConfig = lg.core.CommunityFilterConfig {
+        mode: .Deny,
+        patterns: ["^rt:65000:9999$"],
+        labels: [
+            lg.core.CommunityLabel { pattern: "^65000:200$", label: "IXP Peering", color: "emerald" },
+        ],
+    }
+
+    // 1. FRRouting single-prefix + table JSON
+    let frr_single: str = "{\"prefix\":\"1.1.1.0/24\",\"prefixLen\":24,\"paths\":[{\"aspath\":{\"string\":\"65100 13335\"},\"origin\":\"IGP\",\"metric\":10,\"locPrf\":200,\"weight\":0,\"valid\":true,\"bestpath\":{\"overall\":true},\"rpkiValidationState\":\"valid\",\"peer\":{\"peerId\":\"198.51.100.1\",\"routerId\":\"198.51.100.1\"},\"nexthops\":[{\"ip\":\"198.51.100.1\",\"afi\":\"ipv4\",\"used\":true}],\"community\":{\"list\":[\"65000:200\"]},\"largeCommunity\":{\"string\":\"65000:1:200\"},\"extendedCommunity\":{\"string\":\"RT:65000:10 RT:65000:9999\"},\"lastUpdate\":{\"epoch\":1759999900}}]}"
+    let frr_tbl: lg.core.BgpTable = parse_frr_bgp_json([frr_single], 1_760_000_000i64, "INET", cf)?
+    assert frr_tbl.routes.len() == 1u64
+    assert frr_tbl.routes[0].active
+    assert frr_tbl.routes[0].origin_as == .Some(13335u32)
+    assert frr_tbl.routes[0].rov == .Valid
+    assert frr_tbl.routes[0].age_secs == 100i64
+    assert frr_tbl.routes[0].communities.len() == 2u64
+    assert frr_tbl.routes[0].communities[0].label == "IXP Peering"
+    assert frr_tbl.routes[0].ext_communities.len() == 1u64
+
+    // 2. Juniper Junos `| display json`
+    let junos_raw: str = "{\"route-information\":[{\"route-table\":[{\"table-name\":[{\"data\":\"CUST_A.inet.0\"}],\"rt\":[{\"rt-destination\":[{\"data\":\"1.1.1.0/24\"}],\"rt-entry\":[{\"protocol-name\":[{\"data\":\"BGP\"}],\"current-active\":[{}],\"age\":[{\"attributes\":{\"junos:seconds\":300},\"data\":\"00:05:00\"}],\"med\":[{\"data\":15}],\"local-preference\":[{\"data\":220}],\"learned-from\":[{\"data\":\"198.51.100.1\"}],\"peer-id\":[{\"data\":\"198.51.100.1\"}],\"as-path\":[{\"data\":\"AS path: 65100 13335 I\"}],\"validation-state\":[{\"data\":\"valid\"}],\"nh\":[{\"to\":[{\"data\":\"198.51.100.1\"}],\"selected-next-hop\":[{}]}],\"communities\":[{\"community\":[{\"data\":\"65000:200\"},{\"data\":\"large:65000:1:200\"},{\"data\":\"target:65000:10\"},{\"data\":\"target:65000:9999\"}]}]}]}]}]}]}"
+    let junos_tbl: lg.core.BgpTable = parse_junos_bgp_json([junos_raw], "default", 65000u32, cf)?
+    assert junos_tbl.vrf == "CUST_A"
+    assert junos_tbl.routes.len() == 1u64
+    assert junos_tbl.routes[0].active
+    assert junos_tbl.routes[0].local_pref == 220u32
+    assert junos_tbl.routes[0].med == 15u32
+    assert junos_tbl.routes[0].origin == "IGP"
+    assert junos_tbl.routes[0].as_path == [65100u32, 13335u32]
+    assert junos_tbl.routes[0].communities.len() == 2u64
+    assert junos_tbl.routes[0].ext_communities.len() == 1u64
+
+    // 3. BIRD 2 `show route ... all`
+    let bird_raw: str = "BIRD 2.15.1 ready.
+Table master4:
+1.1.1.0/24           unicast [peer_ix 2026-12-31 from 198.51.100.1] * (100) [AS13335i]
+\tvia 198.51.100.1 on eth0
+\tBGP.origin: IGP
+\tBGP.as_path: 65100 13335
+\tBGP.next_hop: 198.51.100.1
+\tBGP.local_pref: 200
+\tBGP.med: 10
+\tBGP.community: (65000,200)
+\tBGP.large_community: (65000, 1, 200)
+\tBGP.ext_community: (rt, 65000, 10) (rt, 65000, 9999)
+                     unicast [peer_tr 2026-12-31 from 198.51.100.2] (100) [AS15169i]
+\tvia 198.51.100.2 on eth1
+\tBGP.origin: IGP
+\tBGP.as_path: 3356 15169
+\tBGP.next_hop: 198.51.100.2
+\tBGP.local_pref: 100
+"
+    let bird_tbl: lg.core.BgpTable = parse_bird_bgp([bird_raw], "default", 65000u32, .Some("_13335$"), cf)?
+    assert bird_tbl.routes.len() == 1u64
+    assert bird_tbl.routes[0].active
+    assert bird_tbl.routes[0].peer_addr == "198.51.100.1"
+    assert bird_tbl.routes[0].communities.len() == 2u64
+    assert bird_tbl.routes[0].ext_communities.len() == 1u64
+
+    // 4. Cisco NX-OS `| json` (single-object ROW_* normalization)
+    let nxos_raw: str = "{\"TABLE_vrf\":{\"ROW_vrf\":{\"vrf-name-out\":\"TENANT1\",\"vrf-router-id\":\"203.0.113.25\",\"vrf-local-as\":\"65000\",\"TABLE_afi\":{\"ROW_afi\":{\"TABLE_safi\":{\"ROW_safi\":{\"TABLE_rd\":{\"ROW_rd\":{\"TABLE_prefix\":{\"ROW_prefix\":{\"ipprefix\":\"1.1.1.0/24\",\"TABLE_path\":{\"ROW_path\":{\"best\":\"bestpath\",\"valid\":\"true\",\"ipnexthop\":\"198.51.100.1\",\"neighbor\":\"198.51.100.1\",\"neighborid\":\"198.51.100.1\",\"aspath\":\"65100 13335\",\"origin\":\"IGP\",\"localpref\":\"200\",\"metric\":\"10\",\"community\":\"65000:200\",\"extcommunity\":\"RT:65000:10 RT:65000:9999\"}}}}}}}}}}}}}"
+    let nxos_tbl: lg.core.BgpTable = parse_cisco_nxos_bgp_json([nxos_raw], "default", cf)?
+    assert nxos_tbl.vrf == "TENANT1"
+    assert nxos_tbl.local_asn == 65000u32
+    assert nxos_tbl.routes.len() == 1u64
+    assert nxos_tbl.routes[0].active
+    assert nxos_tbl.routes[0].ext_communities.len() == 1u64
+
+    // 5. Cisco IOS-XR detailed + tabular formats
+    let xr_detail: str = "BGP routing table entry for 1.1.1.0/24
+Paths: (1 available, best #1)
+  Path #1: Received by speaker 0
+  65100 13335
+    198.51.100.1 from 198.51.100.1 (198.51.100.1)
+      Origin IGP, metric 10, localpref 200, valid, external, best
+      Community: 65000:200
+      Extended community: RT:65000:10 RT:65000:9999
+      Origin-AS validity: valid
+"
+    let xr_tbl1: lg.core.BgpTable = parse_cisco_iosxr_bgp([xr_detail], "INET", 65000u32, cf)
+    assert xr_tbl1.routes.len() == 1u64
+    assert xr_tbl1.routes[0].active
+    assert xr_tbl1.routes[0].rov == .Valid
+    assert xr_tbl1.routes[0].local_pref == 200u32
+
+    let xr_tab: str = "BGP router identifier 203.0.113.24, local AS number 65000
+   Network            Next Hop            Metric LocPrf Weight Path
+*> 1.1.1.0/24         198.51.100.1            10    200      0 65100 13335 i
+*  1.1.1.0/24         198.51.100.2            25    100      0 3356 13335 i
+"
+    let xr_tbl2: lg.core.BgpTable = parse_cisco_iosxr_bgp([xr_tab], "INET", 0u32, cf)
+    assert xr_tbl2.local_asn == 65000u32
+    assert xr_tbl2.routes.len() == 2u64
+    assert xr_tbl2.routes[0].active
+    assert !xr_tbl2.routes[1].active
+}
+
+test "multi-vendor bgp peer summary parsing and filtering" {
+    // 1. Arista EOS dual-stack JSON summary
+    let eos_v4: str = "{\"vrfs\":{\"default\":{\"routerId\":\"203.0.113.1\",\"asn\":65000,\"peers\":{\"198.51.100.1\":{\"asn\":65100,\"routerId\":\"198.51.100.1\",\"peerState\":\"Established\",\"upDownTime\":1700000000,\"prefixReceived\":450,\"prefixAccepted\":440,\"description\":\"IXP-RS1\"},\"198.51.100.9\":{\"asn\":65999,\"routerId\":\"198.51.100.9\",\"peerState\":\"Active\",\"upDownTime\":0,\"prefixReceived\":0,\"prefixAccepted\":0,\"description\":\"DOWN-PEER\"}}}}}"
+    let eos_v6: str = "{\"vrfs\":{\"default\":{\"routerId\":\"203.0.113.1\",\"asn\":65000,\"peers\":{\"2001:db8:100::1\":{\"asn\":13335,\"routerId\":\"1.1.1.1\",\"peerState\":\"Established\",\"upDownTime\":1700003600,\"prefixReceived\":120,\"prefixAccepted\":120,\"description\":\"Cloudflare-v6\"}}}}}"
+
+    let all_eos: lg.core.BgpPeerTable = parse_platform_bgp_peers(
+        .AristaEos,
+        [eos_v4.clone(), eos_v6.clone()],
+        1700007200i64,
+        "default",
+        0u32,
+        "router_cli",
+        "all",
+    )
+    assert all_eos.local_asn == 65000u32
+    assert all_eos.router_id == "203.0.113.1"
+    assert all_eos.total_peers == 3u64
+    assert all_eos.established_peers == 2u64
+    assert all_eos.peers[0].rejected_prefixes == 10u64
+
+    let estab_only: lg.core.BgpPeerTable = parse_platform_bgp_peers(
+        .AristaEos,
+        [eos_v4.clone(), eos_v6.clone()],
+        1700007200i64,
+        "default",
+        0u32,
+        "router_cli",
+        "established",
+    )
+    assert estab_only.total_peers == 2u64
+
+    let asn_only: lg.core.BgpPeerTable = parse_platform_bgp_peers(
+        .AristaEos,
+        [eos_v4, eos_v6],
+        1700007200i64,
+        "default",
+        0u32,
+        "router_cli",
+        "as13335",
+    )
+    assert asn_only.total_peers == 1u64
+    assert asn_only.peers[0].peer_addr == "2001:db8:100::1"
+
+    // 2. FRRouting JSON summary
+    let frr_json: str = "{\"ipv4Unicast\":{\"routerId\":\"203.0.113.11\",\"as\":65000,\"vrfName\":\"default\",\"peers\":{\"198.51.100.2\":{\"remoteAs\":3356,\"state\":\"Established\",\"peerUptimeMsec\":86400000,\"pfxRcd\":920000,\"desc\":\"Lumen-Transit\"}}}}"
+    let frr_tbl: lg.core.BgpPeerTable = parse_platform_bgp_peers(
+        .Frr,
+        [frr_json],
+        1700007200i64,
+        "default",
+        0u32,
+        "router_cli",
+        "all",
+    )
+    assert frr_tbl.total_peers == 1u64
+    assert frr_tbl.established_peers == 1u64
+    assert frr_tbl.peers[0].uptime_secs == 86400i64
+    assert frr_tbl.peers[0].prefixes_v4 == 920000u64
+
+    // 3. BIRD 2 `show protocols all`
+    let bird_proto: str = "Name       Proto      Table      State  Since         Info
+device1    Device     ---        up     2027-01-01
+bgp_cf     BGP        ---        up     2027-01-01    Established
+  Neighbor address: 198.51.100.1
+  Neighbor AS:      13335
+  BGP state:        Established
+  Routes:           42 imported, 0 exported, 42 preferred
+"
+    let bird_tbl: lg.core.BgpPeerTable = parse_platform_bgp_peers(
+        .Bird,
+        [bird_proto],
+        1700007200i64,
+        "default",
+        65000u32,
+        "router_cli",
+        "all",
+    )
+    assert bird_tbl.total_peers == 1u64
+    assert bird_tbl.established_peers == 1u64
+    assert bird_tbl.peers[0].peer_asn == 13335u32
+    assert bird_tbl.peers[0].prefixes_total == 42u64
+
+    // 4. Cisco IOS-XR tabular summary (numeric PfxRcd in State/PfxRcd column)
+    let xr_sum: str = "BGP router identifier 203.0.113.24, local AS number 65000
+Neighbor        Spk    AS MsgRcvd MsgSent   TblVer  InQ OutQ  Up/Down  St/PfxRcd
+198.51.100.1      0 65100   12000   11000      100    0    0 12d03h       512000
+"
+    let xr_tbl: lg.core.BgpPeerTable = parse_platform_bgp_peers(
+        .CiscoIosXr,
+        [xr_sum],
+        1700007200i64,
+        "default",
+        0u32,
+        "router_cli",
+        "all",
+    )
+    assert xr_tbl.total_peers == 1u64
+    assert xr_tbl.established_peers == 1u64
+    assert xr_tbl.peers[0].prefixes_total == 512000u64
+}

@@ -8,6 +8,7 @@ pub struct Engine {
     pub concurrency: ConcurrencyLimiter,
     pub bmp: BmpRibStore,
     pub rpki: RpkiStore,
+    pub ssh_pool_metrics: SshPoolMetrics,
 }
 
 pub fn Engine.new(config: lg.core.Config) -> Engine {
@@ -15,12 +16,13 @@ pub fn Engine.new(config: lg.core.Config) -> Engine {
         concurrency: ConcurrencyLimiter.new(),
         bmp: BmpRibStore.new(config.bmp),
         rpki: RpkiStore.new(config.rpki),
+        ssh_pool_metrics: SshPoolMetrics.new(),
     }
 }
 
 /// Releases all mutexes owned by `engine`.
 pub fn Engine.close(move engine: Engine) {
-    let Engine { concurrency, bmp, rpki } = move engine
+    let Engine { concurrency, bmp, rpki, .. } = move engine
     ConcurrencyLimiter.close(move concurrency)
     BmpRibStore.close(move bmp)
     RpkiStore.close(move rpki)
@@ -34,6 +36,7 @@ pub struct CacheKeyInput {
     pub canonical_target: str,
     pub vrf: str,
     pub structured: bool,
+    pub longer_prefixes: bool = false,
     pub policy_fingerprint: str = "",
 }
 
@@ -70,7 +73,8 @@ pub fn compute_policy_fingerprint(config: lg.core.Config, commands: [str]) -> st
 
 /// Computes a deterministic BLAKE3 hex cache key from the validated canonical query parameters.
 pub fn compute_cache_key(spec: CacheKeyInput) -> str {
-    let input: str = "v2|${spec.device_id}|${spec.directive_id}|${spec.vrf}|${if spec.structured { "1" } else { "0" }}|${spec.policy_fingerprint}|${spec.canonical_target}"
+    let lp_flag: str = if spec.longer_prefixes { "L1" } else { "L0" }
+    let input: str = "v3|${spec.device_id}|${spec.directive_id}|${spec.vrf}|${if spec.structured { "1" } else { "0" }}|${lp_flag}|${spec.policy_fingerprint}|${spec.canonical_target}"
     let digest: [u8; 32] = std.hash.blake3(input)
     let hex_chars: [u8] = b"0123456789abcdef"
     let out: str = ""
@@ -82,8 +86,83 @@ pub fn compute_cache_key(spec: CacheKeyInput) -> str {
     out
 }
 
+priv fn device_data_source_label(device: lg.core.DeviceConfig) -> str {
+    if device.platform == .AristaEos && device.transport == .AristaEapi {
+        return "arista_eapi"
+    }
+    match device.platform {
+        .AristaEos => "arista_cli",
+        .JuniperJunos => "junos_cli",
+        .Frr => "frr_cli",
+        .Bird => "bird_cli",
+        .CiscoIosXr => "iosxr_cli",
+        .CiscoNxos => "nxos_cli",
+        .BmpOnly => "bmp_rib",
+    }
+}
+
+priv fn parse_platform_bgp_outputs(
+    device: lg.core.DeviceConfig,
+    config: lg.core.Config,
+    plan: lg.core.CommandPlan,
+    raw_outputs: [str],
+    now_unix: i64,
+    vrf_name: str,
+) -> lg.core.BgpTable fails { lg.core.Error } {
+    let src_label: str = device_data_source_label(device)
+    let parsed: lg.core.BgpTable = match device.platform {
+        .AristaEos | .BmpOnly => lg.parse.parse_arista_bgp_json(
+            raw_outputs,
+            now_unix,
+            vrf_name,
+            config.communities,
+        )?,
+        .JuniperJunos => lg.parse.parse_junos_bgp_json(
+            raw_outputs,
+            vrf_name,
+            config.site.primary_asn,
+            config.communities,
+        )?,
+        .Frr => lg.parse.parse_frr_bgp_json(
+            raw_outputs,
+            now_unix,
+            vrf_name,
+            config.communities,
+        )?,
+        .Bird => {
+            let aspath_filter: Option<str> = if plan.kind == .BgpAsPath {
+                .Some(plan.canonical_target.clone())
+            } else {
+                .None
+            }
+            lg.parse.parse_bird_bgp(
+                raw_outputs,
+                vrf_name,
+                config.site.primary_asn,
+                aspath_filter,
+                config.communities,
+            )?
+        },
+        .CiscoIosXr => lg.parse.parse_cisco_iosxr_bgp(
+            raw_outputs,
+            vrf_name,
+            config.site.primary_asn,
+            config.communities,
+        ),
+        .CiscoNxos => lg.parse.parse_cisco_nxos_bgp_json(
+            raw_outputs,
+            vrf_name,
+            config.communities,
+        )?,
+    }
+    lg.core.BgpTable {
+        source: src_label,
+        ..parsed
+    }
+}
+
 priv fn is_bgp_kind(kind: lg.core.QueryKind) -> bool {
-    kind == .BgpRoute || kind == .BgpCommunity || kind == .BgpAsPath
+    kind == .BgpRoute || kind == .BgpCommunity || kind == .BgpAsPath || kind == .BgpPeers
 }
 
 priv fn should_use_bmp(engine: Engine, device: lg.core.DeviceConfig, kind: lg.core.QueryKind) -> Option<str> {
@@ -108,11 +187,12 @@ priv fn should_use_bmp(engine: Engine, device: lg.core.DeviceConfig, kind: lg.co
 }
 
 /// Validates and executes a single looking glass query against either the live BMP/BGP RIB or
-/// the target Arista EOS (+VRF) router over `DeviceCli`.
-pub fn execute_query(
+/// the target router over `DeviceCli` (streaming intermediate lines to `line_out` when `.Some`).
+priv fn execute_query_inner(
     engine: Engine,
     config: lg.core.Config,
     req: lg.core.QueryRequest,
+    line_out: Option<view std.sync.Channel<str>>,
 ) -> lg.core.QueryResponse needs { DeviceCli, std.sys.Clock } fails { lg.core.Error } {
     let .Some(device) = lg.core.find_device(config, req.location) else {
         fail .NotFound { kind: "Location", name: req.location.clone() }
@@ -131,18 +211,48 @@ pub fn execute_query(
         canonical_target: plan.canonical_target.clone(),
         vrf: vrf_name.clone(),
         structured: device.structured_output,
+        longer_prefixes: req.longer_prefixes,
         policy_fingerprint: policy_fp,
     })
 
     let started_ns: u64 = std.perf.now_ns()
     let now_unix: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let _ = engine.rpki.enforce_expiry(now_unix)
 
-    // Fast path: live BMP/BGP RIB for BGP queries (zero SSH sessions).
+    // Fast path: live BMP/BGP RIB for BGP route, community, AS-path, and peer summary queries (zero SSH sessions).
     if should_use_bmp(engine, device, plan.kind) is .Some(bmp_rid) {
-        let raw_table: lg.core.BgpTable = engine.bmp.query_bgp(
+        if plan.kind == .BgpPeers {
+            let peer_table: lg.core.BgpPeerTable = engine.bmp.query_peers(
+                bmp_rid,
+                plan.canonical_target,
+                vrf_name,
+                now_unix,
+            )?
+            let elapsed_ms: u64 = (std.perf.now_ns() - started_ns) / 1_000_000u64
+            return lg.core.QueryResponse {
+                cache_key,
+                location_id: device.id,
+                location_name: device.name,
+                vrf: vrf_name,
+                query_type: plan.directive_id,
+                query_name: plan.directive_name,
+                target: plan.canonical_target,
+                data_source: "bmp_rib",
+                cached: false,
+                cache_expires_in: config.cache.ttl_secs.to_i64(),
+                refresh_in: config.cache.refresh_min_interval_secs.to_i64(),
+                runtime_ms: elapsed_ms,
+                timestamp_unix: now_unix,
+                retain: plan.retain,
+                payload: .Peers { table: peer_table },
+            }
+        }
+        let pfx_mode: BmpPrefixMode = if req.longer_prefixes { .LongerPrefixes } else { .ExactOrLpm }
+        let raw_table: lg.core.BgpTable = engine.bmp.query_bgp_with_mode(
             bmp_rid,
             plan.kind,
             plan.canonical_target,
+            pfx_mode,
             vrf_name,
             now_unix,
             config.communities,
@@ -172,20 +282,41 @@ pub fn execute_query(
     engine.concurrency.acquire(device_id, device.max_concurrent_queries)?
     defer engine.concurrency.release(device_id)
 
-    let raw_outputs: Vec<str> = DeviceCli.run_commands_with_policy(device, plan.commands, plan.tolerate_partial_af)?
+    let raw_outputs: Vec<str> = match line_out {
+        .Some(ch) => DeviceCli.run_commands_streaming(device, plan.commands, plan.tolerate_partial_af, ch)?,
+        .None => DeviceCli.run_commands_with_policy(device, plan.commands, plan.tolerate_partial_af)?,
+    }
     let elapsed_ms: u64 = (std.perf.now_ns() - started_ns) / 1_000_000u64
 
     let payload: lg.core.QueryPayload = match plan.kind {
         .BgpRoute | .BgpCommunity | .BgpAsPath => {
-            if plan.expect_json {
-                let parsed: lg.core.BgpTable = lg.parse.parse_arista_bgp_json(
+            if plan.structured {
+                let parsed: lg.core.BgpTable = parse_platform_bgp_outputs(
+                    device,
+                    config,
+                    plan,
                     raw_outputs,
                     now_unix,
                     vrf_name,
-                    config.communities,
                 )?
                 let overlaid: lg.core.BgpTable = engine.rpki.overlay_table(move parsed)
                 .Bgp { table: overlaid }
+            } else {
+                .Text { text: join_outputs(raw_outputs) }
+            }
+        },
+        .BgpPeers => {
+            if plan.structured {
+                let ptable: lg.core.BgpPeerTable = lg.parse.parse_platform_bgp_peers(
+                    device.platform,
+                    raw_outputs,
+                    now_unix,
+                    vrf_name,
+                    config.site.primary_asn,
+                    device_data_source_label(device),
+                    plan.canonical_target,
+                )
+                .Peers { table: ptable }
             } else {
                 .Text { text: join_outputs(raw_outputs) }
             }
@@ -211,7 +342,7 @@ pub fn execute_query(
         query_type: plan.directive_id,
         query_name: plan.directive_name,
         target: plan.canonical_target,
-        data_source: "arista_cli",
+        data_source: device_data_source_label(device),
         cached: false,
         cache_expires_in: config.cache.ttl_secs.to_i64(),
         refresh_in: config.cache.refresh_min_interval_secs.to_i64(),
@@ -220,6 +351,27 @@ pub fn execute_query(
         retain: plan.retain,
         payload,
     }
+}
+
+/// Validates and executes a single looking glass query against either the live BMP/BGP RIB or
+/// the target router over `DeviceCli`.
+pub fn execute_query(
+    engine: Engine,
+    config: lg.core.Config,
+    req: lg.core.QueryRequest,
+) -> lg.core.QueryResponse needs { DeviceCli, std.sys.Clock } fails { lg.core.Error } {
+    execute_query_inner(engine, config, req, .None)?
+}
+
+/// Validates and executes a single looking glass query while streaming each intermediate PTY line
+/// to `line_out` as it arrives (for Server-Sent Events `traceroute` / `ping` streaming).
+pub fn execute_query_streaming(
+    engine: Engine,
+    config: lg.core.Config,
+    req: lg.core.QueryRequest,
+    line_out: std.sync.Channel<str>,
+) -> lg.core.QueryResponse needs { DeviceCli, std.sys.Clock } fails { lg.core.Error } {
+    execute_query_inner(engine, config, req, .Some(line_out))?
 }
 
 priv fn join_outputs(items: [str]) -> str {

@@ -20,23 +20,93 @@ priv const ROUTE_SHARE_CREATE: u32 = 17u32
 priv const ROUTE_SHARE_GET: u32 = 18u32
 priv const ROUTE_SHARE_DELETE: u32 = 19u32
 priv const ROUTE_METRICS: u32 = 20u32
+priv const ROUTE_QUERY_STREAM_POST: u32 = 21u32
+priv const ROUTE_QUERY_STREAM_GET: u32 = 22u32
+priv const ROUTE_WHOIS: u32 = 23u32
 priv const ROUTE_OPTIONS_MIN: u32 = 30u32
-priv const ROUTE_OPTIONS_MAX: u32 = 38u32
+priv const ROUTE_OPTIONS_MAX: u32 = 40u32
+
+/// Thread-safe holder for hot-reloadable [[lg.core.Config]].
+pub struct ConfigStore {
+    priv state: std.sync.Mutex<lg.core.Config>,
+}
+
+pub fn ConfigStore.new(config: lg.core.Config) -> ConfigStore {
+    ConfigStore { state: std.sync.Mutex.new(config.clone()) }
+}
+
+pub fn ConfigStore.get(cs: ConfigStore) -> lg.core.Config {
+    std.sync.Mutex.with<lg.core.Config, lg.core.Config>(cs.state, |mut c: lg.core.Config| -> lg.core.Config {
+        c.clone()
+    })
+}
+
+pub fn ConfigStore.set(cs: ConfigStore, config: lg.core.Config) {
+    let _ = std.sync.Mutex.with<lg.core.Config, ()>(cs.state, |mut c: lg.core.Config| -> () {
+        c = config.clone()
+    })
+}
+
+pub fn ConfigStore.close(move cs: ConfigStore) {
+    let ConfigStore { state } = move cs
+    let _ = std.sync.Mutex.into_inner<lg.core.Config>(move state)
+}
 
 /// Shared runtime state held by the web server and worker pool.
 pub struct Runtime {
-    pub config: lg.core.Config,
+    pub config_store: ConfigStore,
     pub engine: lg.exec.Engine,
     pub store: lg.store.Store,
     pub enricher: lg.enrich.Enricher,
     pub limiter: RateLimiter,
     pub metrics: Metrics,
+    pub streams: StreamRegistry,
     pub demo_mode: bool = false,
+}
+
+/// Constructs a hot-reloadable [[Runtime]].
+pub fn Runtime.new(
+    config: lg.core.Config,
+    move engine: lg.exec.Engine,
+    move store: lg.store.Store,
+    demo_mode: bool,
+) -> Runtime {
+    Runtime {
+        config_store: ConfigStore.new(config),
+        engine: move engine,
+        store: move store,
+        enricher: lg.enrich.Enricher.new(config.enrichment),
+        limiter: RateLimiter.new(config.rate_limit),
+        metrics: Metrics.new(),
+        streams: StreamRegistry.new(),
+        demo_mode,
+    }
+}
+
+/// Returns a consistent snapshot of the currently active [[lg.core.Config]].
+pub fn Runtime.current_config(rt: Runtime) -> lg.core.Config {
+    rt.config_store.get()
+}
+
+/// Atomically swaps in a validated `new_config` on `SIGHUP`, updating `Enricher`, `RateLimiter`,
+/// `BmpRibStore`, and `RpkiStore` while preserving live BMP/BGP RIB state and activelistener bind.
+pub fn Runtime.reload_config(rt: Runtime, new_config: lg.core.Config) {
+    let cur: lg.core.Config = rt.config_store.get()
+    let applied: lg.core.Config = new_config.clone()
+    applied.server.bind = cur.server.bind.clone()
+    rt.config_store.set(applied)
+    rt.enricher.update_config(applied.enrichment)
+    rt.limiter.update_config(applied.rate_limit)
+    rt.engine.bmp.update_config(applied.bmp)
+    rt.engine.rpki.update_config(applied.rpki)
+    rt.metrics.inc_reload(true)
 }
 
 /// Closes all linear resources owned by `rt`.
 pub fn Runtime.close(move rt: Runtime) needs { std.sys.Fs } {
-    let Runtime { engine, store, enricher, limiter, metrics, .. } = move rt
+    let Runtime { config_store, engine, store, enricher, limiter, metrics, streams, .. } = move rt
+    ConfigStore.close(move config_store)
+    StreamRegistry.close(move streams)
     lg.exec.Engine.close(move engine)
     lg.store.Store.close(move store)
     lg.enrich.Enricher.close(move enricher)
@@ -66,13 +136,15 @@ priv fn error_json_resp(err: lg.core.Error) -> http.Response {
 }
 
 priv fn client_ip_from_req(req: http.Request, config: lg.core.Config) -> str {
-    // Only honor reverse-proxy forwarding headers when bound to loopback (`127.0.0.0/8` / `::1`),
-    // where incoming TCP peers are guaranteed local; on non-loopback binds, never trust
-    // client-supplied forwarding headers until socket peer IP is exposed by `http.RequestMeta`.
-    let .Some(loopback_peer) = loopback_bind_ip(config.server.bind) else {
-        return "direct"
+    if loopback_bind_ip(config.server.bind) is .Some(loopback_peer) {
+        return resolve_client_ip(req, loopback_peer, config.server.trusted_proxies, config.server.client_ip_header)
     }
-    resolve_client_ip(req, loopback_peer, config.server.trusted_proxies, config.server.client_ip_header)
+    // On non-loopback binds, only honor forwarding headers when explicitly opted in via
+    // `server.trust_forwarded_headers = true` with a non-empty `trusted_proxies` allowlist.
+    if config.server.trust_forwarded_headers && !config.server.trusted_proxies.is_empty() {
+        return resolve_forwarded_header_ip(req, config.server.trusted_proxies, config.server.client_ip_header)
+    }
+    "direct"
 }
 
 priv fn match_cors_origin(req: http.Request, origins: [str]) -> Option<str> {
@@ -184,6 +256,7 @@ priv fn url_decode_simple(s: str) -> str {
 }
 
 priv fn handle_health(rt: Runtime) -> http.Response needs { std.sys.Clock } {
+    let cfg: lg.core.Config = rt.current_config()
     let bmp: lg.exec.BmpStatus = rt.engine.bmp.status()
     let rpki: lg.exec.RpkiStatus = rt.engine.rpki.status()
     let w: std.json.Writer = std.json.Writer.with_capacity(256u64)
@@ -191,7 +264,7 @@ priv fn handle_health(rt: Runtime) -> http.Response needs { std.sys.Clock } {
     w.field_str("status", "ok")
     w.field_str("version", lg.core.VERSION)
     w.field_bool("demo_mode", rt.demo_mode)
-    w.field_u64("devices", rt.config.devices.len())
+    w.field_u64("devices", cfg.devices.len())
     w.field_u64("bmp_routes", bmp.total_routes)
     w.field_u64("rpki_vrps", rpki.vrp_count)
     w.field_i64("timestamp_unix", now_unix_secs())
@@ -200,7 +273,8 @@ priv fn handle_health(rt: Runtime) -> http.Response needs { std.sys.Clock } {
 }
 
 priv fn handle_info(rt: Runtime) -> http.Response {
-    let s: lg.core.SiteConfig = rt.config.site
+    let cfg: lg.core.Config = rt.current_config()
+    let s: lg.core.SiteConfig = cfg.site
     let w: std.json.Writer = std.json.Writer.with_capacity(512u64)
     w.begin_object()
     w.field_str("version", lg.core.VERSION)
@@ -211,13 +285,14 @@ priv fn handle_info(rt: Runtime) -> http.Response {
     w.field_u64("primary_asn", s.primary_asn.to_u64())
     w.field_str("accent_color", s.accent_color)
     w.field_str("default_theme", s.default_theme)
-    w.field_bool("share_enabled", rt.config.share.enabled)
-    w.field_u64("share_default_ttl_secs", rt.config.share.default_ttl_secs)
-    w.field_u64("share_max_ttl_secs", rt.config.share.max_ttl_secs)
-    w.field_bool("refresh_enabled", rt.config.cache.refresh_enabled)
-    w.field_u64("refresh_min_interval_secs", rt.config.cache.refresh_min_interval_secs)
-    w.field_u64("cache_ttl_secs", rt.config.cache.ttl_secs)
-    w.field_bool("dns_enabled", rt.config.enrichment.dns_enabled)
+    w.field_bool("share_enabled", cfg.share.enabled)
+    w.field_u64("share_default_ttl_secs", cfg.share.default_ttl_secs)
+    w.field_u64("share_max_ttl_secs", cfg.share.max_ttl_secs)
+    w.field_bool("refresh_enabled", cfg.cache.refresh_enabled)
+    w.field_u64("refresh_min_interval_secs", cfg.cache.refresh_min_interval_secs)
+    w.field_u64("cache_ttl_secs", cfg.cache.ttl_secs)
+    w.field_bool("dns_enabled", cfg.enrichment.dns_enabled)
+    w.field_bool("whois_enabled", cfg.enrichment.whois_enabled)
     w.key("links")
     w.begin_array()
     for i in 0..s.links.len() {
@@ -232,13 +307,14 @@ priv fn handle_info(rt: Runtime) -> http.Response {
 }
 
 priv fn handle_devices(rt: Runtime) -> http.Response {
+    let cfg: lg.core.Config = rt.current_config()
     let w: std.json.Writer = std.json.Writer.with_capacity(2048u64)
     w.begin_object()
     w.key("devices")
     w.begin_array()
-    for i in 0..rt.config.devices.len() {
-        let d: lg.core.DeviceConfig = rt.config.devices[i]
-        let dirs: Vec<lg.core.DirectiveDescriptor> = lg.core.device_directives(rt.config, d)
+    for i in 0..cfg.devices.len() {
+        let d: lg.core.DeviceConfig = cfg.devices[i]
+        let dirs: Vec<lg.core.DirectiveDescriptor> = lg.core.device_directives(cfg, d)
         let bmp_rid: str = match d.bmp_router_id {
             .Some(rid) => rid.clone(),
             .None => d.address.clone(),
@@ -250,6 +326,8 @@ priv fn handle_devices(rt: Runtime) -> http.Response {
         w.field_str("group", d.group)
         w.field_str("description", d.description)
         w.field_str("platform", d.platform.as_str())
+        w.field_str("platform_label", d.platform.display_name())
+        w.field_str("transport", d.transport.as_str())
         match d.vrf {
             .Some(v) => w.field_str("vrf", v),
             .None => {
@@ -296,6 +374,7 @@ priv fn handle_status(rt: Runtime) -> http.Response {
     let bmp: lg.exec.BmpStatus = rt.engine.bmp.status()
     let rpki: lg.exec.RpkiStatus = rt.engine.rpki.status()
     let inflight: Vec<lg.exec.DeviceInflight> = rt.engine.concurrency.snapshot()
+    let ssh_pool: lg.exec.SshPoolSnapshot = rt.engine.ssh_pool_metrics.snapshot()
 
     let w: std.json.Writer = std.json.Writer.with_capacity(1024u64)
     w.begin_object()
@@ -327,7 +406,18 @@ priv fn handle_status(rt: Runtime) -> http.Response {
     w.field_u64("vrp_count", rpki.vrp_count)
     w.field_u64("aspa_count", rpki.aspa_count)
     w.field_u64("serial", rpki.serial.to_u64())
+    w.field_u64("protocol_version", rpki.protocol_version.to_u64())
     w.field_i64("last_sync_unix", rpki.last_sync_unix)
+    w.field_i64("expires_unix", rpki.expires_unix)
+    w.end_object()
+
+    w.key("ssh_pool")
+    w.begin_object()
+    w.field_u64("hits", ssh_pool.hits)
+    w.field_u64("misses", ssh_pool.misses)
+    w.field_u64("evictions", ssh_pool.evictions)
+    w.field_u64("reconnects", ssh_pool.reconnects)
+    w.field_u64("idle_sessions", ssh_pool.idle_sessions)
     w.end_object()
 
     w.key("inflight")
@@ -344,7 +434,8 @@ priv fn handle_status(rt: Runtime) -> http.Response {
 }
 
 priv fn handle_myip(req: http.Request, rt: Runtime) -> http.Response {
-    let ip: str = client_ip_from_req(req, rt.config)
+    let cfg: lg.core.Config = rt.current_config()
+    let ip: str = client_ip_from_req(req, cfg)
     let detected: bool = ip != "direct" && ip != "anonymous"
     let family: str = if !detected {
         "unknown"
@@ -364,14 +455,15 @@ priv fn handle_myip(req: http.Request, rt: Runtime) -> http.Response {
     json_resp(200u16, w.finish())
 }
 
-priv fn handle_dns(req: http.Request, rt: Runtime) -> http.Response needs { std.sys.Dns } {
-    if !rt.config.enrichment.dns_enabled {
+priv fn handle_dns(req: http.Request, rt: Runtime) -> http.Response needs { std.sys.Dns, net.dns.Dns } {
+    let cfg: lg.core.Config = rt.current_config()
+    if !cfg.enrichment.dns_enabled {
         return error_json_resp(.NotFound { kind: "Endpoint", name: "/api/v1/dns" })
     }
     let .Some(host) = parse_query_param(req, "q") else {
         return error_json_resp(.Validation { field: "q", message: "Query parameter 'q' is required." })
     }
-    match try lg.enrich.resolve_hostname_public(host) {
+    match try rt.enricher.resolve_hostname(host) {
         .Ok(res) => {
             let w: std.json.Writer = std.json.Writer.with_capacity(256u64)
             w.begin_object()
@@ -389,6 +481,106 @@ priv fn handle_dns(req: http.Request, rt: Runtime) -> http.Response needs { std.
         },
         .Err(e) => error_json_resp(e),
     }
+}
+
+priv fn handle_whois(
+    req: http.Request,
+    rt: Runtime,
+) -> http.Response needs { std.sys.Clock, net.whois.Transport, http.Client } {
+    let cfg: lg.core.Config = rt.current_config()
+    if !cfg.enrichment.whois_enabled {
+        return error_json_resp(.NotFound { kind: "Endpoint", name: "/api/v1/whois" })
+    }
+    let .Some(raw_q) = parse_query_param(req, "q") else {
+        return error_json_resp(.Validation { field: "q", message: "Query parameter 'q' is required." })
+    }
+    if (try lg.enrich.validate_whois_target(raw_q)) is .Err(ve) {
+        rt.metrics.inc_error(false)
+        return error_json_resp(ve)
+    }
+
+    let now_unix: i64 = now_unix_secs()
+    let client_ip: str = client_ip_from_req(req, cfg)
+    let bucket: str = quota_bucket(client_ip)
+    let client_hash: str = hash_client_bucket(bucket)
+    let rate_key: str = if client_ip == "direct" { "global-only" } else { client_hash }
+    if (try rt.limiter.check_and_take(rate_key, now_unix)) is .Err(re) {
+        rt.metrics.inc_error(true)
+        return error_json_resp(re)
+    }
+
+    match try rt.enricher.lookup_whois(raw_q, rt.demo_mode, now_unix) {
+        .Ok(res) => {
+            let w: std.json.Writer = std.json.Writer.with_capacity(res.raw.len() + 384u64)
+            w.begin_object()
+            w.field_str("query", res.query)
+            w.field_str("kind", res.kind)
+            w.field_str("source", res.source)
+            w.field_str("server", res.server)
+            w.field_str("handle", res.handle)
+            w.field_str("name", res.name)
+            w.field_str("org_name", res.org_name)
+            w.field_str("country", res.country)
+            w.field_str("net_range", res.net_range)
+            w.key("cidrs")
+            w.begin_array()
+            for i in 0..res.cidrs.len() { w.str(res.cidrs[i]) }
+            w.end_array()
+            w.key("origin_asns")
+            w.begin_array()
+            for i in 0..res.origin_asns.len() { w.str(res.origin_asns[i]) }
+            w.end_array()
+            w.field_str("updated", res.updated)
+            w.field_bool("cached", res.cached)
+            w.field_str("raw", res.raw)
+            w.end_object()
+            json_resp(200u16, w.finish())
+        },
+        .Err(e) => {
+            rt.metrics.inc_error(false)
+            error_json_resp(e)
+        },
+    }
+}
+
+priv fn resolve_query_hostname_target(
+    rt: Runtime,
+    cfg: lg.core.Config,
+    move qreq: lg.core.QueryRequest,
+) -> Result<(lg.core.QueryRequest, Option<str>), lg.core.Error> needs { std.sys.Dns, net.dns.Dns } {
+    if !cfg.enrichment.dns_enabled || qreq.longer_prefixes || qreq.targets.len() != 1u64 {
+        return .Ok((move qreq, .None))
+    }
+    let qt: str = qreq.query_type
+    if qt != "ping" && qt != "traceroute" && qt != "bgp_route" {
+        return .Ok((move qreq, .None))
+    }
+    let raw_t: str = qreq.targets[0].trim().clone()
+    if raw_t.is_empty() || raw_t.contains("/") || !raw_t.contains(".") {
+        return .Ok((move qreq, .None))
+    }
+    if (try std.sys.IpAddr.parse(raw_t)).is_ok() {
+        return .Ok((move qreq, .None))
+    }
+    let .Ok(valid_host) = (try lg.core.validate_hostname(raw_t)) else {
+        return .Ok((move qreq, .None))
+    }
+    let dns_res: lg.enrich.DnsLookupResult = match try rt.enricher.resolve_hostname(valid_host) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let chosen_ip: str = if !dns_res.ipv4.is_empty() {
+        dns_res.ipv4[0].clone()
+    } else if !dns_res.ipv6.is_empty() {
+        dns_res.ipv6[0].clone()
+    } else {
+        return .Err(.Validation {
+            field: "target",
+            message: "Hostname '${valid_host}' did not resolve to any publicly routable IPv4 or IPv6 address.",
+        })
+    }
+    qreq.targets = [chosen_ip]
+    .Ok((move qreq, .Some(valid_host)))
 }
 
 priv fn parse_query_request_json(req: http.Request) -> Result<lg.core.QueryRequest, lg.core.Error> {
@@ -415,6 +607,15 @@ priv fn parse_query_request_json(req: http.Request) -> Result<lg.core.QueryReque
         .Some(fv) => fv.as_bool() ?? false,
         .None => false,
     }
+    let longer_bool: bool = match v.get_view("longer_prefixes") {
+        .Some(lv) => lv.as_bool() ?? false,
+        .None => false,
+    }
+    let match_mode_longer: bool = match v.get_view("match_mode") {
+        .Some(mv) => std.text.eq_ignore_ascii_case(mv.as_str() ?? "", "longer"),
+        .None => false,
+    }
+    let longer_prefixes: bool = longer_bool || match_mode_longer
     let targets: Vec<str> = []
     let target_node: Option<view std.json.Value> = match v.get_view("target") {
         .Some(tv) => .Some(tv),
@@ -423,7 +624,9 @@ priv fn parse_query_request_json(req: http.Request) -> Result<lg.core.QueryReque
     match target_node {
         .Some(tv) => {
             if tv.as_str() is .Some(s) {
-                targets.push(s)
+                if !s.trim().is_empty() {
+                    targets.push(s)
+                }
             } else if tv.is_array() {
                 for i in 0..tv.len() {
                     if tv.at_view(i) is .Some(el) {
@@ -438,7 +641,11 @@ priv fn parse_query_request_json(req: http.Request) -> Result<lg.core.QueryReque
                 return .Err(.Validation { field: "target", message: "Target must be a string or array of strings." })
             }
         },
-        .None => return .Err(.Validation { field: "target", message: "Target is required." }),
+        .None => {
+            if query_type.trim() != "bgp_peers" {
+                return .Err(.Validation { field: "target", message: "Target is required." })
+            }
+        },
     }
     if location.trim().is_empty() {
         return .Err(.Validation { field: "location", message: "Location is required." })
@@ -451,6 +658,7 @@ priv fn parse_query_request_json(req: http.Request) -> Result<lg.core.QueryReque
         query_type: query_type.trim(),
         targets,
         force_refresh: force,
+        longer_prefixes,
     })
 }
 
@@ -486,34 +694,252 @@ priv fn stamp_cached_json(cached_json: str, expires_in: i64, refresh_in: i64) ->
     w.finish()
 }
 
+/// Annotates AS-path graph orgs (Team Cymru DNS TXT + well-known) and enriches public traceroute
+/// hop PTRs + RIB/Team Cymru/well-known ASNs.
+pub fn enrich_response_payload(
+    rt: Runtime,
+    move payload: lg.core.QueryPayload,
+    allow_ptr_lookup: bool,
+    now_unix: i64,
+) -> lg.core.QueryPayload needs { net.dns.Dns } {
+    match move payload {
+        .Bgp { table } => {
+            let enriched_tbl: lg.core.BgpTable = if allow_ptr_lookup {
+                rt.enricher.enrich_bgp_table(move table, now_unix)
+            } else {
+                lg.enrich.annotate_bgp_graph(move table)
+            }
+            .Bgp { table: enriched_tbl }
+        },
+        .Traceroute { trace } => {
+            let t0: lg.core.TracerouteResult = move trace
+            for hi in 0..t0.hops.len() {
+                if t0.hops[hi].asn.is_none() && !t0.hops[hi].responder.is_empty() {
+                    if (try std.sys.IpAddr.parse(t0.hops[hi].responder)) is .Ok(hip) {
+                        if rt.engine.bmp.lookup_origin_asn(hip) is .Some(bmp_asn) {
+                            t0.hops[hi].asn = .Some(bmp_asn)
+                            t0.hops[hi].org = lg.enrich.well_known_asn_org(bmp_asn)
+                        }
+                    }
+                }
+            }
+            let t1: lg.core.TracerouteResult = lg.enrich.annotate_traceroute_hops_well_known(move t0)
+            let t2: lg.core.TracerouteResult = if allow_ptr_lookup {
+                rt.enricher.enrich_traceroute(move t1, now_unix)
+            } else {
+                move t1
+            }
+            .Traceroute { trace: t2 }
+        },
+        .Peers { table } => .Peers { table },
+        .Ping { ping } => .Ping { ping },
+        .Text { text } => .Text { text },
+    }
+}
+
+priv fn parse_query_request_query_params(req: http.Request) -> Result<lg.core.QueryRequest, lg.core.Error> {
+    let location: str = (parse_query_param(req, "location") ?? "").trim()
+    let query_type: str = (parse_query_param(req, "query_type") ?? "").trim()
+    let target_raw: str = (parse_query_param(req, "target") ?? "").trim()
+    let force_s: str = std.text.ascii_lower_str((parse_query_param(req, "force") ?? "").trim())
+    let force_refresh: bool = force_s == "true" || force_s == "1"
+    let lp_s: str = std.text.ascii_lower_str((parse_query_param(req, "longer_prefixes") ?? "").trim())
+    let longer_prefixes: bool = lp_s == "true" || lp_s == "1"
+    if location.is_empty() {
+        return .Err(.Validation { field: "location", message: "Location is required." })
+    }
+    if query_type.is_empty() {
+        return .Err(.Validation { field: "query_type", message: "Query type is required." })
+    }
+    if target_raw.is_empty() && query_type != "bgp_peers" {
+        return .Err(.Validation { field: "target", message: "Target is required." })
+    }
+    let targets: Vec<str> = if target_raw.is_empty() { [] } else { [target_raw] }
+    .Ok(lg.core.QueryRequest {
+        location,
+        query_type,
+        targets,
+        force_refresh,
+        longer_prefixes,
+    })
+}
+
+priv fn handle_query_stream_request(
+    req: http.Request,
+    rt: Runtime,
+    is_post: bool,
+) -> http.Outcome needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Dns, lg.exec.DeviceCli, net.dns.Dns
+} {
+    let cfg: lg.core.Config = rt.current_config()
+    let now_unix: i64 = now_unix_secs()
+    let client_ip: str = client_ip_from_req(req, cfg)
+    let bucket: str = quota_bucket(client_ip)
+    let client_hash: str = hash_client_bucket(bucket)
+    let rate_key: str = if client_ip == "direct" { "global-only" } else { client_hash.clone() }
+
+    let qreq_res: Result<lg.core.QueryRequest, lg.core.Error> = if is_post {
+        parse_query_request_json(req)
+    } else {
+        parse_query_request_query_params(req)
+    }
+    let raw_qreq: lg.core.QueryRequest = match qreq_res {
+        .Ok(r) => r,
+        .Err(e) => {
+            rt.metrics.inc_error(false)
+            return .Reply(apply_cors(req, cfg.server.cors_origins, error_json_resp(e)))
+        },
+    }
+    let .Some(device) = lg.core.find_device(cfg, raw_qreq.location) else {
+        rt.metrics.inc_error(false)
+        let nf: lg.core.Error = .NotFound { kind: "Location", name: raw_qreq.location.clone() }
+        return .Reply(apply_cors(req, cfg.server.cors_origins, error_json_resp(nf)))
+    }
+    let (qreq, _resolved_host): (lg.core.QueryRequest, Option<str>) = match resolve_query_hostname_target(rt, cfg, move raw_qreq) {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            rt.metrics.inc_error(false)
+            return .Reply(apply_cors(req, cfg.server.cors_origins, error_json_resp(e)))
+        },
+    }
+    let plan: lg.core.CommandPlan = match try lg.core.build_command_plan(cfg, device, qreq) {
+        .Ok(p) => p,
+        .Err(e) => {
+            rt.metrics.inc_error(false)
+            return .Reply(apply_cors(req, cfg.server.cors_origins, error_json_resp(e)))
+        },
+    }
+
+    if (try rt.limiter.check_and_take(rate_key, now_unix)) is .Err(e) {
+        rt.metrics.inc_error(true)
+        return .Reply(apply_cors(req, cfg.server.cors_origins, error_json_resp(e)))
+    }
+
+    let vrf_name: str = device.vrf ?? "default"
+    let policy_fp: str = lg.exec.compute_policy_fingerprint(cfg, plan.commands)
+    let cache_key: str = lg.exec.compute_cache_key(lg.exec.CacheKeyInput {
+        device_id: device.id.clone(),
+        directive_id: plan.directive_id.clone(),
+        canonical_target: plan.canonical_target.clone(),
+        vrf: vrf_name.clone(),
+        structured: device.structured_output,
+        longer_prefixes: qreq.longer_prefixes,
+        policy_fingerprint: policy_fp,
+    })
+
+    // Cache hit fast path: return complete SSE stream (`event: result` + `event: done`).
+    let bypass_cache: bool = false
+    if (try rt.store.get_cached(cache_key, now_unix, cfg.cache.renew_on_hit, cfg.cache.ttl_secs)) is .Ok(.Some(hit)) {
+        let elapsed_since_refresh: i64 = now_unix - hit.last_refresh_unix
+        let min_int: i64 = cfg.cache.refresh_min_interval_secs.to_i64()
+        let can_refresh: bool = cfg.cache.refresh_enabled && elapsed_since_refresh >= min_int
+        if qreq.force_refresh && can_refresh {
+            bypass_cache = true
+        } else {
+            let exp_in: i64 = if hit.expires_unix > now_unix { hit.expires_unix - now_unix } else { 0i64 }
+            let ref_in: i64 = if !cfg.cache.refresh_enabled {
+                exp_in
+            } else if elapsed_since_refresh < min_int {
+                min_int - elapsed_since_refresh
+            } else {
+                0i64
+            }
+            rt.metrics.inc_cache_hit()
+            rt.store.record_audit(lg.store.QueryAuditInput {
+                ts_unix: now_unix,
+                client_hash,
+                location_id: device.id.clone(),
+                query_type: plan.directive_id.clone(),
+                target: plan.canonical_target.clone(),
+                data_source: "cache",
+                cached: true,
+                status: "ok",
+                runtime_ms: 0u64,
+            })
+            let sse_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(hit.payload_json.len() + 128u64)
+            http.sse_event(mut sse_bytes, "result", "", stamp_cached_json(hit.payload_json, exp_in, ref_in))
+            http.sse_event(mut sse_bytes, "done", "", "{}")
+            let sse_text: str = sse_bytes.to_str() catch {
+                std.Malformed { .. } => "event: done\ndata: {}\n\n",
+            }
+            let resp: http.Response = http.Response.text(200u16, move sse_text)
+                .with_content_type("text/event-stream; charset=utf-8")
+                .with_header("Cache-Control", "no-cache")
+                .with_header("X-Accel-Buffering", "no")
+            return .Reply(apply_cors(req, cfg.server.cors_origins, move resp))
+        }
+    }
+
+    let stream_id: u64 = rt.streams.open_slot()
+    let job: StreamJob = StreamJob {
+        stream_id,
+        qreq,
+        device,
+        plan,
+        client_hash,
+        bypass_cache,
+    }
+
+    let head: http.ResponseHead = http.ResponseHead.sse()
+    if match_cors_origin(req, cfg.server.cors_origins) is .Some(allow) {
+        let _ = match try head.headers.set("Access-Control-Allow-Origin", allow) { .Ok(_) => (), .Err(_) => () }
+        let _ = match try head.headers.set("Vary", "Origin") { .Ok(_) => (), .Err(_) => () }
+    }
+
+    if rt.streams.live_workers.load(.Acquire) {
+        match rt.streams.jobs.try_send(move job) {
+            .Ok(_) => {
+                .Pull { head, flight: http.FlightId.new(stream_id) }
+            },
+            .Err(_) => {
+                rt.streams.remove_slot(stream_id)
+                let busy: lg.core.Error = .RateLimited { retry_after: 2u64 }
+                .Reply(apply_cors(req, cfg.server.cors_origins, error_json_resp(busy)))
+            },
+        }
+    } else {
+        // Single-threaded `http.TestServer` mode: pre-populate SSE frames synchronously.
+        execute_stream_job_sync(rt, job)
+        .Pull { head, flight: http.FlightId.new(stream_id) }
+    }
+}
+
 /// Executes `POST /api/v1/query` (invoked both on the worker pool and inline in `TestServer`).
 pub fn handle_query_request(
     req: http.Request,
     rt: Runtime,
 ) -> http.Response needs {
-    std.sys.Clock, std.sys.Fs, lg.exec.DeviceCli, net.dns.Dns
+    std.sys.Clock, std.sys.Fs, std.sys.Dns, lg.exec.DeviceCli, net.dns.Dns
 } {
+    let cfg: lg.core.Config = rt.current_config()
     let started_ns: u64 = std.perf.now_ns()
-    let req_budget_secs: u64 = rt.config.server.request_timeout_secs
+    let req_budget_secs: u64 = cfg.server.request_timeout_secs
     let now_unix: i64 = now_unix_secs()
-    let client_ip: str = client_ip_from_req(req, rt.config)
+    let client_ip: str = client_ip_from_req(req, cfg)
     let bucket: str = quota_bucket(client_ip)
     let client_hash: str = hash_client_bucket(bucket)
     let rate_key: str = if client_ip == "direct" { "global-only" } else { client_hash.clone() }
 
     // 1. Parse & validate request structure before consuming quota (invalid requests don't burn quota).
-    let qreq: lg.core.QueryRequest = match parse_query_request_json(req) {
+    let raw_qreq: lg.core.QueryRequest = match parse_query_request_json(req) {
         .Ok(r) => r,
         .Err(e) => {
             rt.metrics.inc_error(false)
             return error_json_resp(e)
         },
     }
-    let .Some(device) = lg.core.find_device(rt.config, qreq.location) else {
+    let .Some(device) = lg.core.find_device(cfg, raw_qreq.location) else {
         rt.metrics.inc_error(false)
-        return error_json_resp(.NotFound { kind: "Location", name: qreq.location.clone() })
+        return error_json_resp(.NotFound { kind: "Location", name: raw_qreq.location.clone() })
     }
-    let plan: lg.core.CommandPlan = match try lg.core.build_command_plan(rt.config, device, qreq) {
+    let (qreq, resolved_from_host): (lg.core.QueryRequest, Option<str>) = match resolve_query_hostname_target(rt, cfg, move raw_qreq) {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            rt.metrics.inc_error(false)
+            return error_json_resp(e)
+        },
+    }
+    let plan: lg.core.CommandPlan = match try lg.core.build_command_plan(cfg, device, qreq) {
         .Ok(p) => p,
         .Err(e) => {
             rt.metrics.inc_error(false)
@@ -531,27 +957,28 @@ pub fn handle_query_request(
         .Some(v) => v.clone(),
         .None => "default",
     }
-    let policy_fp: str = lg.exec.compute_policy_fingerprint(rt.config, plan.commands)
+    let policy_fp: str = lg.exec.compute_policy_fingerprint(cfg, plan.commands)
     let cache_key: str = lg.exec.compute_cache_key(lg.exec.CacheKeyInput {
         device_id: device.id.clone(),
         directive_id: plan.directive_id.clone(),
         canonical_target: plan.canonical_target.clone(),
         vrf: vrf_name.clone(),
         structured: device.structured_output,
+        longer_prefixes: qreq.longer_prefixes,
         policy_fingerprint: policy_fp,
     })
 
     // 3. Check SQLite cache (respecting forced refresh + min_interval cooldown).
     let bypass_cache: bool = false
-    if (try rt.store.get_cached(cache_key, now_unix, rt.config.cache.renew_on_hit, rt.config.cache.ttl_secs)) is .Ok(.Some(hit)) {
+    if (try rt.store.get_cached(cache_key, now_unix, cfg.cache.renew_on_hit, cfg.cache.ttl_secs)) is .Ok(.Some(hit)) {
         let elapsed_since_refresh: i64 = now_unix - hit.last_refresh_unix
-        let min_int: i64 = rt.config.cache.refresh_min_interval_secs.to_i64()
-        let can_refresh: bool = rt.config.cache.refresh_enabled && elapsed_since_refresh >= min_int
+        let min_int: i64 = cfg.cache.refresh_min_interval_secs.to_i64()
+        let can_refresh: bool = cfg.cache.refresh_enabled && elapsed_since_refresh >= min_int
         if qreq.force_refresh && can_refresh {
             bypass_cache = true
         } else {
             let exp_in: i64 = if hit.expires_unix > now_unix { hit.expires_unix - now_unix } else { 0i64 }
-            let ref_in: i64 = if !rt.config.cache.refresh_enabled {
+            let ref_in: i64 = if !cfg.cache.refresh_enabled {
                 exp_in
             } else if elapsed_since_refresh < min_int {
                 min_int - elapsed_since_refresh
@@ -574,8 +1001,8 @@ pub fn handle_query_request(
         }
     }
 
-    // 4. Execute against BMP/BGP RIB or Arista EOS (+VRF) CLI, clamping device timeout to `server.request_timeout_secs`.
-    let exec_cfg: lg.core.Config = rt.config.clone()
+    // 4. Execute against BMP/BGP RIB or router CLI, clamping device timeout to `server.request_timeout_secs`.
+    let exec_cfg: lg.core.Config = cfg.clone()
     if req_budget_secs > 0u64 {
         for di in 0..exec_cfg.devices.len() {
             if exec_cfg.devices[di].timeout_secs == 0u64 || exec_cfg.devices[di].timeout_secs > req_budget_secs {
@@ -603,36 +1030,21 @@ pub fn handle_query_request(
     }
 
     // 5. Annotate AS-path graph orgs and enrich public traceroute hop PTRs + RIB/well-known ASNs.
+    if resolved_from_host.is_some() {
+        if resp.payload is .Traceroute { trace } {
+            if trace.resolved_ip.is_empty() {
+                let updated_tr: lg.core.TracerouteResult = trace.clone()
+                updated_tr.resolved_ip = plan.canonical_target.clone()
+                resp.payload = .Traceroute { trace: updated_tr }
+            }
+        }
+    }
     let elapsed_secs: u64 = (std.perf.now_ns() - started_ns) / 1_000_000_000u64
     let can_enrich_ptr: bool = req_budget_secs == 0u64 || elapsed_secs < req_budget_secs
-    let enriched_payload: lg.core.QueryPayload = match move resp.payload {
-        .Bgp { table } => .Bgp { table: lg.enrich.annotate_bgp_graph(move table) },
-        .Traceroute { trace } => {
-            let t1: lg.core.TracerouteResult = if can_enrich_ptr {
-                rt.enricher.enrich_traceroute(move trace, now_unix)
-            } else {
-                move trace
-            }
-            for hi in 0..t1.hops.len() {
-                if t1.hops[hi].asn.is_none() && !t1.hops[hi].responder.is_empty() {
-                    if (try std.sys.IpAddr.parse(t1.hops[hi].responder)) is .Ok(hip) {
-                        if rt.engine.bmp.lookup_origin_asn(hip) is .Some(bmp_asn) {
-                            t1.hops[hi].asn = .Some(bmp_asn)
-                            t1.hops[hi].org = lg.enrich.well_known_asn_org(bmp_asn)
-                        }
-                    }
-                }
-            }
-            let t2: lg.core.TracerouteResult = lg.enrich.annotate_traceroute_hops_well_known(move t1)
-            .Traceroute { trace: t2 }
-        },
-        .Ping { ping } => .Ping { ping },
-        .Text { text } => .Text { text },
-    }
-    resp.payload = move enriched_payload
+    resp.payload = enrich_response_payload(rt, move resp.payload, can_enrich_ptr, now_unix)
 
     let encoded: str = lg.store.encode_query_response_json(resp)
-    let _ = match try rt.store.put_cached(resp, encoded, now_unix, rt.config.cache.ttl_secs) {
+    let _ = match try rt.store.put_cached(resp, encoded, now_unix, cfg.cache.ttl_secs) {
         .Ok(_) => (),
         .Err(_) => (),
     }
@@ -656,6 +1068,7 @@ priv fn handle_share_create(
     req: http.Request,
     rt: Runtime,
 ) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let cfg: lg.core.Config = rt.current_config()
     let raw: [u8] = req.body_bytes()
     let v: std.json.Value = match try std.json.Value.parse_bytes(raw) {
         .Ok(val) if val.is_object() => val,
@@ -673,7 +1086,7 @@ priv fn handle_share_create(
         return error_json_resp(.Validation { field: "cache_key", message: "cache_key is required." })
     }
     let now_unix: i64 = now_unix_secs()
-    match try rt.store.create_share_from_cache(cache_key, ttl_secs, rt.config.share, now_unix) {
+    match try rt.store.create_share_from_cache(cache_key, ttl_secs, cfg.share, now_unix) {
         .Ok(created) => {
             rt.metrics.inc_share_created()
             let w: std.json.Writer = std.json.Writer.with_capacity(256u64)
@@ -734,23 +1147,51 @@ priv fn handle_share_delete(req: http.Request, rt: Runtime) -> http.Response nee
     }
 }
 
+priv fn handle_metrics(req: http.Request, cfg: lg.core.Config, rt: Runtime) -> http.Response {
+    if !cfg.server.metrics_enabled {
+        return http.Response.error_json(404u16, "not_found", "Endpoint not found")
+    }
+    if cfg.server.metrics_token is .Some(expected_tok) {
+        let auth_hdr: str = req.header("Authorization") ?? ""
+        let ab: [u8] = auth_hdr
+        let has_bearer: bool = ab.len() > 7u64
+            && std.text.eq_ignore_ascii_case(auth_hdr[0u64..7u64], "Bearer ")
+        let authorized: bool = if has_bearer {
+            let provided_tok: str = auth_hdr[7u64..ab.len()].trim()
+            let red: std.Redacted<str> = std.Redacted.new<str>(expected_tok.clone())
+            red.eq_str(provided_tok)
+        } else {
+            false
+        }
+        if !authorized {
+            return http.Response.error_json(401u16, "unauthorized", "Valid Bearer token required.")
+                .with_header("WWW-Authenticate", "Bearer realm=\"blood-lg-metrics\"")
+        }
+    }
+    http.Response.text(200u16, render_prometheus_metrics(rt.metrics, rt.engine))
+        .with_content_type("text/plain; version=0.0.4; charset=utf-8")
+}
+
 /// Shareable `http.WorkerHandler` executing blocking `POST /api/v1/query` requests off the
 /// HTTP reactor thread so slow router SSH sessions never block other requests or UI loads.
 pub layer LgWorker(rt: Runtime): http.WorkerHandler needs {
-    std.sys.Clock, std.sys.Fs, lg.exec.DeviceCli, net.dns.Dns
+    std.sys.Clock, std.sys.Fs, std.sys.Dns, lg.exec.DeviceCli, net.dns.Dns
 } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let cfg: lg.core.Config = rt.current_config()
         let resp: http.Response = handle_query_request(req, rt)
-        .Reply(apply_cors(req, rt.config.server.cors_origins, move resp))
+        .Reply(apply_cors(req, cfg.server.cors_origins, move resp))
     }
 }
 
 /// Complete `http.Exchange` layer serving the embedded SPA, REST API, shares, and `/metrics`.
 pub layer LgExchange(rt: Runtime): http.Exchange needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Dns, lg.exec.DeviceCli, net.dns.Dns
+    std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Dns,
+    lg.exec.DeviceCli, net.dns.Dns, net.whois.Transport, http.Client
 } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        let max_body: u64 = rt.config.server.max_body_bytes
+        let init_cfg: lg.core.Config = rt.current_config()
+        let max_body: u64 = init_cfg.server.max_body_bytes
         b.add(http.Method.Get, "/", ROUTE_INDEX)?
         b.add(http.Method.Get, "/assets/app.css", ROUTE_CSS)?
         b.add(http.Method.Get, "/assets/app.js", ROUTE_JS)?
@@ -761,29 +1202,30 @@ pub layer LgExchange(rt: Runtime): http.Exchange needs {
         b.add(http.Method.Get, "/api/v1/status", ROUTE_STATUS)?
         b.add(http.Method.Get, "/api/v1/myip", ROUTE_MYIP)?
         b.add(http.Method.Get, "/api/v1/dns", ROUTE_DNS)?
+        b.add(http.Method.Get, "/api/v1/whois", ROUTE_WHOIS)?
 
         // Offload query execution to WorkerPool with strict pre-body size cap (default 16 KiB).
         b.add_with_plan(http.Method.Post, "/api/v1/query", ROUTE_QUERY, http.BodyPlan.Worker { max_bytes: .Some(max_body) })?
+        b.add_with_plan(http.Method.Post, "/api/v1/query/stream", ROUTE_QUERY_STREAM_POST, http.BodyPlan.Buffer { max_bytes: .Some(max_body) })?
+        b.add(http.Method.Get, "/api/v1/query/stream", ROUTE_QUERY_STREAM_GET)?
         b.add_with_plan(http.Method.Post, "/api/v1/share", ROUTE_SHARE_CREATE, http.BodyPlan.Buffer { max_bytes: .Some(2048u64) })?
         b.add(http.Method.Get, "/api/v1/share/{id}", ROUTE_SHARE_GET)?
         b.add(http.Method.Delete, "/api/v1/share/{id}", ROUTE_SHARE_DELETE)?
 
-        if !rt.config.server.cors_origins.is_empty() {
-            b.add(http.Method.Options, "/api/v1/health", 30u32)?
-            b.add(http.Method.Options, "/api/v1/info", 31u32)?
-            b.add(http.Method.Options, "/api/v1/devices", 32u32)?
-            b.add(http.Method.Options, "/api/v1/status", 33u32)?
-            b.add(http.Method.Options, "/api/v1/myip", 34u32)?
-            b.add(http.Method.Options, "/api/v1/dns", 35u32)?
-            b.add(http.Method.Options, "/api/v1/query", 36u32)?
-            b.add(http.Method.Options, "/api/v1/share", 37u32)?
-            b.add(http.Method.Options, "/api/v1/share/{id}", 38u32)?
-        }
+        b.add(http.Method.Options, "/api/v1/health", 30u32)?
+        b.add(http.Method.Options, "/api/v1/info", 31u32)?
+        b.add(http.Method.Options, "/api/v1/devices", 32u32)?
+        b.add(http.Method.Options, "/api/v1/status", 33u32)?
+        b.add(http.Method.Options, "/api/v1/myip", 34u32)?
+        b.add(http.Method.Options, "/api/v1/dns", 35u32)?
+        b.add(http.Method.Options, "/api/v1/query", 36u32)?
+        b.add(http.Method.Options, "/api/v1/share", 37u32)?
+        b.add(http.Method.Options, "/api/v1/share/{id}", 38u32)?
+        b.add(http.Method.Options, "/api/v1/query/stream", 39u32)?
+        b.add(http.Method.Options, "/api/v1/whois", 40u32)?
 
-        if rt.config.server.metrics_enabled {
-            let mpath: str = if rt.config.server.metrics_path.is_empty() { "/metrics" } else { rt.config.server.metrics_path }
-            b.add(http.Method.Get, mpath, ROUTE_METRICS)?
-        }
+        let mpath: str = if init_cfg.server.metrics_path.is_empty() { "/metrics" } else { init_cfg.server.metrics_path }
+        b.add(http.Method.Get, mpath, ROUTE_METRICS)?
     }
 
     fn on_send(req_meta: http.RequestMeta, mut head: http.ResponseHead) {
@@ -816,8 +1258,15 @@ pub layer LgExchange(rt: Runtime): http.Exchange needs {
             }
             return .Reply(http.Response.error_json(404u16, "not_found", "Endpoint not found"))
         }
+        let cfg: lg.core.Config = rt.current_config()
         if rid >= ROUTE_OPTIONS_MIN && rid <= ROUTE_OPTIONS_MAX {
-            return .Reply(handle_cors_preflight(req, rt.config.server.cors_origins))
+            return .Reply(handle_cors_preflight(req, cfg.server.cors_origins))
+        }
+        if rid == ROUTE_QUERY_STREAM_POST {
+            return handle_query_stream_request(req, rt, true)
+        }
+        if rid == ROUTE_QUERY_STREAM_GET {
+            return handle_query_stream_request(req, rt, false)
         }
         let resp: http.Response = match rid {
             ROUTE_HEALTH => handle_health(rt),
@@ -826,15 +1275,23 @@ pub layer LgExchange(rt: Runtime): http.Exchange needs {
             ROUTE_STATUS => handle_status(rt),
             ROUTE_MYIP => handle_myip(req, rt),
             ROUTE_DNS => handle_dns(req, rt),
+            ROUTE_WHOIS => handle_whois(req, rt),
             // Inline fallback when running under `WorkerLane.None` (e.g. `http.TestServer`).
             ROUTE_QUERY => handle_query_request(req, rt),
             ROUTE_SHARE_CREATE => handle_share_create(req, rt),
             ROUTE_SHARE_GET => handle_share_get(req, rt),
             ROUTE_SHARE_DELETE => handle_share_delete(req, rt),
-            ROUTE_METRICS => http.Response.text(200u16, render_prometheus_metrics(rt.metrics, rt.engine))
-                .with_content_type("text/plain; version=0.0.4; charset=utf-8"),
+            ROUTE_METRICS => handle_metrics(req, cfg, rt),
             _ => http.Response.error_json(404u16, "not_found", "Endpoint not found"),
         }
-        .Reply(apply_cors(req, rt.config.server.cors_origins, move resp))
+        .Reply(apply_cors(req, cfg.server.cors_origins, move resp))
+    }
+
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        rt.streams.pull_into(flight.raw(), mut out)
+    }
+
+    fn on_close(_meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        // Active stream slots that close prematurely are pruned when `pull` finishes or on disconnect.
     }
 }

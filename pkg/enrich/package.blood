@@ -1,5 +1,5 @@
-/// Public-unicast-only DNS resolution, bounded PTR lookup, and cached ASN/org enrichment
-/// for `blood-lg` (`namespace lg.enrich`). Zero FFI, zero `std.Unsafe`.
+/// Public-unicast-only DNS resolution, bounded PTR lookup, Team Cymru DNS ASN/Org enrichment,
+/// and WHOIS/RDAP lookups for `blood-lg` (`namespace lg.enrich`). Zero FFI, zero `std.Unsafe`.
 Package {
     name: "lg.enrich"
     src: "."
@@ -8,13 +8,32 @@ Package {
     deps: [
         Dep { name: "lg.core", source: .Path { path: "../core" }, caps: [.Env, .Fs] }
         Dep {
+            name: "net.prefix"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.9.1"
+                path: "pkg/prefix"
+            }
+            caps: []
+        }
+        Dep {
             name: "net.dns"
             source: .Git {
                 url: "https://github.com/z23/blood-net.git"
-                tag: "v0.9.0"
+                tag: "v0.9.1"
                 path: "pkg/dns"
             }
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
         }
+        Dep {
+            name: "net.whois"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.9.1"
+                path: "pkg/whois"
+            }
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

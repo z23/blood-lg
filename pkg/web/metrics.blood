@@ -11,6 +11,8 @@ priv struct MetricsState {
     priv errors_total: u64 = 0u64,
     priv rate_limited_total: u64 = 0u64,
     priv shares_created: u64 = 0u64,
+    priv reloads_ok: u64 = 0u64,
+    priv reloads_err: u64 = 0u64,
 }
 
 /// Thread-safe Prometheus counter registry.
@@ -67,6 +69,16 @@ pub fn Metrics.inc_share_created(m: Metrics) {
     })
 }
 
+pub fn Metrics.inc_reload(m: Metrics, ok: bool) {
+    let _ = std.sync.Mutex.with<MetricsState, ()>(m.state, |mut st: MetricsState| -> () {
+        if ok {
+            st.reloads_ok += 1u64
+        } else {
+            st.reloads_err += 1u64
+        }
+    })
+}
+
 priv fn escape_prom_label(raw: str) -> str {
     let b: [u8] = raw
     let out: str = ""
@@ -104,12 +116,15 @@ pub fn render_prometheus_metrics(
                 errors_total: st.errors_total,
                 rate_limited_total: st.rate_limited_total,
                 shares_created: st.shares_created,
+                reloads_ok: st.reloads_ok,
+                reloads_err: st.reloads_err,
             }
         },
     )
     let bmp: lg.exec.BmpStatus = engine.bmp.status()
     let rpki: lg.exec.RpkiStatus = engine.rpki.status()
     let inflight: Vec<lg.exec.DeviceInflight> = engine.concurrency.snapshot()
+    let ssh_pool: lg.exec.SshPoolSnapshot = engine.ssh_pool_metrics.snapshot()
 
     let out: str = "# HELP blood_lg_queries_total Total looking glass queries handled.\n"
     out.push("# TYPE blood_lg_queries_total counter\n")
@@ -132,6 +147,10 @@ pub fn render_prometheus_metrics(
     out.push("# HELP blood_lg_shares_created_total Total share snapshots created.\n")
     out.push("# TYPE blood_lg_shares_created_total counter\n")
     out.push("blood_lg_shares_created_total ${snap.shares_created}\n")
+    out.push("# HELP blood_lg_config_reloads_total Total SIGHUP configuration reload attempts.\n")
+    out.push("# TYPE blood_lg_config_reloads_total counter\n")
+    out.push("blood_lg_config_reloads_total{result=\"ok\"} ${snap.reloads_ok}\n")
+    out.push("blood_lg_config_reloads_total{result=\"error\"} ${snap.reloads_err}\n")
     out.push("# HELP blood_lg_bmp_routers Connected BMP/BGP monitored routers.\n")
     out.push("# TYPE blood_lg_bmp_routers gauge\n")
     out.push("blood_lg_bmp_routers ${bmp.total_routers}\n")
@@ -148,6 +167,15 @@ pub fn render_prometheus_metrics(
     out.push("# HELP blood_lg_rpki_synced Whether RPKI-RTR cache has synchronized (1=yes, 0=no).\n")
     out.push("# TYPE blood_lg_rpki_synced gauge\n")
     out.push("blood_lg_rpki_synced ${synced_num}\n")
+    out.push("# HELP blood_lg_ssh_pool_events_total Persistent SSH session pool outcomes.\n")
+    out.push("# TYPE blood_lg_ssh_pool_events_total counter\n")
+    out.push("blood_lg_ssh_pool_events_total{event=\"hit\"} ${ssh_pool.hits}\n")
+    out.push("blood_lg_ssh_pool_events_total{event=\"miss\"} ${ssh_pool.misses}\n")
+    out.push("blood_lg_ssh_pool_events_total{event=\"eviction\"} ${ssh_pool.evictions}\n")
+    out.push("blood_lg_ssh_pool_events_total{event=\"reconnect\"} ${ssh_pool.reconnects}\n")
+    out.push("# HELP blood_lg_ssh_pool_idle_sessions Currently warm idle SSH sessions in pool.\n")
+    out.push("# TYPE blood_lg_ssh_pool_idle_sessions gauge\n")
+    out.push("blood_lg_ssh_pool_idle_sessions ${ssh_pool.idle_sessions}\n")
     out.push("# HELP blood_lg_device_inflight Current in-flight CLI sessions per device.\n")
     out.push("# TYPE blood_lg_device_inflight gauge\n")
     for i in 0..inflight.len() {

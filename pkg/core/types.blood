@@ -99,25 +99,85 @@ pub fn Error.internal_detail(err: Error) -> str {
 @derive(std.Eq, std.Hash, std.Show, Copy)
 pub enum PlatformKind {
     AristaEos,
+    JuniperJunos,
+    Frr,
+    Bird,
+    CiscoIosXr,
+    CiscoNxos,
     BmpOnly,
 }
 
 /// Parses a platform string from configuration.
 pub fn PlatformKind.parse(raw: str) -> Option<PlatformKind> {
-    if raw == "arista_eos" || raw == "arista" || raw == "eos" {
+    let lower: str = std.text.ascii_lower_str(raw.trim())
+    if lower == "arista_eos" || lower == "arista" || lower == "eos" {
         return .Some(.AristaEos)
     }
-    if raw == "bmp" || raw == "bmp_only" || raw == "rib" {
+    if lower == "juniper_junos" || lower == "juniper" || lower == "junos" {
+        return .Some(.JuniperJunos)
+    }
+    if lower == "frr" || lower == "frrouting" {
+        return .Some(.Frr)
+    }
+    if lower == "bird" || lower == "bird2" {
+        return .Some(.Bird)
+    }
+    if lower == "cisco_iosxr" || lower == "iosxr" || lower == "ios-xr" || lower == "xr" {
+        return .Some(.CiscoIosXr)
+    }
+    if lower == "cisco_nxos" || lower == "nxos" || lower == "nx-os" {
+        return .Some(.CiscoNxos)
+    }
+    if lower == "bmp" || lower == "bmp_only" || lower == "rib" {
         return .Some(.BmpOnly)
     }
     .None
 }
 
-/// Canonical wire/display name for a platform.
+/// Canonical wire/config name for a platform.
 pub fn PlatformKind.as_str(p: PlatformKind) -> str {
     match p {
         .AristaEos => "arista_eos",
+        .JuniperJunos => "juniper_junos",
+        .Frr => "frr",
+        .Bird => "bird",
+        .CiscoIosXr => "cisco_iosxr",
+        .CiscoNxos => "cisco_nxos",
         .BmpOnly => "bmp_only",
+    }
+}
+
+/// Human-friendly display label for UI badges.
+pub fn PlatformKind.display_name(p: PlatformKind) -> str {
+    match p {
+        .AristaEos => "Arista EOS",
+        .JuniperJunos => "Juniper Junos",
+        .Frr => "FRRouting",
+        .Bird => "BIRD",
+        .CiscoIosXr => "Cisco IOS-XR",
+        .CiscoNxos => "Cisco NX-OS",
+        .BmpOnly => "BMP RIB",
+    }
+}
+
+/// Transport protocol used to execute commands on a router.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum TransportKind {
+    Ssh,
+    AristaEapi,
+}
+
+pub fn TransportKind.parse(raw: str) -> Option<TransportKind> {
+    let lower: str = std.text.ascii_lower_str(raw.trim())
+    if lower == "ssh" || lower == "cli" { return .Some(.Ssh) }
+    if lower == "arista_eapi" || lower == "eapi" || lower == "https" { return .Some(.AristaEapi) }
+    .None
+}
+
+pub fn TransportKind.as_str(t: TransportKind) -> str {
+    match t {
+        .Ssh => "ssh",
+        .AristaEapi => "arista_eapi",
     }
 }
 
@@ -176,6 +236,7 @@ pub enum QueryKind {
     BgpRoute,
     BgpCommunity,
     BgpAsPath,
+    BgpPeers,
     Ping,
     Traceroute,
     Custom,
@@ -185,6 +246,7 @@ pub fn QueryKind.parse_builtin(id: str) -> Option<QueryKind> {
     if id == "bgp_route" { return .Some(.BgpRoute) }
     if id == "bgp_community" { return .Some(.BgpCommunity) }
     if id == "bgp_aspath" { return .Some(.BgpAsPath) }
+    if id == "bgp_peers" || id == "bgp_neighbors" { return .Some(.BgpPeers) }
     if id == "ping" { return .Some(.Ping) }
     if id == "traceroute" { return .Some(.Traceroute) }
     .None
@@ -195,6 +257,7 @@ pub fn QueryKind.as_str(k: QueryKind) -> str {
         .BgpRoute => "bgp_route",
         .BgpCommunity => "bgp_community",
         .BgpAsPath => "bgp_aspath",
+        .BgpPeers => "bgp_peers",
         .Ping => "ping",
         .Traceroute => "traceroute",
         .Custom => "custom",
@@ -259,9 +322,11 @@ pub struct ServerConfig {
     pub request_timeout_secs: u64 = 25u64,
     pub cors_origins: Vec<str> = [],
     pub trusted_proxies: Vec<str> = ["127.0.0.1/32", "::1/128"],
+    pub trust_forwarded_headers: bool = false,
     pub client_ip_header: str = "x-forwarded-for",
     pub metrics_enabled: bool = true,
     pub metrics_path: str = "/metrics",
+    pub metrics_token: Option<str> = .None,
     pub db_path: str = "blood-lg.db",
 }
 
@@ -301,6 +366,31 @@ pub struct BmpConfig {
     pub max_routes_per_router: u64 = 250_000u64,
 }
 
+/// Configured BGP-4 receive-only speaker session feeding `BmpRibStore`.
+@derive(std.Eq, std.Show)
+pub struct BgpSpeakerPeerConfig {
+    pub id: str,
+    pub router_id: str = "",
+    pub address: str,
+    pub port: u16 = 179u16,
+    pub peer_asn: u32,
+    pub local_asn: u32 = 0u32,
+    pub local_bgp_id: str = "127.0.0.1",
+    pub hold_time: u16 = 90u16,
+    pub passive: bool = false,
+    pub ipv4_unicast: bool = true,
+    pub ipv6_unicast: bool = true,
+    pub add_path_rx: bool = true,
+}
+
+/// Passive / outbound BGP-4 speaker collector settings (`[bgp]` and `[[bgp.peer]]`).
+@derive(std.Eq, std.Show)
+pub struct BgpSpeakerConfig {
+    pub enabled: bool = false,
+    pub listen: str = "",
+    pub peers: Vec<BgpSpeakerPeerConfig> = [],
+}
+
 /// Live RPKI-to-Router (RFC 6810/8210) ROV + ASPA cache settings.
 @derive(std.Eq, std.Show)
 pub struct RpkiConfig {
@@ -315,12 +405,16 @@ pub struct RpkiConfig {
     pub aspa_default_role: str = "auto",
 }
 
-/// Optional DNS and PTR enrichment settings.
+/// Optional DNS, PTR, Team Cymru ASN/Org, and WHOIS/RDAP enrichment settings.
 @derive(std.Eq, std.Show)
 pub struct EnrichmentConfig {
     pub dns_enabled: bool = true,
     pub ptr_enabled: bool = true,
+    pub asn_cymru_enabled: bool = true,
+    pub whois_enabled: bool = true,
     pub dns_server: str = "",
+    pub whois_server: str = "",
+    pub rdap_base_url: str = "",
     pub timeout_ms: u32 = 3_000u32,
     pub max_concurrent: u64 = 8u64,
 }
@@ -351,7 +445,7 @@ pub struct CredentialConfig {
     pub auto_enable: bool = true,
 }
 
-pub impl std.Show for CredentialConfig {
+impl std.Show for CredentialConfig {
     fn show(c: CredentialConfig, mut out: str) {
         let has_pw: bool = c.password.is_some()
         let has_key: bool = c.identity_file.is_some()
@@ -370,7 +464,7 @@ pub struct ProxyConfig {
     pub identity_file: Option<str> = .None,
 }
 
-pub impl std.Show for ProxyConfig {
+impl std.Show for ProxyConfig {
     fn show(p: ProxyConfig, mut out: str) {
         out.push("ProxyConfig(address=[redacted], port=${p.port})")
     }
@@ -384,6 +478,8 @@ pub struct DeviceConfig {
     pub group: str = "Core",
     pub description: str = "",
     pub platform: PlatformKind = .AristaEos,
+    pub transport: TransportKind = .Ssh,
+    pub eapi_url: Option<str> = .None,
     pub address: str = "",
     pub port: u16 = 22u16,
     pub vrf: Option<str> = .None,
@@ -394,6 +490,8 @@ pub struct DeviceConfig {
     pub structured_output: bool = true,
     pub max_concurrent_queries: u64 = 10u64,
     pub timeout_secs: u64 = 20u64,
+    pub ssh_pool_max_idle: u64 = 2u64,
+    pub ssh_pool_ttl_secs: u64 = 300u64,
     pub credential: CredentialConfig = CredentialConfig {},
     pub proxy: Option<ProxyConfig> = .None,
     pub host_key_policy: SshHostKeyPolicy = .Strict,
@@ -455,6 +553,7 @@ pub struct Config {
     pub rate_limit: RateLimitConfig = RateLimitConfig {},
     pub share: ShareConfig = ShareConfig {},
     pub bmp: BmpConfig = BmpConfig {},
+    pub bgp: BgpSpeakerConfig = BgpSpeakerConfig {},
     pub rpki: RpkiConfig = RpkiConfig {},
     pub enrichment: EnrichmentConfig = EnrichmentConfig {},
     pub communities: CommunityFilterConfig = CommunityFilterConfig {},
@@ -482,6 +581,7 @@ pub struct QueryRequest {
     pub query_type: str,
     pub targets: Vec<str>,
     pub force_refresh: bool = false,
+    pub longer_prefixes: bool = false,
 }
 
 /// RPKI Route Origin Validation state (RFC 6811).
@@ -652,10 +752,39 @@ pub struct PingResult {
     pub raw_text: str = "",
 }
 
+/// One normalized BGP neighbor summary entry across BMP `PeerUp`/`StatisticsReport` and router CLIs.
+@derive(std.Eq, std.Show)
+pub struct BgpPeerSummary {
+    pub peer_addr: str,
+    pub peer_asn: u32 = 0u32,
+    pub peer_rid: str = "",
+    pub state: str = "Established",
+    pub uptime_secs: i64 = 0i64,
+    pub prefixes_v4: u64 = 0u64,
+    pub prefixes_v6: u64 = 0u64,
+    pub prefixes_total: u64 = 0u64,
+    pub rejected_prefixes: u64 = 0u64,
+    pub duplicate_updates: u64 = 0u64,
+    pub description: str = "",
+}
+
+/// Structured BGP peer summary table.
+@derive(std.Eq, std.Show)
+pub struct BgpPeerTable {
+    pub vrf: str = "default",
+    pub router_id: str = "",
+    pub local_asn: u32 = 0u32,
+    pub source: str = "bmp_rib",
+    pub total_peers: u64 = 0u64,
+    pub established_peers: u64 = 0u64,
+    pub peers: Vec<BgpPeerSummary> = [],
+}
+
 /// Typed looking glass query payload.
 @derive(std.Eq, std.Show)
 pub enum QueryPayload {
     Bgp { table: BgpTable },
+    Peers { table: BgpPeerTable },
     Traceroute { trace: TracerouteResult },
     Ping { ping: PingResult },
     Text { text: str },

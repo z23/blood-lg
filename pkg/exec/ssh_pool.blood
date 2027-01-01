@@ -1,0 +1,616 @@
+/// Thread-safe per-device persistent SSH session pool (`SshSessionPool`) and incremental line-streaming
+/// PTY executor (`namespace lg.exec`).
+///
+/// Pools warm, authenticated, privileged (`enable`), pager-disabled `net.cli.Session` handles in a
+/// linear `Vec` protected by `std.sync.Mutex`, closing all expired/dead/overflow sessions outside the
+/// lock, auto-reconnecting transparently if an idle session dropped on first command, and never
+/// returning tainted (timed-out or mid-command errored) PTY sessions to the pool.
+namespace lg.exec
+
+/// Snapshot of SSH session pool counters for `/api/v1/status` and Prometheus `/metrics`.
+@derive(std.Eq, std.Show, Copy)
+pub struct SshPoolSnapshot {
+    pub hits: u64 = 0u64,
+    pub misses: u64 = 0u64,
+    pub evictions: u64 = 0u64,
+    pub reconnects: u64 = 0u64,
+    pub idle_sessions: u64 = 0u64,
+}
+
+/// FFI-free atomic telemetry counters shared between `SshSessionPool` and `Engine`.
+pub struct SshPoolMetrics {
+    pub hits: std.sync.Atomic<u64>,
+    pub misses: std.sync.Atomic<u64>,
+    pub evictions: std.sync.Atomic<u64>,
+    pub reconnects: std.sync.Atomic<u64>,
+    pub idle_sessions: std.sync.Atomic<u64>,
+}
+
+pub fn SshPoolMetrics.new() -> SshPoolMetrics {
+    SshPoolMetrics {
+        hits: std.sync.Atomic.new<u64>(0u64),
+        misses: std.sync.Atomic.new<u64>(0u64),
+        evictions: std.sync.Atomic.new<u64>(0u64),
+        reconnects: std.sync.Atomic.new<u64>(0u64),
+        idle_sessions: std.sync.Atomic.new<u64>(0u64),
+    }
+}
+
+pub fn SshPoolMetrics.snapshot(m: SshPoolMetrics) -> SshPoolSnapshot {
+    SshPoolSnapshot {
+        hits: m.hits.load(.Acquire),
+        misses: m.misses.load(.Acquire),
+        evictions: m.evictions.load(.Acquire),
+        reconnects: m.reconnects.load(.Acquire),
+        idle_sessions: m.idle_sessions.load(.Acquire),
+    }
+}
+
+/// Transport factory used by `SshSessionPool` (`LiveSsh` in production; `LocalCommand` for real-PTY offline tests).
+@derive(std.Eq, std.Show)
+pub enum SshPoolBackend {
+    LiveSsh,
+    LocalCommand {
+        program: str,
+        args: Vec<str>,
+        profile: net.cli.PlatformProfile,
+    },
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SessionOutcome {
+    Clean,
+    Tainted,
+}
+
+priv struct PooledSshEntry {
+    device_id: str,
+    fingerprint: str,
+    ttl_secs: u64,
+    last_used_unix: i64,
+    session: net.cli.Session,
+}
+
+priv struct SshPoolInner {
+    entries: Vec<PooledSshEntry>,
+}
+
+/// Thread-safe persistent SSH session pool across configured devices.
+pub struct SshSessionPool {
+    priv backend: SshPoolBackend,
+    priv state: std.sync.Mutex<SshPoolInner>,
+}
+
+pub fn SshSessionPool.new() -> SshSessionPool {
+    SshSessionPool {
+        backend: .LiveSsh,
+        state: std.sync.Mutex.new(SshPoolInner {
+            entries: Vec.new_linear<PooledSshEntry>(),
+        }),
+    }
+}
+
+/// Creates an `SshSessionPool` spawning a local PTY command (e.g. `/bin/sh`) for deterministic tests.
+pub fn SshSessionPool.with_local_command(
+    program: str,
+    args: [str],
+    profile: net.cli.PlatformProfile,
+) -> SshSessionPool {
+    SshSessionPool {
+        backend: .LocalCommand {
+            program: program.clone(),
+            args: args.to_vec(),
+            profile: profile.clone(),
+        },
+        state: std.sync.Mutex.new(SshPoolInner {
+            entries: Vec.new_linear<PooledSshEntry>(),
+        }),
+    }
+}
+
+priv fn compute_ssh_fingerprint(device: lg.core.DeviceConfig) -> str {
+    let raw: str = "${device.id}|${device.platform.as_str()}|${device.address}|${device.port}|${device.credential.username}|${device.host_key_policy.as_str()}|${if device.legacy_ssh { "1" } else { "0" }}"
+    if device.credential.identity_file is .Some(idf) {
+        raw.push("|id:")
+        raw.push(idf)
+    }
+    if device.known_hosts_file is .Some(kh) {
+        raw.push("|kh:")
+        raw.push(kh)
+    }
+    if device.proxy is .Some(px) {
+        raw.push("|px:${px.username}@${px.address}:${px.port}")
+    }
+    let digest: [u8; 32] = std.hash.blake3(raw)
+    std.enc.hex_32(digest)
+}
+
+priv fn close_entry_vec(move list: Vec<PooledSshEntry>) needs { pty.PtySys, std.os.Libc } {
+    Vec.drain_with<PooledSshEntry>(move list, |move entry: PooledSshEntry| -> () {
+        let PooledSshEntry { session, .. } = move entry
+        let _ = net.cli.Session.kill_and_close(move session)
+    })
+}
+
+/// Flushes and force-closes all currently idle pooled sessions (safe to call on `SIGHUP` reload).
+pub fn SshSessionPool.flush(
+    pool: SshSessionPool,
+    metrics: SshPoolMetrics,
+) needs { pty.PtySys, std.os.Libc } {
+    let drained: Vec<PooledSshEntry> = std.sync.Mutex.with<SshPoolInner, Vec<PooledSshEntry>>(
+        pool.state,
+        |mut st: SshPoolInner| -> Vec<PooledSshEntry> {
+            std.mem.replace<Vec<PooledSshEntry>>(mut st.entries, Vec.new_linear<PooledSshEntry>())
+        },
+    )
+    metrics.idle_sessions.store(0u64, .Release)
+    close_entry_vec(move drained)
+}
+
+/// Closes all pooled SSH sessions and releases the pool mutex.
+pub fn SshSessionPool.close(
+    move pool: SshSessionPool,
+    metrics: SshPoolMetrics,
+) needs { pty.PtySys, std.os.Libc } {
+    let SshSessionPool { state, .. } = move pool
+    let SshPoolInner { entries } = std.sync.Mutex.into_inner<SshPoolInner>(move state)
+    metrics.idle_sessions.store(0u64, .Release)
+    close_entry_vec(move entries)
+}
+
+priv fn dial_backend_session(
+    backend: SshPoolBackend,
+    device: lg.core.DeviceConfig,
+) -> net.cli.Session needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { lg.core.Error } {
+    match backend {
+        .LiveSsh => {
+            let opts: net.cli.SshOptions = build_arista_ssh_options(device)
+            net.cli.Session.connect_ssh(opts) catch {
+                e => fail map_net_cli_error(device.name, e)
+            }
+        },
+        .LocalCommand { program, args, profile } => {
+            let timeout_ms: u32 = if device.timeout_secs == 0u64 {
+                5_000u32
+            } else {
+                (device.timeout_secs * 1_000u64).to_u32()
+            }
+            let sopts: net.cli.SessionOptions = net.cli.SessionOptions {
+                timeout_ms,
+                connect_timeout_ms: timeout_ms,
+                run_on_open: true,
+                max_output_bytes: 8_388_608u64,
+            }
+            net.cli.Session.connect_command(program, args.view_of(), profile, sopts) catch {
+                e => fail map_net_cli_error(device.name, e)
+            }
+        },
+    }
+}
+
+/// Checks out an idle warm `net.cli.Session` for `device` (or dials a fresh one), returning
+/// `(session, was_reused)`. Expired or dead sessions are closed outside the pool lock.
+pub fn SshSessionPool.checkout(
+    pool: SshSessionPool,
+    metrics: SshPoolMetrics,
+    device: lg.core.DeviceConfig,
+    now_unix: i64,
+) -> (net.cli.Session, bool) needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { lg.core.Error } {
+    if device.ssh_pool_max_idle == 0u64 {
+        let _ = metrics.misses.fetch_add(1u64, .AcqRel)
+        let fresh: net.cli.Session = dial_backend_session(pool.backend, device)?
+        return (move fresh, false)
+    }
+
+    let fp: str = compute_ssh_fingerprint(device)
+    let (chosen_opt, expired, evicted_count, remaining_idle): (Option<PooledSshEntry>, Vec<PooledSshEntry>, u64, u64) =
+        std.sync.Mutex.with<SshPoolInner, (Option<PooledSshEntry>, Vec<PooledSshEntry>, u64, u64)>(
+            pool.state,
+            |mut st: SshPoolInner| -> (Option<PooledSshEntry>, Vec<PooledSshEntry>, u64, u64) {
+                let old_entries: Vec<PooledSshEntry> = std.mem.replace<Vec<PooledSshEntry>>(
+                    mut st.entries,
+                    Vec.new_linear<PooledSshEntry>(),
+                )
+                let kept: Vec<PooledSshEntry> = Vec.new_linear<PooledSshEntry>()
+                let dead: Vec<PooledSshEntry> = Vec.new_linear<PooledSshEntry>()
+                let picked: Option<PooledSshEntry> = .None
+                let evictions: u64 = 0u64
+
+                while old_entries.try_pop() is .Some(item) {
+                    let is_expired: bool = item.ttl_secs > 0u64
+                        && now_unix > item.last_used_unix
+                        && (now_unix - item.last_used_unix).to_u64() > item.ttl_secs
+                    if is_expired {
+                        dead.push_linear(move item)
+                        evictions += 1u64
+                    } else if picked.is_none() && item.device_id == device.id && item.fingerprint == fp {
+                        let prev_pick: Option<PooledSshEntry> = std.mem.replace<Option<PooledSshEntry>>(
+                            mut picked,
+                            .Some(move item),
+                        )
+                        match move prev_pick {
+                            .Some(prev) => kept.push_linear(move prev),
+                            .None => (),
+                        }
+                    } else {
+                        kept.push_linear(move item)
+                    }
+                }
+                Vec.drain_with<PooledSshEntry>(move old_entries, |move extra: PooledSshEntry| -> () {
+                    dead.push_linear(move extra)
+                })
+                let rem: u64 = kept.len_linear()
+                let prev_entries: Vec<PooledSshEntry> = std.mem.replace<Vec<PooledSshEntry>>(
+                    mut st.entries,
+                    move kept,
+                )
+                Vec.drain_with<PooledSshEntry>(move prev_entries, |move extra: PooledSshEntry| -> () {
+                    dead.push_linear(move extra)
+                })
+                (move picked, move dead, evictions, rem)
+            },
+        )
+
+    if evicted_count > 0u64 {
+        let _ = metrics.evictions.fetch_add(evicted_count, .AcqRel)
+    }
+    metrics.idle_sessions.store(remaining_idle, .Release)
+    close_entry_vec(move expired)
+
+    match move chosen_opt {
+        .Some(cand) => {
+            let PooledSshEntry { session, .. } = move cand
+            if session.is_alive() {
+                let _ = metrics.hits.fetch_add(1u64, .AcqRel)
+                (move session, true)
+            } else {
+                let _ = net.cli.Session.kill_and_close(move session)
+                let _ = metrics.evictions.fetch_add(1u64, .AcqRel)
+                let _ = metrics.reconnects.fetch_add(1u64, .AcqRel)
+                let fresh: net.cli.Session = dial_backend_session(pool.backend, device)?
+                (move fresh, false)
+            }
+        },
+        .None => {
+            let _ = metrics.misses.fetch_add(1u64, .AcqRel)
+            let fresh: net.cli.Session = dial_backend_session(pool.backend, device)?
+            (move fresh, false)
+        },
+    }
+}
+
+/// Returns `session` to the per-device idle pool if `outcome == .Clean` and the session is still
+/// alive; otherwise kills and closes it immediately so tainted PTY buffers are never reused.
+pub fn SshSessionPool.checkin(
+    pool: SshSessionPool,
+    metrics: SshPoolMetrics,
+    device: lg.core.DeviceConfig,
+    move session: net.cli.Session,
+    outcome: SessionOutcome,
+    now_unix: i64,
+) needs { pty.PtySys, std.os.Libc } {
+    let s: net.cli.Session = move session
+    if outcome == .Tainted || device.ssh_pool_max_idle == 0u64 || device.ssh_pool_ttl_secs == 0u64 || !s.is_alive() {
+        let _ = net.cli.Session.kill_and_close(move s)
+        return
+    }
+    let fp: str = compute_ssh_fingerprint(device)
+    let entry: PooledSshEntry = PooledSshEntry {
+        device_id: device.id.clone(),
+        fingerprint: fp,
+        ttl_secs: device.ssh_pool_ttl_secs,
+        last_used_unix: now_unix,
+        session: move s,
+    }
+    let max_idle: u64 = device.ssh_pool_max_idle
+    let (overflow, evictions, new_idle): (Vec<PooledSshEntry>, u64, u64) =
+        std.sync.Mutex.with<SshPoolInner, (Vec<PooledSshEntry>, u64, u64)>(
+            pool.state,
+            |mut st: SshPoolInner| -> (Vec<PooledSshEntry>, u64, u64) {
+                let old_entries: Vec<PooledSshEntry> = std.mem.replace<Vec<PooledSshEntry>>(
+                    mut st.entries,
+                    Vec.new_linear<PooledSshEntry>(),
+                )
+                let kept: Vec<PooledSshEntry> = Vec.new_linear<PooledSshEntry>()
+                let dropped: Vec<PooledSshEntry> = Vec.new_linear<PooledSshEntry>()
+                let seen_for_dev: u64 = 1u64 // counting the new `entry` we are inserting
+                let ev: u64 = 0u64
+
+                // Pop from newest to oldest so oldest excess entries for `device.id` are evicted first.
+                while old_entries.try_pop() is .Some(item) {
+                    if item.device_id == device.id {
+                        if seen_for_dev < max_idle {
+                            seen_for_dev += 1u64
+                            kept.push_linear(move item)
+                        } else {
+                            dropped.push_linear(move item)
+                            ev += 1u64
+                        }
+                    } else {
+                        kept.push_linear(move item)
+                    }
+                }
+                Vec.drain_with<PooledSshEntry>(move old_entries, |move extra: PooledSshEntry| -> () {
+                    dropped.push_linear(move extra)
+                })
+                kept.push_linear(move entry)
+                let total_idle: u64 = kept.len_linear()
+                let prev_entries: Vec<PooledSshEntry> = std.mem.replace<Vec<PooledSshEntry>>(
+                    mut st.entries,
+                    move kept,
+                )
+                Vec.drain_with<PooledSshEntry>(move prev_entries, |move extra: PooledSshEntry| -> () {
+                    dropped.push_linear(move extra)
+                })
+                (move dropped, ev, total_idle)
+            },
+        )
+
+    if evictions > 0u64 {
+        let _ = metrics.evictions.fetch_add(evictions, .AcqRel)
+    }
+    metrics.idle_sessions.store(new_idle, .Release)
+    close_entry_vec(move overflow)
+}
+
+priv fn exec_on_session(
+    mut session: net.cli.Session,
+    device_name: str,
+    commands: [str],
+    policy: PartialPolicy,
+) -> Vec<str> needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { lg.core.Error } {
+    let outputs: Vec<str> = Vec.with_capacity(commands.len())
+    let last_partial_err: Option<lg.core.Error> = .None
+    let tolerate_partial: bool = policy == .ToleratePartial
+    for i in 0..commands.len() {
+        if tolerate_partial && commands.len() > 1u64 {
+            let res: net.cli.CommandResult = session.send_command(commands[i]) catch {
+                e => fail map_net_cli_error(device_name, e)
+            }
+            match res.failed_marker {
+                .None => outputs.push(res.output),
+                .Some(marker) => {
+                    last_partial_err = .Some(.DeviceCommand {
+                        device: device_name.clone(),
+                        internal: "command '${commands[i]}' rejected (${marker})",
+                    })
+                },
+            }
+        } else {
+            let res: net.cli.CommandResult = session.send_command_checked(commands[i]) catch {
+                e => fail map_net_cli_error(device_name, e)
+            }
+            outputs.push(res.output)
+        }
+    }
+    if outputs.is_empty() {
+        if last_partial_err is .Some(err) {
+            fail err
+        }
+    }
+    outputs
+}
+
+/// Executes `commands` using a pooled SSH session for `device`, transparently reconnecting once
+/// if a warm idle session dropped since its last command.
+pub fn SshSessionPool.run_commands(
+    pool: SshSessionPool,
+    metrics: SshPoolMetrics,
+    device: lg.core.DeviceConfig,
+    commands: [str],
+    policy: PartialPolicy,
+) -> Vec<str> needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { lg.core.Error } {
+    let now_unix: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let (session, was_reused): (net.cli.Session, bool) = pool.checkout(metrics, device, now_unix)?
+    match try exec_on_session(mut session, device.name, commands, policy) {
+        .Ok(outs) => {
+            let end_unix: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+            pool.checkin(metrics, device, move session, .Clean, end_unix)
+            outs
+        },
+        .Err(err) => {
+            // Never return a failed/timed-out session to the pool.
+            pool.checkin(metrics, device, move session, .Tainted, now_unix)
+            let should_retry: bool = was_reused && match err {
+                .DeviceConnection { .. } => true,
+                _ => false,
+            }
+            if !should_retry {
+                fail err
+            }
+            let _ = metrics.reconnects.fetch_add(1u64, .AcqRel)
+            let fresh: net.cli.Session = dial_backend_session(pool.backend, device)?
+            match try exec_on_session(mut fresh, device.name, commands, policy) {
+                .Ok(outs2) => {
+                    let end_unix: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+                    pool.checkin(metrics, device, move fresh, .Clean, end_unix)
+                    outs2
+                },
+                .Err(err2) => {
+                    pool.checkin(metrics, device, move fresh, .Tainted, now_unix)
+                    fail err2
+                },
+            }
+        },
+    }
+}
+
+priv fn drain_complete_lines(
+    accumulated: str,
+    sent_cmd: str,
+    mut emitted_up_to: u64,
+    mut skipped_echo: bool,
+    line_out: std.sync.Channel<str>,
+) -> bool {
+    let b: [u8] = accumulated
+    let saw_newline: bool = false
+    let i: u64 = emitted_up_to
+    while i < b.len() {
+        if b[i] == 0x0au8 {
+            saw_newline = true
+            let raw_line: str = accumulated[emitted_up_to..i].clone()
+            let clean_line: str = if raw_line.ends_with("\r") && raw_line.len() > 0u64 {
+                raw_line[0u64..raw_line.len() - 1u64].clone()
+            } else {
+                raw_line
+            }
+            emitted_up_to = i + 1u64
+            i = emitted_up_to
+            if !skipped_echo {
+                let tline: str = clean_line.trim()
+                let tcmd: str = sent_cmd.trim()
+                if tline == tcmd || tline.ends_with(tcmd) {
+                    skipped_echo = true
+                    continue
+                }
+                skipped_echo = true
+            }
+            let _ = line_out.try_send(clean_line)
+        } else {
+            i += 1u64
+        }
+    }
+    saw_newline
+}
+
+priv fn stream_single_command_on_session(
+    mut session: net.cli.Session,
+    device: lg.core.DeviceConfig,
+    command: str,
+    line_out: std.sync.Channel<str>,
+) -> str needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { lg.core.Error } {
+    let profile: net.cli.PlatformProfile = session.profile()
+    let prompt_re: regex.Matcher = regex.Matcher.compile(profile.prompt_pattern, regex.CompileOptions {}) catch {
+        _ => fail .DeviceConnection { device: device.name.clone(), internal: "invalid platform prompt pattern" }
+    }
+    let budget_ms: u64 = if device.timeout_secs == 0u64 {
+        20_000u64
+    } else {
+        device.timeout_secs * 1_000u64
+    }
+    let started_ns: u64 = std.perf.now_ns()
+    let first_expect: str = "(?:${profile.prompt_pattern})|(?:\\n)"
+    let step0: net.cli.CommandResult = session.send_interactive([
+        net.cli.InteractStep {
+            send: command.clone(),
+            expect_pattern: first_expect.clone(),
+            send_newline: true,
+            timeout_ms: budget_ms.to_u32(),
+        },
+    ]) catch {
+        e => fail map_net_cli_error(device.name, e)
+    }
+
+    let accumulated: str = step0.raw
+    let emitted_up_to: u64 = 0u64
+    let skipped_echo: bool = false
+    let prev_had_nl: bool = drain_complete_lines(
+        accumulated,
+        command,
+        mut emitted_up_to,
+        mut skipped_echo,
+        line_out,
+    )
+
+    loop {
+        let final_tail: str = accumulated[emitted_up_to..accumulated.len()].clone()
+        if !final_tail.trim().is_empty() && regex.is_match(prompt_re, final_tail) {
+            break
+        }
+        let elapsed_ms: u64 = (std.perf.now_ns() - started_ns) / 1_000_000u64
+        if elapsed_ms >= budget_ms {
+            fail .DeviceTimeout {
+                device: device.name.clone(),
+                internal: "streaming command timed out",
+            }
+        }
+        let rem_ms: u32 = (budget_ms - elapsed_ms).to_u32()
+        let next_expect: str = if prev_had_nl {
+            "(?:\\n)|(?:[>#\\$] ?$)"
+        } else {
+            first_expect.clone()
+        }
+        let step_res: net.cli.CommandResult = session.send_interactive([
+            net.cli.InteractStep {
+                send: "",
+                expect_pattern: next_expect,
+                send_newline: false,
+                timeout_ms: rem_ms,
+            },
+        ]) catch {
+            e => fail map_net_cli_error(device.name, e)
+        }
+        accumulated.push(step_res.raw)
+        prev_had_nl = drain_complete_lines(
+            accumulated,
+            command,
+            mut emitted_up_to,
+            mut skipped_echo,
+            line_out,
+        )
+    }
+
+    let body_with_echo: str = accumulated[0u64..emitted_up_to].clone()
+    let cleaned: str = net.cli.extract_command_output(body_with_echo, command, body_with_echo.len())
+    if net.cli.find_error_marker(cleaned, profile.error_markers.view_of()) is .Some(marker) {
+        fail .DeviceCommand {
+            device: device.name.clone(),
+            internal: "command '${command}' rejected (${marker})",
+        }
+    }
+    cleaned
+}
+
+/// Executes `commands` on a pooled SSH session while streaming each completed output line to
+/// `line_out` as it arrives from the router PTY.
+pub fn SshSessionPool.run_commands_streaming(
+    pool: SshSessionPool,
+    metrics: SshPoolMetrics,
+    device: lg.core.DeviceConfig,
+    commands: [str],
+    policy: PartialPolicy,
+    line_out: std.sync.Channel<str>,
+) -> Vec<str> needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { lg.core.Error } {
+    if commands.len() != 1u64 {
+        let outs: Vec<str> = pool.run_commands(metrics, device, commands, policy)?
+        for i in 0..outs.len() {
+            let lines: Vec<str> = outs[i].lines()
+            for j in 0..lines.len() {
+                let _ = line_out.try_send(lines[j].clone())
+            }
+        }
+        return outs
+    }
+    let now_unix: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let (session, was_reused): (net.cli.Session, bool) = pool.checkout(metrics, device, now_unix)?
+    match try stream_single_command_on_session(mut session, device, commands[0], line_out) {
+        .Ok(out) => {
+            let end_unix: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+            pool.checkin(metrics, device, move session, .Clean, end_unix)
+            [out]
+        },
+        .Err(err) => {
+            pool.checkin(metrics, device, move session, .Tainted, now_unix)
+            let should_retry: bool = was_reused && match err {
+                .DeviceConnection { .. } => true,
+                _ => false,
+            }
+            if !should_retry {
+                fail err
+            }
+            let _ = metrics.reconnects.fetch_add(1u64, .AcqRel)
+            let fresh: net.cli.Session = dial_backend_session(pool.backend, device)?
+            match try stream_single_command_on_session(mut fresh, device, commands[0], line_out) {
+                .Ok(out2) => {
+                    let end_unix: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+                    pool.checkin(metrics, device, move fresh, .Clean, end_unix)
+                    [out2]
+                },
+                .Err(err2) => {
+                    pool.checkin(metrics, device, move fresh, .Tainted, now_unix)
+                    fail err2
+                },
+            }
+        },
+    }
+}

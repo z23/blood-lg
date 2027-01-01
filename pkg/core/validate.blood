@@ -188,6 +188,42 @@ pub fn ValidatedIpTarget.is_v6(t: ValidatedIpTarget) -> bool {
     }
 }
 
+pub fn ValidatedIpTarget.is_host(t: ValidatedIpTarget) -> bool {
+    match t {
+        .V4 { is_host, .. } | .V6 { is_host, .. } => is_host,
+    }
+}
+
+/// Validates an optional BGP peer summary filter (`"all"`, `"ipv4"`, `"ipv6"`, `"established"`,
+/// `"AS<n>"` / `"<n>"`, or a valid IPv4/IPv6 peer address).
+pub fn validate_bgp_peer_filter(raw: str) -> str fails { Error } {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() || trimmed == "*" {
+        return "all"
+    }
+    validate_target_chars(trimmed, TargetCharPolicy {})?
+    let lower: str = std.text.ascii_lower_str(trimmed)
+    if lower == "all" || lower == "ipv4" || lower == "ipv6" || lower == "established" {
+        return lower
+    }
+    if lower.starts_with("as") && trimmed.len() > 2u64 {
+        let num_part: str = trimmed[2u64..trimmed.len()].clone()
+        if parse_decimal_u64(num_part, 4_294_967_295u64).is_some() {
+            return "as${num_part}"
+        }
+    }
+    if parse_decimal_u64(trimmed, 4_294_967_295u64).is_some() {
+        return "as${trimmed}"
+    }
+    if (try std.sys.IpAddr.parse(trimmed)) is .Ok(ip) {
+        return std.text.show(ip)
+    }
+    fail .Validation {
+        field: "target",
+        message: "BGP peer filter must be 'all', 'ipv4', 'ipv6', 'established', an ASN (e.g. AS65100), or a peer IP address.",
+    }
+}
+
 /// Address-class policy applied to IPv4/IPv6 targets.
 @derive(std.Eq, std.Show, Copy)
 pub struct IpClassPolicy {

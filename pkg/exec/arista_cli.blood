@@ -5,7 +5,7 @@
 /// strict timeout, guaranteed PTY teardown on every exit path, and strictly sanitized public errors.
 namespace lg.exec
 
-/// Shareable device CLI execution seam (live OpenSSH PTY, demo simulator, or test mock).
+/// Shareable device CLI execution seam (pooled/live OpenSSH PTY, stateless eAPI, demo simulator, or test mock).
 pub shareable service DeviceCli {
     fn run_commands(
         device: lg.core.DeviceConfig,
@@ -17,6 +17,13 @@ pub shareable service DeviceCli {
         commands: [str],
         tolerate_partial: bool,
     ) -> Vec<str> fails { lg.core.Error }
+
+    fn run_commands_streaming(
+        device: lg.core.DeviceConfig,
+        commands: [str],
+        tolerate_partial: bool,
+        line_out: std.sync.Channel<str>,
+    ) -> Vec<str> fails { lg.core.Error }
 }
 
 priv fn map_host_key_policy(p: lg.core.SshHostKeyPolicy) -> net.cli.HostKeyPolicy {
@@ -27,8 +34,20 @@ priv fn map_host_key_policy(p: lg.core.SshHostKeyPolicy) -> net.cli.HostKeyPolic
     }
 }
 
-/// Builds `net.cli.SshOptions` for an Arista EOS device, including `known_hosts`, `ProxyJump`,
-/// `enable`, and optional legacy SSH algorithm flags.
+priv fn map_cli_platform(p: lg.core.PlatformKind) -> net.cli.Platform {
+    match p {
+        .AristaEos | .BmpOnly => .AristaEos,
+        .JuniperJunos => .JuniperJunos,
+        .Frr => .Frr,
+        .Bird => .GenericLinux,
+        .CiscoIosXr => .CiscoIosXr,
+        .CiscoNxos => .CiscoNxos,
+    }
+}
+
+/// Builds `net.cli.SshOptions` for a router CLI device (Arista EOS, Juniper Junos, FRRouting,
+/// BIRD/Linux, Cisco IOS-XR, Cisco NX-OS), including `known_hosts`, `ProxyJump`, `enable`, and
+/// optional legacy SSH algorithm flags.
 pub fn build_arista_ssh_options(device: lg.core.DeviceConfig) -> net.cli.SshOptions {
     let extra: Vec<str> = []
     if device.known_hosts_file is .Some(kh) && !kh.is_empty() {
@@ -73,11 +92,11 @@ pub fn build_arista_ssh_options(device: lg.core.DeviceConfig) -> net.cli.SshOpti
         password: device.credential.password.clone(),
         jump_password,
         enable_secret: device.credential.enable_secret.clone(),
-        auto_enable: device.credential.auto_enable,
+        auto_enable: device.credential.auto_enable && (device.platform == .AristaEos || device.platform == .Frr),
         identity_file: device.credential.identity_file.clone(),
         proxy_jump,
         host_key_policy: map_host_key_policy(device.host_key_policy),
-        platform: .AristaEos,
+        platform: map_cli_platform(device.platform),
         timeout_ms,
         connect_timeout_ms: if timeout_ms > 10_000u32 { 10_000u32 } else { timeout_ms },
         extra_args: extra,
@@ -85,7 +104,8 @@ pub fn build_arista_ssh_options(device: lg.core.DeviceConfig) -> net.cli.SshOpti
     }
 }
 
-priv fn map_cli_error(device_name: str, err: net.cli.Error) -> lg.core.Error {
+/// Maps `net.cli.Error` into sanitized `lg.core.Error`.
+pub fn map_net_cli_error(device_name: str, err: net.cli.Error) -> lg.core.Error {
     match err {
         .Timeout { .. } => .DeviceTimeout {
             device: device_name.clone(),
@@ -114,21 +134,34 @@ priv fn map_cli_error(device_name: str, err: net.cli.Error) -> lg.core.Error {
 priv fn live_run_commands(
     device: lg.core.DeviceConfig,
     commands: [str],
-    tolerate_partial: bool,
-) -> Vec<str> needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { lg.core.Error } {
+    policy: PartialPolicy,
+) -> Vec<str> needs {
+    pty.PtySys, std.os.Libc, std.sys.Clock,
+    std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls
+} fails { lg.core.Error } {
+    if device.transport == .AristaEapi {
+        let fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig {
+            allow_http: true,
+            allow_private_ips: true,
+        }
+        return provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+            run_eapi_commands(device, commands, policy)?
+        }
+    }
     let opts: net.cli.SshOptions = build_arista_ssh_options(device)
     let session: net.cli.Session = net.cli.Session.connect_ssh(opts) catch {
-        e => fail map_cli_error(device.name, e)
+        e => fail map_net_cli_error(device.name, e)
     }
     defer {
         let _ = net.cli.Session.close(move session)
     }
     let outputs: Vec<str> = Vec.with_capacity(commands.len())
     let last_partial_err: Option<lg.core.Error> = .None
+    let tolerate_partial: bool = policy == .ToleratePartial
     for i in 0..commands.len() {
         if tolerate_partial && commands.len() > 1u64 {
             let res: net.cli.CommandResult = session.send_command(commands[i]) catch {
-                e => fail map_cli_error(device.name, e)
+                e => fail map_net_cli_error(device.name, e)
             }
             match res.failed_marker {
                 .None => outputs.push(res.output),
@@ -141,7 +174,7 @@ priv fn live_run_commands(
             }
         } else {
             let res: net.cli.CommandResult = session.send_command_checked(commands[i]) catch {
-                e => fail map_cli_error(device.name, e)
+                e => fail map_net_cli_error(device.name, e)
             }
             outputs.push(res.output)
         }
@@ -154,13 +187,25 @@ priv fn live_run_commands(
     outputs
 }
 
-/// Live production `DeviceCli` layer backed by `net.cli.Session.connect_ssh`.
-pub layer DeviceCli.Live: DeviceCli needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
+priv fn push_outputs_to_channel(outputs: [str], line_out: std.sync.Channel<str>) {
+    for i in 0..outputs.len() {
+        let lines: Vec<str> = outputs[i].lines()
+        for j in 0..lines.len() {
+            let _ = line_out.try_send(lines[j].clone())
+        }
+    }
+}
+
+/// Live one-shot `DeviceCli` layer backed by `net.cli.Session.connect_ssh` and stateless Arista eAPI.
+pub layer DeviceCli.Live: DeviceCli needs {
+    pty.PtySys, std.os.Libc, std.sys.Clock,
+    std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls
+} {
     fn run_commands(
         device: lg.core.DeviceConfig,
         commands: [str],
     ) -> Vec<str> fails { lg.core.Error } {
-        live_run_commands(device, commands, false)?
+        live_run_commands(device, commands, .Strict)?
     }
 
     fn run_commands_with_policy(
@@ -168,7 +213,94 @@ pub layer DeviceCli.Live: DeviceCli needs { pty.PtySys, std.os.Libc, std.sys.Clo
         commands: [str],
         tolerate_partial: bool,
     ) -> Vec<str> fails { lg.core.Error } {
-        live_run_commands(device, commands, tolerate_partial)?
+        let policy: PartialPolicy = if tolerate_partial { .ToleratePartial } else { .Strict }
+        live_run_commands(device, commands, policy)?
+    }
+
+    fn run_commands_streaming(
+        device: lg.core.DeviceConfig,
+        commands: [str],
+        tolerate_partial: bool,
+        line_out: std.sync.Channel<str>,
+    ) -> Vec<str> fails { lg.core.Error } {
+        let policy: PartialPolicy = if tolerate_partial { .ToleratePartial } else { .Strict }
+        let outs: Vec<str> = live_run_commands(device, commands, policy)?
+        push_outputs_to_channel(outs, line_out)
+        outs
+    }
+}
+
+priv fn pooled_run_commands(
+    pool: SshSessionPool,
+    metrics: SshPoolMetrics,
+    device: lg.core.DeviceConfig,
+    commands: [str],
+    policy: PartialPolicy,
+) -> Vec<str> needs {
+    pty.PtySys, std.os.Libc, std.sys.Clock,
+    std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls
+} fails { lg.core.Error } {
+    if device.transport == .AristaEapi {
+        let fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig {
+            allow_http: true,
+            allow_private_ips: true,
+        }
+        return provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+            run_eapi_commands(device, commands, policy)?
+        }
+    }
+    pool.run_commands(metrics, device, commands, policy)?
+}
+
+priv fn pooled_run_commands_streaming(
+    pool: SshSessionPool,
+    metrics: SshPoolMetrics,
+    device: lg.core.DeviceConfig,
+    commands: [str],
+    policy: PartialPolicy,
+    line_out: std.sync.Channel<str>,
+) -> Vec<str> needs {
+    pty.PtySys, std.os.Libc, std.sys.Clock,
+    std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls
+} fails { lg.core.Error } {
+    if device.transport == .AristaEapi {
+        let outs: Vec<str> = pooled_run_commands(pool, metrics, device, commands, policy)?
+        push_outputs_to_channel(outs, line_out)
+        return outs
+    }
+    pool.run_commands_streaming(metrics, device, commands, policy, line_out)?
+}
+
+/// Production `DeviceCli` layer backed by warm per-device `SshSessionPool` + stateless Arista eAPI,
+/// with incremental PTY line streaming for `traceroute` and `ping`.
+pub layer DeviceCli.Pooled(pool: SshSessionPool, metrics: SshPoolMetrics): DeviceCli needs {
+    pty.PtySys, std.os.Libc, std.sys.Clock,
+    std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls
+} {
+    fn run_commands(
+        device: lg.core.DeviceConfig,
+        commands: [str],
+    ) -> Vec<str> fails { lg.core.Error } {
+        pooled_run_commands(pool, metrics, device, commands, .Strict)?
+    }
+
+    fn run_commands_with_policy(
+        device: lg.core.DeviceConfig,
+        commands: [str],
+        tolerate_partial: bool,
+    ) -> Vec<str> fails { lg.core.Error } {
+        let policy: PartialPolicy = if tolerate_partial { .ToleratePartial } else { .Strict }
+        pooled_run_commands(pool, metrics, device, commands, policy)?
+    }
+
+    fn run_commands_streaming(
+        device: lg.core.DeviceConfig,
+        commands: [str],
+        tolerate_partial: bool,
+        line_out: std.sync.Channel<str>,
+    ) -> Vec<str> fails { lg.core.Error } {
+        let policy: PartialPolicy = if tolerate_partial { .ToleratePartial } else { .Strict }
+        pooled_run_commands_streaming(pool, metrics, device, commands, policy, line_out)?
     }
 }
 
@@ -183,10 +315,11 @@ priv fn mock_run_commands(
     replies: [MockCliReply],
     device: lg.core.DeviceConfig,
     commands: [str],
-    tolerate_partial: bool,
+    policy: PartialPolicy,
 ) -> Vec<str> fails { lg.core.Error } {
     let out: Vec<str> = Vec.with_capacity(commands.len())
     let last_err: Option<lg.core.Error> = .None
+    let tolerate_partial: bool = policy == .ToleratePartial
     for i in 0..commands.len() {
         let cmd: str = commands[i]
         let found: Option<str> = for j in 0..replies.len() {
@@ -223,7 +356,7 @@ pub layer DeviceCli.Mock(replies: Vec<MockCliReply>): DeviceCli {
         device: lg.core.DeviceConfig,
         commands: [str],
     ) -> Vec<str> fails { lg.core.Error } {
-        mock_run_commands(replies, device, commands, false)?
+        mock_run_commands(replies, device, commands, .Strict)?
     }
 
     fn run_commands_with_policy(
@@ -231,7 +364,20 @@ pub layer DeviceCli.Mock(replies: Vec<MockCliReply>): DeviceCli {
         commands: [str],
         tolerate_partial: bool,
     ) -> Vec<str> fails { lg.core.Error } {
-        mock_run_commands(replies, device, commands, tolerate_partial)?
+        let policy: PartialPolicy = if tolerate_partial { .ToleratePartial } else { .Strict }
+        mock_run_commands(replies, device, commands, policy)?
+    }
+
+    fn run_commands_streaming(
+        device: lg.core.DeviceConfig,
+        commands: [str],
+        tolerate_partial: bool,
+        line_out: std.sync.Channel<str>,
+    ) -> Vec<str> fails { lg.core.Error } {
+        let policy: PartialPolicy = if tolerate_partial { .ToleratePartial } else { .Strict }
+        let outs: Vec<str> = mock_run_commands(replies, device, commands, policy)?
+        push_outputs_to_channel(outs, line_out)
+        outs
     }
 }
 
@@ -244,7 +390,14 @@ priv fn demo_run_commands(
     let out: Vec<str> = Vec.with_capacity(commands.len())
     for i in 0..commands.len() {
         let cmd: str = commands[i]
-        if cmd.starts_with("show ") && cmd.contains("| json") {
+        if cmd.starts_with("show ") && cmd.contains("summary") && cmd.contains("| json") {
+            let is_v6_sum: bool = cmd.contains("ipv6")
+            if is_v6_sum {
+                out.push("{\"vrfs\":{\"${vrf_name}\":{\"vrf\":\"${vrf_name}\",\"routerId\":\"203.0.113.12\",\"asn\":\"65000\",\"peers\":{\"2001:db8:100::1\":{\"asn\":\"65100\",\"routerId\":\"198.51.100.1\",\"peerState\":\"Established\",\"prefixReceived\":198412,\"prefixAccepted\":198412,\"upDownTime\":${now_unix - 86400i64},\"description\":\"IXP-SYD-V6\"}}}}}")
+            } else {
+                out.push("{\"vrfs\":{\"${vrf_name}\":{\"vrf\":\"${vrf_name}\",\"routerId\":\"203.0.113.12\",\"asn\":\"65000\",\"peers\":{\"198.51.100.1\":{\"asn\":\"65100\",\"routerId\":\"198.51.100.1\",\"peerState\":\"Established\",\"prefixReceived\":942115,\"prefixAccepted\":942110,\"upDownTime\":${now_unix - 3650000i64},\"description\":\"IXP-SYD\"},\"198.51.100.2\":{\"asn\":\"3356\",\"routerId\":\"198.51.100.2\",\"peerState\":\"Established\",\"prefixReceived\":958402,\"prefixAccepted\":958402,\"upDownTime\":${now_unix - 1690000i64},\"description\":\"LUMEN-TRANSIT\"}}}}}")
+            }
+        } else if cmd.starts_with("show ") && cmd.contains("| json") {
             out.push(demo_arista_bgp_json(vrf_name, cmd, now_unix))
         } else if cmd.starts_with("traceroute ") || cmd.starts_with("traceroute6 ") {
             out.push(demo_arista_traceroute(device, cmd))
@@ -275,6 +428,17 @@ pub layer DeviceCli.Demo: DeviceCli needs { std.sys.Clock } {
         _tolerate_partial: bool,
     ) -> Vec<str> fails { lg.core.Error } {
         demo_run_commands(device, commands)
+    }
+
+    fn run_commands_streaming(
+        device: lg.core.DeviceConfig,
+        commands: [str],
+        _tolerate_partial: bool,
+        line_out: std.sync.Channel<str>,
+    ) -> Vec<str> fails { lg.core.Error } {
+        let outs: Vec<str> = demo_run_commands(device, commands)
+        push_outputs_to_channel(outs, line_out)
+        outs
     }
 }
 

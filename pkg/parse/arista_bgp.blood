@@ -89,21 +89,26 @@ pub fn parse_as_path_str(raw: str) -> (Vec<u32>, bool) {
     (asns, ends_set)
 }
 
-priv fn map_eos_rpki(validity: str) -> lg.core.RovStatus {
-    if validity == "valid" { return .Valid }
-    if validity == "invalid" { return .Invalid }
-    if validity == "notFound" || validity == "unknown" { return .Unknown }
+/// Maps vendor RPKI origin-validation strings (`"valid"`, `"invalid"`, `"notFound"`, `"unknown"`, etc.)
+/// into [[lg.core.RovStatus]].
+pub fn map_rpki_validity_str(validity: str) -> lg.core.RovStatus {
+    let lower: str = std.text.ascii_lower_str(validity.trim())
+    if lower == "valid" { return .Valid }
+    if lower == "invalid" { return .Invalid }
+    if lower == "notfound" || lower == "not-found" || lower == "not_found" || lower == "unknown" {
+        return .Unknown
+    }
     .Unverified
 }
 
-priv fn json_str_or(obj: std.json.Value, key: str, fallback: str) -> str {
+pub fn json_str_or(obj: std.json.Value, key: str, fallback: str) -> str {
     match obj.get_view(key) {
         .Some(v) => v.as_str() ?? fallback.clone(),
         .None => fallback.clone(),
     }
 }
 
-priv fn json_u32_or(obj: std.json.Value, key: str, fallback: u32) -> u32 {
+pub fn json_u32_or(obj: std.json.Value, key: str, fallback: u32) -> u32 {
     match obj.get_view(key) {
         .Some(v) => match v.as_u64() {
             .Some(n) => if n <= 4_294_967_295u64 { n.to_u32() } else { fallback },
@@ -119,21 +124,21 @@ priv fn json_u32_or(obj: std.json.Value, key: str, fallback: u32) -> u32 {
     }
 }
 
-priv fn json_i64_or(obj: std.json.Value, key: str, fallback: i64) -> i64 {
+pub fn json_i64_or(obj: std.json.Value, key: str, fallback: i64) -> i64 {
     match obj.get_view(key) {
         .Some(v) => v.as_i64() ?? fallback,
         .None => fallback,
     }
 }
 
-priv fn json_bool_or(obj: std.json.Value, key: str, fallback: bool) -> bool {
+pub fn json_opt_bool(obj: std.json.Value, key: str) -> Option<bool> {
     match obj.get_view(key) {
-        .Some(v) => v.as_bool() ?? fallback,
-        .None => fallback,
+        .Some(v) => v.as_bool(),
+        .None => .None,
     }
 }
 
-priv fn json_object_keys(v: std.json.Value) -> Vec<str> {
+pub fn json_object_keys(v: std.json.Value) -> Vec<str> {
     let out: Vec<str> = []
     match v {
         .Object { keys, .. } => {
@@ -146,7 +151,7 @@ priv fn json_object_keys(v: std.json.Value) -> Vec<str> {
     out
 }
 
-priv fn extract_string_array(obj: std.json.Value, key: str) -> Vec<str> {
+pub fn extract_string_array(obj: std.json.Value, key: str) -> Vec<str> {
     let out: Vec<str> = []
     let .Some(arr) = obj.get_view(key) else { return out }
     let n: u64 = arr.len()
@@ -162,7 +167,7 @@ priv fn extract_string_array(obj: std.json.Value, key: str) -> Vec<str> {
     out
 }
 
-priv fn format_as_path_display(asns: [u32], raw: str) -> str {
+pub fn format_as_path_display(asns: [u32], raw: str) -> str {
     let trimmed: str = raw.trim()
     if !trimmed.is_empty() {
         return trimmed
@@ -288,15 +293,15 @@ priv fn parse_eos_path(
     }
 
     let active: bool = match path_obj.get_view("routeType") {
-        .Some(rt) => json_bool_or(rt, "active", false),
+        .Some(rt) => json_opt_bool(rt, "active") ?? false,
         .None => false,
     }
     let valid: bool = match path_obj.get_view("routeType") {
-        .Some(rt) => json_bool_or(rt, "valid", true),
+        .Some(rt) => json_opt_bool(rt, "valid") ?? true,
         .None => true,
     }
     let suppressed: bool = match path_obj.get_view("routeType") {
-        .Some(rt) => json_bool_or(rt, "suppressed", false),
+        .Some(rt) => json_opt_bool(rt, "suppressed") ?? false,
         .None => false,
     }
     let origin_str: str = match path_obj.get_view("routeType") {
@@ -304,7 +309,7 @@ priv fn parse_eos_path(
         .None => "IGP",
     }
     let rov: lg.core.RovStatus = match path_obj.get_view("routeType") {
-        .Some(rt) => map_eos_rpki(json_str_or(rt, "originValidity", "notVerified")),
+        .Some(rt) => map_rpki_validity_str(json_str_or(rt, "originValidity", "notVerified")),
         .None => .Unverified,
     }
 
@@ -359,7 +364,8 @@ priv fn parse_eos_path(
     }
 }
 
-priv fn extract_json_object(raw: str) -> str {
+/// Extracts the outermost JSON object `{ ... }` from CLI output (skipping any pre-JSON banner lines).
+pub fn extract_json_object(raw: str) -> str {
     let b: [u8] = raw
     // Prefer a `{` that starts at column 0 of a line (skipping any `{...}` inside pre-JSON banners).
     let line_brace: Option<u64> = for i in 0..b.len() {

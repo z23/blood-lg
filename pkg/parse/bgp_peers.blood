@@ -1,0 +1,355 @@
+/// Multi-vendor BGP peer / neighbor summary parser (`namespace lg.parse`).
+///
+/// Normalizes Arista EOS `show ip[v6] bgp summary | json`, FRRouting `show bgp summary json`,
+/// Juniper Junos `show bgp summary | display json`, Cisco NX-OS `show bgp all summary | json`,
+/// BIRD 2 `show protocols all`, and Cisco/Arista/FRR tabular `Neighbor V AS ...` outputs into
+/// a unified [[lg.core.BgpPeerTable]], applying optional peer filters (`all`, `ipv4`, `ipv6`,
+/// `established`, `as<N>`, or `<peer_ip>`). Pure, zero FFI.
+namespace lg.parse
+
+/// Returns `true` when `peer` matches `filter_spec` (`"all"`, `"ipv4"`, `"ipv6"`, `"established"`,
+/// `"as<N>"`, or exact `peer_addr`).
+pub fn peer_matches_filter(peer: lg.core.BgpPeerSummary, filter_spec: str) -> bool {
+    if filter_spec.is_empty() || filter_spec == "all" {
+        return true
+    }
+    if filter_spec == "ipv4" {
+        return !peer.peer_addr.contains(":")
+    }
+    if filter_spec == "ipv6" {
+        return peer.peer_addr.contains(":")
+    }
+    if filter_spec == "established" {
+        let lower: str = std.text.ascii_lower_str(peer.state)
+        return lower.starts_with("estab") || lower == "up"
+    }
+    if filter_spec.starts_with("as") && filter_spec.len() > 2u64 {
+        if parse_asn_str(filter_spec[2u64..filter_spec.len()]) is .Some(wanted_asn) {
+            return peer.peer_asn == wanted_asn
+        }
+    }
+    peer.peer_addr == filter_spec
+}
+
+priv fn upsert_peer_row(mut list: Vec<lg.core.BgpPeerSummary>, row: lg.core.BgpPeerSummary) {
+    for i in 0..list.len() {
+        if list[i].peer_addr == row.peer_addr {
+            if row.prefixes_v4 > 0u64 { list[i].prefixes_v4 = row.prefixes_v4 }
+            if row.prefixes_v6 > 0u64 { list[i].prefixes_v6 = row.prefixes_v6 }
+            list[i].prefixes_total = list[i].prefixes_v4 + list[i].prefixes_v6
+            if list[i].prefixes_total == 0u64 && row.prefixes_total > 0u64 {
+                list[i].prefixes_total = row.prefixes_total
+            }
+            if list[i].peer_asn == 0u32 && row.peer_asn > 0u32 { list[i].peer_asn = row.peer_asn }
+            if list[i].peer_rid.is_empty() && !row.peer_rid.is_empty() { list[i].peer_rid = row.peer_rid.clone() }
+            if list[i].description.is_empty() && !row.description.is_empty() { list[i].description = row.description.clone() }
+            if row.uptime_secs > list[i].uptime_secs { list[i].uptime_secs = row.uptime_secs }
+            return
+        }
+    }
+    list.push(row.clone())
+}
+
+priv fn finalize_peer_table(
+    move table: lg.core.BgpPeerTable,
+    raw_peers: [lg.core.BgpPeerSummary],
+    filter_spec: str,
+) -> lg.core.BgpPeerTable {
+    let estab: u64 = 0u64
+    for i in 0..raw_peers.len() {
+        let p: lg.core.BgpPeerSummary = raw_peers[i]
+        if !peer_matches_filter(p, filter_spec) {
+            continue
+        }
+        let lower: str = std.text.ascii_lower_str(p.state)
+        if lower.starts_with("estab") || lower == "up" {
+            estab += 1u64
+        }
+        table.peers.push(p.clone())
+    }
+    table.total_peers = table.peers.len()
+    table.established_peers = estab
+    move table
+}
+
+priv fn parse_arista_peers_doc(
+    root: std.json.Value,
+    fallback_vrf: str,
+    now_unix: i64,
+    mut table: lg.core.BgpPeerTable,
+    mut peers_acc: Vec<lg.core.BgpPeerSummary>,
+) -> bool {
+    let .Some(vrfs_obj) = root.get_view("vrfs") else { return false }
+    let vrf_keys: Vec<str> = json_object_keys(vrfs_obj)
+    if vrf_keys.is_empty() { return true }
+    let chosen_vrf: str = for k in 0..vrf_keys.len() {
+        if vrf_keys[k] == fallback_vrf { break vrf_keys[k].clone() }
+    } else {
+        vrf_keys[0].clone()
+    }
+    let .Some(vobj) = vrfs_obj.get_view(chosen_vrf) else { return true }
+    let vname: str = json_str_or(vobj, "vrf", chosen_vrf)
+    if !vname.is_empty() { table.vrf = vname }
+    let rid: str = json_str_or(vobj, "routerId", "")
+    if !rid.is_empty() && table.router_id.is_empty() { table.router_id = rid }
+    let las: u32 = json_u32_or(vobj, "asn", 0u32)
+    if las > 0u32 && table.local_asn == 0u32 { table.local_asn = las }
+
+    let .Some(peers_obj) = vobj.get_view("peers") else { return true }
+    let pkeys: Vec<str> = json_object_keys(peers_obj)
+    for pi in 0..pkeys.len() {
+        let paddr: str = pkeys[pi]
+        let .Some(pobj) = peers_obj.get_view(paddr) else { continue }
+        let pstate: str = json_str_or(pobj, "peerState", "Idle")
+        let pfx_rcvd: u64 = json_u32_or(pobj, "prefixReceived", 0u32).to_u64()
+        let pfx_acc: u64 = json_u32_or(pobj, "prefixAccepted", pfx_rcvd.to_u32()).to_u64()
+        let up_ts: i64 = json_i64_or(pobj, "upDownTime", 0i64)
+        let uptime: i64 = if up_ts > 1_000_000_000i64 && now_unix > up_ts {
+            now_unix - up_ts
+        } else if up_ts > 0i64 && up_ts <= 1_000_000_000i64 {
+            up_ts
+        } else {
+            0i64
+        }
+        let is_v6: bool = paddr.contains(":")
+        upsert_peer_row(mut peers_acc, lg.core.BgpPeerSummary {
+            peer_addr: paddr.clone(),
+            peer_asn: json_u32_or(pobj, "asn", 0u32),
+            peer_rid: json_str_or(pobj, "routerId", ""),
+            state: pstate,
+            uptime_secs: uptime,
+            prefixes_v4: if is_v6 { 0u64 } else { pfx_acc },
+            prefixes_v6: if is_v6 { pfx_acc } else { 0u64 },
+            prefixes_total: pfx_acc,
+            rejected_prefixes: if pfx_rcvd > pfx_acc { pfx_rcvd - pfx_acc } else { 0u64 },
+            description: json_str_or(pobj, "description", ""),
+        })
+    }
+    true
+}
+
+priv fn parse_frr_peers_doc(
+    root: std.json.Value,
+    mut table: lg.core.BgpPeerTable,
+    mut peers_acc: Vec<lg.core.BgpPeerSummary>,
+) -> bool {
+    let af_keys: Vec<str> = ["ipv4Unicast", "ipv6Unicast"]
+    let matched_any: bool = false
+    for ai in 0..af_keys.len() {
+        let .Some(af_obj) = root.get_view(af_keys[ai]) else { continue }
+        matched_any = true
+        let rid: str = json_str_or(af_obj, "routerId", "")
+        if !rid.is_empty() && table.router_id.is_empty() { table.router_id = rid }
+        let las: u32 = json_u32_or(af_obj, "as", 0u32)
+        if las > 0u32 && table.local_asn == 0u32 { table.local_asn = las }
+        let vname: str = json_str_or(af_obj, "vrfName", "")
+        if !vname.is_empty() { table.vrf = vname }
+
+        let .Some(peers_obj) = af_obj.get_view("peers") else { continue }
+        let pkeys: Vec<str> = json_object_keys(peers_obj)
+        for pi in 0..pkeys.len() {
+            let paddr: str = pkeys[pi]
+            let .Some(pobj) = peers_obj.get_view(paddr) else { continue }
+            let pfx: u64 = json_u32_or(pobj, "pfxRcd", 0u32).to_u64()
+            let uptime_ms: i64 = json_i64_or(pobj, "peerUptimeMsec", 0i64)
+            let is_v6_af: bool = ai == 1u64 || paddr.contains(":")
+            upsert_peer_row(mut peers_acc, lg.core.BgpPeerSummary {
+                peer_addr: paddr.clone(),
+                peer_asn: json_u32_or(pobj, "remoteAs", 0u32),
+                peer_rid: json_str_or(pobj, "idType", ""),
+                state: json_str_or(pobj, "state", "Idle"),
+                uptime_secs: if uptime_ms > 0i64 { uptime_ms / 1000i64 } else { 0i64 },
+                prefixes_v4: if is_v6_af { 0u64 } else { pfx },
+                prefixes_v6: if is_v6_af { pfx } else { 0u64 },
+                prefixes_total: pfx,
+                description: json_str_or(pobj, "desc", ""),
+            })
+        }
+    }
+    matched_any
+}
+
+priv fn parse_tabular_bgp_peers(
+    text: str,
+    mut table: lg.core.BgpPeerTable,
+    mut peers_acc: Vec<lg.core.BgpPeerSummary>,
+) {
+    let lines: Vec<str> = text.lines()
+    for li in 0..lines.len() {
+        let trimmed: str = lines[li].trim()
+        if trimmed.is_empty() { continue }
+        if trimmed.starts_with("Router identifier ") || trimmed.starts_with("BGP router identifier ") {
+            let parts: Vec<str> = trimmed.split(",")
+            for pi in 0..parts.len() {
+                let p: str = parts[pi].trim()
+                if p.starts_with("Router identifier ") && table.router_id.is_empty() {
+                    table.router_id = p[18u64..p.len()].trim().clone()
+                } else if p.starts_with("BGP router identifier ") && table.router_id.is_empty() {
+                    table.router_id = p[22u64..p.len()].trim().clone()
+                } else if p.starts_with("local AS number ") && table.local_asn == 0u32 {
+                    if parse_asn_str(p[16u64..p.len()]) is .Some(las) { table.local_asn = las }
+                }
+            }
+            continue
+        }
+        // Row starting with an IPv4 or IPv6 neighbor address:
+        // Cisco/FRR:  `198.51.100.1  0  65100  12000  11000  100  0  0  12d03h  512000`
+        // Arista EOS: `198.51.100.1  4  65100  98412  12041    0  0  0  42d07h  Estab   942110 ...`
+        let raw_toks: Vec<str> = trimmed.clone().split(" ")
+        let toks: Vec<str> = []
+        for ti in 0..raw_toks.len() {
+            let t: str = raw_toks[ti].trim()
+            if !t.is_empty() { toks.push(t.clone()) }
+        }
+        if toks.len() < 10u64 { continue }
+        if (try std.sys.IpAddr.parse(toks[0])).is_err() { continue }
+        let .Some(peer_asn) = parse_asn_str(toks[2]) else { continue }
+        let state_or_pfx: str = toks[9]
+        let pstate: str = "Established"
+        let pfx_count: u64 = 0u64
+        if parse_asn_str(state_or_pfx) is .Some(n) {
+            // IOS-XR / Cisco / FRR tabular prints PfxRcd directly in State/PfxRcd column when Established!
+            pstate = "Established"
+            pfx_count = n.to_u64()
+        } else {
+            pstate = if std.text.ascii_lower_str(state_or_pfx).starts_with("estab") {
+                "Established"
+            } else {
+                state_or_pfx.clone()
+            }
+            if toks.len() >= 11u64 {
+                if parse_asn_str(toks[10]) is .Some(n2) { pfx_count = n2.to_u64() }
+            }
+        }
+        let is_v6: bool = toks[0].contains(":")
+        upsert_peer_row(mut peers_acc, lg.core.BgpPeerSummary {
+            peer_addr: toks[0].clone(),
+            peer_asn,
+            state: pstate,
+            prefixes_v4: if is_v6 { 0u64 } else { pfx_count },
+            prefixes_v6: if is_v6 { pfx_count } else { 0u64 },
+            prefixes_total: pfx_count,
+        })
+    }
+}
+
+priv fn parse_bird_protocols_peers(
+    text: str,
+    mut peers_acc: Vec<lg.core.BgpPeerSummary>,
+) {
+    let lines: Vec<str> = text.lines()
+    let in_bgp: bool = false
+    let cur_name: str = ""
+    let cur_state: str = "Idle"
+    let cur_addr: str = ""
+    let cur_asn: u32 = 0u32
+    let cur_routes: u64 = 0u64
+
+    for li in 0..lines.len() {
+        let raw_line: str = lines[li]
+        let trimmed: str = raw_line.trim()
+        if trimmed.is_empty() { continue }
+        let lb: [u8] = raw_line
+        let indented: bool = lb[0] == 0x20u8 || lb[0] == 0x09u8
+        if !indented {
+            if in_bgp && !cur_addr.is_empty() {
+                let is_v6: bool = cur_addr.contains(":")
+                upsert_peer_row(mut peers_acc, lg.core.BgpPeerSummary {
+                    peer_addr: cur_addr.clone(),
+                    peer_asn: cur_asn,
+                    state: cur_state.clone(),
+                    prefixes_v4: if is_v6 { 0u64 } else { cur_routes },
+                    prefixes_v6: if is_v6 { cur_routes } else { 0u64 },
+                    prefixes_total: cur_routes,
+                    description: cur_name.clone(),
+                })
+            }
+            in_bgp = false
+            cur_addr = ""
+            cur_asn = 0u32
+            cur_routes = 0u64
+            let raw_toks: Vec<str> = trimmed.clone().split(" ")
+            let toks: Vec<str> = []
+            for ti in 0..raw_toks.len() {
+                let t: str = raw_toks[ti].trim()
+                if !t.is_empty() { toks.push(t.clone()) }
+            }
+            if toks.len() >= 4u64 && toks[1] == "BGP" {
+                in_bgp = true
+                cur_name = toks[0].clone()
+                cur_state = if toks.len() >= 6u64 { toks[5].clone() } else { toks[3].clone() }
+            }
+            continue
+        }
+        if in_bgp {
+            if trimmed.starts_with("Neighbor address:") {
+                cur_addr = trimmed[17u64..trimmed.len()].trim().clone()
+            } else if trimmed.starts_with("Neighbor AS:") {
+                if parse_asn_str(trimmed[12u64..trimmed.len()]) is .Some(a) { cur_asn = a }
+            } else if trimmed.starts_with("BGP state:") {
+                cur_state = trimmed[10u64..trimmed.len()].trim().clone()
+            } else if trimmed.starts_with("Routes:") {
+                // `Routes: 42 imported, 10 exported, 42 preferred`
+                let rrest: str = trimmed[7u64..trimmed.len()].trim().clone()
+                let rtoks: Vec<str> = rrest.split(" ")
+                if !rtoks.is_empty() {
+                    if parse_asn_str(rtoks[0]) is .Some(rc) { cur_routes = rc.to_u64() }
+                }
+            }
+        }
+    }
+    if in_bgp && !cur_addr.is_empty() {
+        let is_v6: bool = cur_addr.contains(":")
+        upsert_peer_row(mut peers_acc, lg.core.BgpPeerSummary {
+            peer_addr: cur_addr,
+            peer_asn: cur_asn,
+            state: cur_state,
+            prefixes_v4: if is_v6 { 0u64 } else { cur_routes },
+            prefixes_v6: if is_v6 { cur_routes } else { 0u64 },
+            prefixes_total: cur_routes,
+            description: cur_name,
+        })
+    }
+}
+
+/// Parses router CLI BGP neighbor summary output across supported vendor platforms into a [[lg.core.BgpPeerTable]].
+pub fn parse_platform_bgp_peers(
+    platform: lg.core.PlatformKind,
+    responses: [str],
+    now_unix: i64,
+    fallback_vrf: str,
+    local_asn_hint: u32,
+    source_label: str,
+    filter_spec: str,
+) -> lg.core.BgpPeerTable {
+    let table: lg.core.BgpPeerTable = lg.core.BgpPeerTable {
+        vrf: if fallback_vrf.is_empty() { "default" } else { fallback_vrf.clone() },
+        router_id: "",
+        local_asn: local_asn_hint,
+        source: source_label.clone(),
+    }
+    let peers_acc: Vec<lg.core.BgpPeerSummary> = []
+
+    for r in 0..responses.len() {
+        let trimmed: str = responses[r].trim()
+        if trimmed.is_empty() { continue }
+        if platform == .Bird {
+            parse_bird_protocols_peers(trimmed, mut peers_acc)
+            continue
+        }
+        let json_slice: str = extract_json_object(trimmed)
+        if json_slice.starts_with("{") {
+            if (try std.json.Value.parse(json_slice)) is .Ok(root) {
+                if parse_arista_peers_doc(root, fallback_vrf, now_unix, mut table, mut peers_acc) {
+                    continue
+                }
+                if parse_frr_peers_doc(root, mut table, mut peers_acc) {
+                    continue
+                }
+            }
+        }
+        parse_tabular_bgp_peers(trimmed, mut table, mut peers_acc)
+    }
+
+    finalize_peer_table(move table, peers_acc.view_of(), filter_spec)
+}

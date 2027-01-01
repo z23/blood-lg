@@ -156,7 +156,7 @@ pub fn parse_config_toml(text: str) -> Config needs { std.sys.Env } fails { Erro
 
     check_toml_keys(doc, "root", [
         "site", "server", "cache", "rate_limit", "share",
-        "bmp", "rpki", "enrichment", "communities", "directive", "device",
+        "bmp", "bgp", "rpki", "enrichment", "communities", "directive", "device",
     ])?
 
     let cfg: Config = Config {}
@@ -193,13 +193,25 @@ pub fn parse_config_toml(text: str) -> Config needs { std.sys.Env } fails { Erro
     if doc.get_table("server") is .Some(sv) {
         check_toml_keys(sv, "[server]", [
             "bind", "max_body_bytes", "workers", "request_timeout_secs", "cors_origins",
-            "trusted_proxies", "client_ip_header", "metrics_enabled", "metrics_path", "db_path",
+            "trusted_proxies", "trust_forwarded_headers", "client_ip_header",
+            "metrics_enabled", "metrics_path", "metrics_token", "db_path",
         ])?
         let trusted: Vec<str> = get_str_vec(sv, "trusted_proxies")?
         let trusted_final: Vec<str> = if sv.get_array("trusted_proxies").is_some() {
             trusted
         } else {
             cfg.server.trusted_proxies.clone()
+        }
+        let metrics_tok_opt: Option<str> = match sv.get_str("metrics_token") {
+            .Some(raw_tok) => {
+                let expanded_tok: str = expand_env_vars(raw_tok)?
+                if expanded_tok.trim().is_empty() {
+                    .None
+                } else {
+                    .Some(expanded_tok.trim().clone())
+                }
+            },
+            .None => .None,
         }
         let db_raw: str = sv.get_str("db_path") ?? cfg.server.db_path
         cfg.server = ServerConfig {
@@ -209,9 +221,11 @@ pub fn parse_config_toml(text: str) -> Config needs { std.sys.Env } fails { Erro
             request_timeout_secs: get_u64(sv, "request_timeout_secs", cfg.server.request_timeout_secs)?,
             cors_origins: get_str_vec(sv, "cors_origins")?,
             trusted_proxies: trusted_final,
+            trust_forwarded_headers: sv.get_bool("trust_forwarded_headers") ?? cfg.server.trust_forwarded_headers,
             client_ip_header: sv.get_str("client_ip_header") ?? cfg.server.client_ip_header,
             metrics_enabled: sv.get_bool("metrics_enabled") ?? cfg.server.metrics_enabled,
             metrics_path: sv.get_str("metrics_path") ?? cfg.server.metrics_path,
+            metrics_token: metrics_tok_opt,
             db_path: expand_env_vars(db_raw)?,
         }
     }
@@ -260,6 +274,50 @@ pub fn parse_config_toml(text: str) -> Config needs { std.sys.Env } fails { Erro
         }
     }
 
+    // [bgp]
+    if doc.get_table("bgp") is .Some(bgt) {
+        check_toml_keys(bgt, "[bgp]", ["enabled", "listen", "peer"])?
+        let peers: Vec<BgpSpeakerPeerConfig> = []
+        if bgt.get_array("peer") is .Some(parr) {
+            for i in 0..parr.len() {
+                let pt: toml.Value = parr[i]
+                check_toml_keys(pt, "[[bgp.peer]]", [
+                    "id", "router_id", "address", "port", "peer_asn", "local_asn",
+                    "local_bgp_id", "hold_time", "passive", "ipv4_unicast", "ipv6_unicast", "add_path_rx",
+                ])?
+                let .Some(addr_raw) = pt.get_str("address") else {
+                    fail .Config { detail: "[[bgp.peer]] requires 'address'" }
+                }
+                let addr: str = expand_env_vars(addr_raw)?
+                let id_raw: str = pt.get_str("id") ?? slugify(addr)
+                let peer_asn: u32 = get_u32(pt, "peer_asn", 0u32)?
+                if peer_asn == 0u32 {
+                    fail .Config { detail: "[[bgp.peer]] '${id_raw}' requires non-zero 'peer_asn'" }
+                }
+                let rid: str = expand_env_vars(pt.get_str("router_id") ?? addr.clone())?
+                peers.push(BgpSpeakerPeerConfig {
+                    id: id_raw,
+                    router_id: rid,
+                    address: addr,
+                    port: get_u16(pt, "port", 179u16)?,
+                    peer_asn,
+                    local_asn: get_u32(pt, "local_asn", 0u32)?,
+                    local_bgp_id: expand_env_vars(pt.get_str("local_bgp_id") ?? "127.0.0.1")?,
+                    hold_time: get_u16(pt, "hold_time", 90u16)?,
+                    passive: pt.get_bool("passive") ?? false,
+                    ipv4_unicast: pt.get_bool("ipv4_unicast") ?? true,
+                    ipv6_unicast: pt.get_bool("ipv6_unicast") ?? true,
+                    add_path_rx: pt.get_bool("add_path_rx") ?? true,
+                })
+            }
+        }
+        cfg.bgp = BgpSpeakerConfig {
+            enabled: bgt.get_bool("enabled") ?? cfg.bgp.enabled,
+            listen: expand_env_vars(bgt.get_str("listen") ?? "")?,
+            peers,
+        }
+    }
+
     // [rpki]
     if doc.get_table("rpki") is .Some(rt) {
         check_toml_keys(rt, "[rpki]", ["enabled", "rtr_server", "refresh_secs", "aspa_enabled", "provider_asns", "aspa_default_role"])?
@@ -275,11 +333,18 @@ pub fn parse_config_toml(text: str) -> Config needs { std.sys.Env } fails { Erro
 
     // [enrichment]
     if doc.get_table("enrichment") is .Some(et) {
-        check_toml_keys(et, "[enrichment]", ["dns_enabled", "ptr_enabled", "dns_server", "timeout_ms", "max_concurrent"])?
+        check_toml_keys(et, "[enrichment]", [
+            "dns_enabled", "ptr_enabled", "asn_cymru_enabled", "whois_enabled",
+            "dns_server", "whois_server", "rdap_base_url", "timeout_ms", "max_concurrent",
+        ])?
         cfg.enrichment = EnrichmentConfig {
             dns_enabled: et.get_bool("dns_enabled") ?? cfg.enrichment.dns_enabled,
             ptr_enabled: et.get_bool("ptr_enabled") ?? cfg.enrichment.ptr_enabled,
+            asn_cymru_enabled: et.get_bool("asn_cymru_enabled") ?? cfg.enrichment.asn_cymru_enabled,
+            whois_enabled: et.get_bool("whois_enabled") ?? cfg.enrichment.whois_enabled,
             dns_server: expand_env_vars(et.get_str("dns_server") ?? "")?,
+            whois_server: expand_env_vars(et.get_str("whois_server") ?? "")?,
+            rdap_base_url: expand_env_vars(et.get_str("rdap_base_url") ?? "")?,
             timeout_ms: get_u32(et, "timeout_ms", cfg.enrichment.timeout_ms)?,
             max_concurrent: get_u64(et, "max_concurrent", cfg.enrichment.max_concurrent)?,
         }
@@ -456,10 +521,12 @@ priv fn parse_custom_directive(t: toml.Value) -> CustomDirectiveConfig fails { E
 
 priv fn parse_device(t: toml.Value) -> DeviceConfig needs { std.sys.Env } fails { Error } {
     check_toml_keys(t, "[[device]]", [
-        "id", "name", "group", "description", "platform", "address", "port", "vrf",
-        "source4", "source6", "source_in_vrf", "structured_output", "max_concurrent_queries",
-        "timeout_secs", "credential", "proxy", "host_key_policy", "known_hosts_file",
-        "legacy_ssh", "bmp_router_id", "bgp_source", "directives",
+        "id", "name", "group", "description", "platform", "transport", "eapi_url",
+        "address", "port", "vrf", "source4", "source6", "source_in_vrf",
+        "structured_output", "max_concurrent_queries", "timeout_secs",
+        "ssh_pool_max_idle", "ssh_pool_ttl_secs", "credential",
+        "proxy", "host_key_policy", "known_hosts_file", "legacy_ssh",
+        "bmp_router_id", "bgp_source", "directives",
     ])?
     let .Some(name) = t.get_str("name") else {
         fail .Config { detail: "[[device]] is missing required 'name'" }
@@ -467,8 +534,16 @@ priv fn parse_device(t: toml.Value) -> DeviceConfig needs { std.sys.Env } fails 
     let id: str = t.get_str("id") ?? slugify(name)
     let plat_raw: str = t.get_str("platform") ?? "arista_eos"
     let .Some(platform) = PlatformKind.parse(plat_raw) else {
-        fail .Config { detail: "device '${name}' uses unsupported platform '${plat_raw}' (supported: arista_eos, bmp_only)" }
+        fail .Config {
+            detail: "device '${name}' uses unsupported platform '${plat_raw}' (supported: arista_eos, juniper_junos, frr, bird, cisco_iosxr, cisco_nxos, bmp_only)",
+        }
     }
+    let trans_raw: str = t.get_str("transport") ?? "ssh"
+    let .Some(transport) = TransportKind.parse(trans_raw) else {
+        fail .Config { detail: "device '${name}' invalid transport '${trans_raw}' (expected ssh|arista_eapi)" }
+    }
+    let eapi_url: Option<str> = expand_opt_str(t.get_str("eapi_url"))?
+    let default_port: u16 = if transport == .AristaEapi { 443u16 } else { 22u16 }
     let bgp_src_raw: str = t.get_str("bgp_source") ?? (if platform == .BmpOnly { "bmp" } else { "auto" })
     let .Some(bgp_source) = BgpSourceMode.parse(bgp_src_raw) else {
         fail .Config { detail: "device '${name}' invalid bgp_source '${bgp_src_raw}' (expected auto|bmp|cli)" }
@@ -530,8 +605,10 @@ priv fn parse_device(t: toml.Value) -> DeviceConfig needs { std.sys.Env } fails 
         group: t.get_str("group") ?? "Core",
         description: t.get_str("description") ?? "",
         platform,
+        transport,
+        eapi_url,
         address: expand_env_vars(t.get_str("address") ?? "")?,
-        port: get_u16(t, "port", 22u16)?,
+        port: get_u16(t, "port", default_port)?,
         vrf,
         source4: expand_opt_str(t.get_str("source4"))?,
         source6: expand_opt_str(t.get_str("source6"))?,
@@ -539,6 +616,8 @@ priv fn parse_device(t: toml.Value) -> DeviceConfig needs { std.sys.Env } fails 
         structured_output: t.get_bool("structured_output") ?? true,
         max_concurrent_queries: get_u64(t, "max_concurrent_queries", 10u64)?,
         timeout_secs: get_u64(t, "timeout_secs", 20u64)?,
+        ssh_pool_max_idle: get_u64(t, "ssh_pool_max_idle", 2u64)?,
+        ssh_pool_ttl_secs: get_u64(t, "ssh_pool_ttl_secs", 300u64)?,
         credential: cred,
         proxy,
         host_key_policy,
@@ -596,6 +675,9 @@ pub fn validate_config(config: Config) fails { Error } {
     if cfg.server.request_timeout_secs < 2u64 || cfg.server.request_timeout_secs > 120u64 {
         fail .Config { detail: "server.request_timeout_secs must be between 2 and 120" }
     }
+    if cfg.server.trust_forwarded_headers && cfg.server.trusted_proxies.is_empty() {
+        fail .Config { detail: "server.trust_forwarded_headers = true requires a non-empty server.trusted_proxies list" }
+    }
     for i in 0..cfg.server.trusted_proxies.len() {
         let p: str = cfg.server.trusted_proxies[i]
         let ok4: bool = (try net.prefix.Ipv4Prefix.parse(p)).is_ok()
@@ -618,11 +700,45 @@ pub fn validate_config(config: Config) fails { Error } {
             _ => fail .Config { detail: "invalid bmp.bind socket address '${cfg.bmp.bind}'" }
         }
     }
+    if cfg.bgp.enabled {
+        if !cfg.bgp.listen.is_empty() {
+            let _ = std.sys.SocketAddr.parse_bytes(cfg.bgp.listen) catch {
+                std.Malformed { .. } => fail .Config { detail: "invalid bgp.listen socket address '${cfg.bgp.listen}'" }
+            }
+        }
+        for i in 0..cfg.bgp.peers.len() {
+            let bp: BgpSpeakerPeerConfig = cfg.bgp.peers[i]
+            let _ = validate_identifier(bp.id, "bgp.peer.id")?
+            let _ = std.sys.IpAddr.parse(bp.address) catch {
+                std.Malformed { .. } => fail .Config { detail: "bgp.peer '${bp.id}' address '${bp.address}' must be an IPv4 or IPv6 address" }
+            }
+            let _ = std.sys.Ipv4Addr.parse(bp.local_bgp_id) catch {
+                std.Malformed { .. } => fail .Config { detail: "bgp.peer '${bp.id}' local_bgp_id '${bp.local_bgp_id}' must be an IPv4 router ID" }
+            }
+            if bp.hold_time != 0u16 && bp.hold_time < 3u16 {
+                fail .Config { detail: "bgp.peer '${bp.id}' hold_time must be 0 or >= 3 seconds" }
+            }
+            if bp.passive && cfg.bgp.listen.is_empty() {
+                fail .Config { detail: "bgp.peer '${bp.id}' has passive = true, which requires bgp.listen to be set" }
+            }
+        }
+    }
     if cfg.rpki.enabled && cfg.rpki.rtr_server.is_empty() {
         fail .Config { detail: "rpki.rtr_server is required when rpki.enabled = true" }
     }
     if cfg.rpki.aspa_default_role != "auto" && cfg.rpki.aspa_default_role != "upstream" && cfg.rpki.aspa_default_role != "downstream" {
         fail .Config { detail: "rpki.aspa_default_role must be 'auto', 'upstream', or 'downstream'" }
+    }
+    if !cfg.enrichment.dns_server.is_empty() {
+        let _ = std.sys.SocketAddr.parse_bytes(cfg.enrichment.dns_server) catch {
+            std.Malformed { .. } => fail .Config { detail: "invalid enrichment.dns_server socket address '${cfg.enrichment.dns_server}'" }
+        }
+    }
+    if !cfg.enrichment.rdap_base_url.is_empty() {
+        let lower_rdap: str = std.text.ascii_lower_str(cfg.enrichment.rdap_base_url)
+        if !lower_rdap.starts_with("https://") && !lower_rdap.starts_with("http://") {
+            fail .Config { detail: "enrichment.rdap_base_url '${cfg.enrichment.rdap_base_url}' must start with https:// or http://" }
+        }
     }
     for i in 0..cfg.communities.patterns.len() {
         let pat: str = cfg.communities.patterns[i]
@@ -663,7 +779,25 @@ pub fn validate_config(config: Config) fails { Error } {
         if d.platform == .BmpOnly && d.bgp_source == .Cli {
             fail .Config { detail: "bmp_only device '${d.name}' cannot use bgp_source = 'cli'" }
         }
-        if d.platform == .AristaEos && d.bgp_source != .Bmp && d.address.is_empty() {
+        if d.transport == .AristaEapi && d.platform != .AristaEos {
+            fail .Config { detail: "device '${d.name}' transport = 'arista_eapi' is only supported on platform = 'arista_eos'" }
+        }
+        if d.eapi_url is .Some(eu) && !eu.is_empty() {
+            let parsed_u: std.url.Url = std.url.parse(eu) catch {
+                _ => fail .Config { detail: "device '${d.name}' invalid eapi_url '${eu}'" }
+            }
+            if parsed_u.scheme != "https" && parsed_u.scheme != "http" {
+                fail .Config { detail: "device '${d.name}' eapi_url must use https:// or http://" }
+            }
+            if parsed_u.host.is_empty() || !parsed_u.userinfo.is_empty() {
+                fail .Config { detail: "device '${d.name}' eapi_url must have a host and must not embed credentials" }
+            }
+        }
+        let has_eapi_endpoint: bool = match d.eapi_url {
+            .Some(eu) => !eu.is_empty(),
+            .None => false,
+        }
+        if d.platform != .BmpOnly && d.bgp_source != .Bmp && d.address.is_empty() && !has_eapi_endpoint {
             fail .Config { detail: "device '${d.name}' requires 'address'" }
         }
         if !d.address.is_empty() {
@@ -770,7 +904,11 @@ pub fn demo_config(bind: str) -> Config {
         enrichment: EnrichmentConfig {
             dns_enabled: true,
             ptr_enabled: false,
+            asn_cymru_enabled: false,
+            whois_enabled: true,
             dns_server: "",
+            whois_server: "",
+            rdap_base_url: "",
             timeout_ms: 2_000u32,
             max_concurrent: 4u64,
         },
@@ -800,7 +938,7 @@ pub fn demo_config(bind: str) -> Config {
                 structured_output: true,
                 bmp_router_id: .Some("198.51.100.11"),
                 bgp_source: .Auto,
-                directives: ["bgp_route", "bgp_community", "bgp_aspath", "ping", "traceroute", "bgp_summary"],
+                directives: ["bgp_route", "bgp_community", "bgp_aspath", "bgp_peers", "ping", "traceroute", "bgp_summary"],
             },
             DeviceConfig {
                 id: "syd-edge01-inet",
@@ -816,7 +954,7 @@ pub fn demo_config(bind: str) -> Config {
                 source_in_vrf: true,
                 structured_output: true,
                 bgp_source: .Cli,
-                directives: ["bgp_route", "bgp_community", "bgp_aspath", "ping", "traceroute", "bgp_summary"],
+                directives: ["bgp_route", "bgp_community", "bgp_aspath", "bgp_peers", "ping", "traceroute", "bgp_summary"],
             },
             DeviceConfig {
                 id: "mel-core01",

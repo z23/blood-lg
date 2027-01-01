@@ -1,30 +1,32 @@
 # blood-lg
 
-A modern, hardened, single-binary **Network Looking Glass** written in [Blood](https://github.com/blood-lang/blood) on top of [`blood-net`](https://github.com/z23/blood-net).
+A modern, hardened, single-binary **Network Looking Glass** written in [Blood](https://github.com/anomalyco/blood) on top of [`blood-net`](https://github.com/z23/blood-net).
 
-Built as a clean-room replacement for legacy Python/Node looking glasses with first-class **Arista EOS (+VRF)** support, a built-in **BMP v3 RIB** collector, live **RPKI-RTR (ROV + ASPA)** validation, **SQLite WAL** caching & shareable snapshots, and a zero-build embedded Web UI.
-
-## Status (`v0.1.0`)
-
-- Verified end-to-end with unit tests, `http.TestServer` integration tests, `blood lint` (0 findings), and interactive browser testing of `--demo` mode.
-- Designed and unit-tested against Arista EOS (+VRF) `| json` outputs, BMP v3 streams, and RPKI-RTR v2/v1; initial production burn-in against live EOS routers, BMP speakers, and Routinator/StayRTR instances is next — use `blood-lg test` to validate each device before exposing it publicly.
+Built as a clean-room replacement for legacy Python/Node looking glasses with multi-vendor router drivers (**Arista EOS** SSH & stateless HTTPS JSON-RPC **eAPI**, **Juniper Junos**, **FRRouting**, **BIRD 2**, **Cisco IOS-XR**, and **Cisco NX-OS**), persistent SSH session pooling, **Server-Sent Events (SSE)** live-streaming `ping` & `traceroute`, a built-in **BMP v3** & **receive-only BGP-4 speaker** RIB collector, incremental **RPKI-RTR (ROV + ASPA)** validation, **Team Cymru / WHOIS / RDAP** enrichment, **SQLite WAL** caching & shareable snapshots, `SIGHUP` hot-reload, and a zero-build embedded Web UI.
 
 ## Highlights
 
 - **Single native binary, zero runtime dependencies** — no Python, no Redis, no Node/npm build pipeline, no `pickle`.
-- **Dual data plane:**
-  - **Live Arista EOS (+VRF) over SSH (`net.cli`)** — structured `| json` BGP parsing, VRF-aware `show bgp vrf <VRF>` / `ping vrf <VRF>` / `traceroute vrf <VRF>` with configurable `source_in_vrf`, `ProxyJump` (`-J`), `known_hosts_file`, strict `HostKeyPolicy`, and per-device concurrency caps.
-  - **Built-in BMP v3 collector (`net.bgp.io`)** — sub-millisecond BGP exact/LPM route, community, and linear-time AS-path regex lookups straight from RAM without touching router VTYs.
-- **Built-in RPKI-RTR (RFC 6810 / RFC 8210 v2 + v1 fallback)** — live **ROV** (`Valid` / `Invalid` / `Unknown`) and **ASPA** upstream path verification overlaid onto both BMP and EOS routes.
-- **Interactive Web UI:**
-  - Vantage-point cards with VRF / BMP / EOS badges and multi-location fan-out.
-  - Structured BGP route tables with client-side filter, community labeling/filtering, RPKI ROV & ASPA badges, and **interactive inline SVG AS-path DAG** visualization.
-  - Structured traceroute hop table (with MPLS labels, RTT sparkbars, loss %) and ping KPI cards.
-  - Shareable snapshots (`/?share=<id>`) with server-hashed delete tokens, browser query history, dark/light theme, and live BMP/RPKI telemetry modal.
-- **Hardened by construction:**
-  - Zero `std.Unsafe`, zero custom C files.
-  - Strict input validation: IPv4/IPv6 class filtering, IPv6 zone rejection, `?` help-key & control/Unicode/shell-metacharacter rejection, BGP community grammar, linear-time `pkg/regex` (ReDoS-proof), server-side `select` allowlist checks, empty-target rejection.
-  - Pre-body 16 KiB limit, non-blocking `http.WorkerPool`, trusted-proxy right-to-left client IP extraction, IPv6 `/64` + global rate limiting enabled by default, configurable `cors_origins` allowlist + `OPTIONS` preflight, sanitized public error messages (never leaking router IPs, CLI prompts, or credentials), and Prometheus `/metrics`.
+- **Multi-vendor & multi-transport router plane:**
+  - **Arista EOS (+VRF)** over pooled OpenSSH PTY (`net.cli`) **or** stateless HTTPS JSON-RPC 2.0 **Arista eAPI** (`runCmds` over `http.Client`, zero VTY contention).
+  - **Juniper Junos** (`| display json`, `routing-instance` / `inet.0` & `inet6.0`), **FRRouting** (`vtysh` `json`), **BIRD 2** (`birdc -r` + Linux `ip vrf exec`), **Cisco IOS-XR**, and **Cisco NX-OS** (`| json`).
+  - **Persistent SSH Session Pool (`SshSessionPool`)** — per-device warm PTY reuse with configurable `ssh_pool_max_idle` and `ssh_pool_ttl_secs`, automatic reconnect on stale VTY drop, tainted-session teardown on timeout/partial reads, and `SIGHUP` pool flush.
+  - **Live SSE Streaming (`/api/v1/query/stream`)** — streams traceroute hops and ping replies incrementally to the browser as each probe completes on the router.
+- **Built-in BMP v3 & BGP-4 Speaker RIB (`net.bgp.io`):**
+  - Sub-millisecond BGP exact/LPM route, **`longer-prefixes` (`orlonger`)**, BGP community (standard, large, extended), linear-time AS-path regex, and **BGP Peer Summary (`bgp_peers`)** queries straight from RAM.
+  - Supports both inbound **BMP v3** router feeds (`PeerUp`, `PeerDown`, `RouteMonitoring`, `StatisticsReport`) and **receive-only BGP-4 speaker** sessions (`[[bgp.peer]]` outbound + `[bgp].listen` passive inbound with IPv4/IPv6 Unicast, 4-byte ASN, and ADD-PATH Receive).
+- **Incremental RPKI-RTR (RFC 6810 / RFC 8210 v2 + v1 fallback):**
+  - Live **ROV** (`Valid` / `Invalid` / `Unknown`) and **ASPA** upstream/downstream path verification overlaid onto BMP, BGP-4 speaker, and CLI/eAPI routes.
+  - Uses fast incremental **`SerialQuery`** delta sync after initial `ResetQuery` and enforces RFC 8210 `EndOfData` **`expire_interval`** stale-cache expiry.
+- **Live Enrichment & Hostname Targets (`lg.enrich`):**
+  - Automatic public-unicast hostname target resolution for `ping`, `traceroute`, and `bgp_route` (honoring `enrichment.dns_server`).
+  - Live **Team Cymru DNS `TXT`** IP-to-ASN and ASN-to-Organization enrichment with bounded TTL caches and offline well-known fallback.
+  - Click-to-inspect **WHOIS / RDAP Inspector** (`GET /api/v1/whois?q=AS13335` or public IP/CIDR) powered by `net.whois` (RFC 3912 referral-chasing Port 43 WHOIS with `ReferralScope.PublicOnly` + optional RFC 9083 HTTPS RDAP).
+- **Hardened & Production-Ready:**
+  - Zero `std.Unsafe`, zero custom C files, `0` findings under `blood lint` (`lexicon: true`).
+  - **`SIGHUP` live configuration reload** — atomically reloads devices, credentials, directives, communities, rate limits, and auth tokens while preserving active in-memory BMP/BGP RIBs and RPKI-RTR caches.
+  - Optional constant-time `Authorization: Bearer <token>` protection on `/metrics` (`server.metrics_token`) and explicit container proxy opt-in (`server.trust_forwarded_headers`).
+  - Ready-to-deploy [`Dockerfile`](Dockerfile), hardened [`deploy/blood-lg.service`](deploy/blood-lg.service) (`systemd`), [`deploy/Caddyfile`](deploy/Caddyfile), and GitHub Actions CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
 
 ## Quick Start (Demo Mode)
 
@@ -36,14 +38,14 @@ blood build --release blood_lg.main -o target/blood-lg
 ```
 
 Open `http://127.0.0.1:8080` to explore:
-- **Sydney Edge 01** (`BMP v3 + EOS` hybrid global table)
-- **Sydney Edge 01 (VRF INET)** (`EOS JSON + VRF INET`, including custom `BGP Peer Table` select directive)
+- **Sydney Edge 01** (`BMP v3 + Arista EOS` hybrid global table)
+- **Sydney Edge 01 (VRF INET)** (`Arista EOS JSON + VRF INET`)
 - **Melbourne Core 01** (`BMP Only` vantage point)
-- Pre-seeded RPKI Valid (`1.1.1.1`, `8.8.8.8`, `2606:4700:4700::1111`), RPKI Invalid hijack (`198.51.100.0/24`), and ASPA customer/valley-leak routes (`203.0.113.0/24`).
+- Built-in `BGP Route` (+ `More-specifics (longer-prefixes)` toggle), `BGP Community`, `BGP AS Path`, `BGP Peers`, live-streaming `Ping` & `Traceroute`, clickable WHOIS/RDAP ASN & prefix inspection, and pre-seeded RPKI Valid (`1.1.1.1`, `8.8.8.8`, `2606:4700:4700::1111`), RPKI Invalid hijack (`198.51.100.0/24`), and ASPA customer/valley-leak routes (`203.0.113.0/24`).
 
 ## Production Deployment
 
-1. Copy [`examples/blood-lg.toml`](examples/blood-lg.toml) to `/etc/blood-lg/blood-lg.toml` and edit your devices, VRFs, BMP/RPKI settings, and `trusted_proxies`.
+1. Copy [`examples/blood-lg.toml`](examples/blood-lg.toml) to `/etc/blood-lg/blood-lg.toml` and configure your vantage points, VRFs, BMP/BGP/RPKI feeds, and `trusted_proxies`.
 2. Validate the configuration:
    ```bash
    blood-lg check --config /etc/blood-lg/blood-lg.toml
@@ -52,31 +54,28 @@ Open `http://127.0.0.1:8080` to explore:
    ```bash
    blood-lg test --config /etc/blood-lg/blood-lg.toml syd-edge01-inet --target 1.1.1.1
    ```
-4. Start the daemon bound to **loopback** behind a TLS reverse proxy (Caddy / NGINX / Envoy):
+4. Deploy with `systemd` ([`deploy/blood-lg.service`](deploy/blood-lg.service)) behind Caddy ([`deploy/Caddyfile`](deploy/Caddyfile)), or via Docker ([`Dockerfile`](Dockerfile)):
    ```bash
    blood-lg serve --config /etc/blood-lg/blood-lg.toml
    ```
+5. Reload configuration live without dropping BMP/BGP or RPKI state:
+   ```bash
+   systemctl reload blood-lg   # sends SIGHUP
+   ```
 
-> **Reverse-proxy note:** Bind `[server].bind` to loopback (`127.0.0.1:8080` or `[::1]:8080`) behind a reverse proxy that sets `X-Forwarded-For` (or a custom `client_ip_header`). Forwarding headers are intentionally ignored on non-loopback binds so direct clients cannot spoof rate-limit buckets.
+> **Reverse-proxy note:** Bind `[server].bind` to loopback (`127.0.0.1:8080` or `[::1]:8080`) behind a local reverse proxy that sets `X-Forwarded-For`. Forwarding headers are ignored on non-loopback binds by default so direct clients cannot spoof rate-limit buckets; containerized deployments behind a trusted ingress can opt in explicitly with `trust_forwarded_headers = true` and `trusted_proxies = ["<ingress-cidr>"]`.
 
 ## Workspace Layout
 
 | Package | Namespace | Responsibility |
 | --- | --- | --- |
-| `pkg/core` | `lg.core` | Domain types, sanitized errors, TOML config + `${ENV}` expansion, strict validation, EOS (+VRF) command planner |
-| `pkg/parse` | `lg.parse` | Arista EOS `\| json` BGP parser, community filter/labeler, traceroute & ping parsers, layered AS-path DAG builder |
-| `pkg/exec` | `lg.exec` | Per-device concurrency limiter, live RPKI-RTR (ROV+ASPA), BMP v3 collector + RIB, Arista SSH `net.cli` executor |
-| `pkg/store` | `lg.store` | SQLite WAL query cache, share snapshots with BLAKE3-hashed delete tokens, anonymized audit log |
-| `pkg/enrich` | `lg.enrich` | Public-unicast-only DNS A/AAAA resolution, bounded cached PTR lookups, ASN organization annotations |
-| `pkg/web` | `lg.web` | `http.WorkerPool` REST API, trusted-proxy IPv6 `/64` rate limiter, CORS, Prometheus `/metrics`, embedded SPA |
-| `cmd/blood-lg` | `blood_lg` | `serve` (live / `--demo`), `check`, and `test` CLI daemon with graceful `SIGINT`/`SIGTERM` drain |
-
-## Roadmap
-
-- Additional router/daemon drivers: Juniper JunOS, FRRouting, BIRD, Cisco IOS-XR / NX-OS
-- Passive BGP-4 feed sessions into the in-memory RIB alongside BMP v3
-- Live RDAP / Team Cymru ASN & prefix enrichment
-- Optional native TLS termination
+| `pkg/core` | `lg.core` | Domain types, sanitized errors, TOML config + `${ENV}` expansion, strict validation, multi-vendor VRF command planner |
+| `pkg/parse` | `lg.parse` | Arista EOS, Juniper Junos, FRR, BIRD 2, Cisco IOS-XR & NX-OS BGP/peer parsers, community filter/labeler, ping/traceroute & AS-path DAG |
+| `pkg/exec` | `lg.exec` | Persistent `SshSessionPool`, stateless Arista eAPI JSON-RPC client, BMP v3 + BGP-4 speaker RIB, incremental RPKI-RTR (ROV+ASPA), concurrency limiter |
+| `pkg/store` | `lg.store` | SQLite WAL query cache, share snapshots with BLAKE3-hashed delete tokens, JSON response/SSE encoders, anonymized audit log |
+| `pkg/enrich` | `lg.enrich` | Public-unicast `dns_server`-aware A/AAAA & PTR lookups, Team Cymru DNS `TXT` ASN/Org enrichment, RFC 3912 WHOIS & RFC 9083 RDAP client |
+| `pkg/web` | `lg.web` | `http.WorkerPool` REST API, SSE `/api/v1/query/stream`, IPv6 `/64` rate limiter, Bearer-protected `/metrics`, hot-reloadable `Runtime`, embedded SPA |
+| `cmd/blood-lg` | `blood_lg` | `serve` (live / `--demo`), `check`, and `test` CLI daemon with `SIGHUP` hot-reload and graceful `SIGINT`/`SIGTERM` drain |
 
 ## Development
 

@@ -30,6 +30,25 @@ priv struct StoredRouteEntry {
     priv received_unix: i64,
 }
 
+@derive(std.Eq, std.Show)
+priv struct TrackedBmpPeer {
+    peer_addr: str,
+    peer_asn: u32 = 0u32,
+    peer_rid: str = "",
+    up: bool = true,
+    established_unix: i64 = 0i64,
+    rejected_prefixes: u64 = 0u64,
+    duplicate_updates: u64 = 0u64,
+    description: str = "",
+}
+
+/// Prefix matching mode for `bgp_route` RIB queries.
+@derive(Copy, std.Eq, std.Show)
+pub enum BmpPrefixMode {
+    ExactOrLpm,
+    LongerPrefixes,
+}
+
 priv struct RouterRib {
     priv router_id: str,
     priv local_asn: u32 = 0u32,
@@ -39,8 +58,9 @@ priv struct RouterRib {
     priv session_epoch: u64 = 0u64,
     priv rib: net.bgp.Rib,
     /// Per-prefix route list mirroring `rib` so queries return all candidate paths (best + backups)
-    /// and support fast community / AS-path scans.
+    /// and support fast community / AS-path / longer-prefixes scans.
     priv by_prefix: Map<str, Vec<StoredRouteEntry>>,
+    priv peers: Map<str, TrackedBmpPeer>,
     priv total_routes: u64 = 0u64,
 }
 
@@ -65,6 +85,14 @@ pub fn BmpRibStore.new(config: lg.core.BmpConfig) -> BmpRibStore {
             routers: Map.new(),
         }),
     }
+}
+
+/// Atomically updates BMP settings on `SIGHUP` reload while preserving all live router RIBs.
+pub fn BmpRibStore.update_config(store: BmpRibStore, config: lg.core.BmpConfig) {
+    let _ = std.sync.Mutex.with<BmpState, ()>(store.state, |mut st: BmpState| -> () {
+        st.enabled = config.enabled
+        st.max_routes_per_router = config.max_routes_per_router
+    })
 }
 
 /// Releases the BMP RIB store's mutex.
@@ -150,6 +178,53 @@ priv fn router_withdraw_route(
     }
 }
 
+priv fn recompute_active_peers(mut rr: RouterRib) {
+    let keys: Vec<str> = rr.peers.keys_view().to_vec()
+    let up_count: u64 = 0u64
+    for i in 0..keys.len() {
+        if rr.peers.lookup(keys[i]) is .Some(p) {
+            if p.up { up_count += 1u64 }
+        }
+    }
+    rr.active_peers = up_count
+}
+
+priv fn ensure_tracked_peer_from_route(
+    mut rr: RouterRib,
+    route: net.bgp.RibRoute,
+    peer_asn_hint: u32,
+    now_unix: i64,
+) {
+    let paddr: str = std.text.show(route.peer_ip)
+    let inferred_asn: u32 = if peer_asn_hint > 0u32 {
+        peer_asn_hint
+    } else if !route.as_path.is_empty() && !route.as_path[0].asns.is_empty() {
+        route.as_path[0].asns[0]
+    } else {
+        0u32
+    }
+    match rr.peers.lookup(paddr) {
+        .Some(existing) => {
+            let updated: TrackedBmpPeer = existing
+            updated.up = true
+            if updated.peer_asn == 0u32 && inferred_asn > 0u32 { updated.peer_asn = inferred_asn }
+            if updated.peer_rid.is_empty() { updated.peer_rid = std.text.show(route.peer_bgp_id) }
+            if updated.established_unix == 0i64 { updated.established_unix = now_unix }
+            rr.peers.insert(paddr, updated)
+        },
+        .None => {
+            rr.peers.insert(paddr.clone(), TrackedBmpPeer {
+                peer_addr: paddr,
+                peer_asn: inferred_asn,
+                peer_rid: std.text.show(route.peer_bgp_id),
+                up: true,
+                established_unix: now_unix,
+            })
+        },
+    }
+    recompute_active_peers(mut rr)
+}
+
 /// Directly inserts a route for `router_id` (used by passive BGP, BMP ingestion, demo, and tests).
 pub fn BmpRibStore.upsert_route(
     store: BmpRibStore,
@@ -166,13 +241,15 @@ pub fn BmpRibStore.upsert_route(
                 router_id: router_id.clone(),
                 local_asn,
                 sys_name: sys_name.clone(),
-                active_peers: 1u64,
+                active_peers: 0u64,
                 rib: net.bgp.Rib.new(false),
                 by_prefix: Map.new(),
+                peers: Map.new(),
             },
         }
         if local_asn > 0u32 && rr.local_asn == 0u32 { rr.local_asn = local_asn }
         if !sys_name.is_empty() && rr.sys_name.is_empty() { rr.sys_name = sys_name.clone() }
+        ensure_tracked_peer_from_route(mut rr, route, 0u32, now_unix)
         router_upsert_route(mut rr, route, now_unix, st.max_routes_per_router)
         st.routers.insert(router_id.clone(), rr)
     })
@@ -264,6 +341,7 @@ pub fn BmpRibStore.open_tcp_router_session(
             session_epoch: epoch,
             rib: net.bgp.Rib.new(false),
             by_prefix: Map.new(),
+            peers: Map.new(),
         })
         chosen
     })
@@ -285,6 +363,7 @@ pub fn BmpRibStore.begin_router_session(
             session_epoch: epoch,
             rib: net.bgp.Rib.new(false),
             by_prefix: Map.new(),
+            peers: Map.new(),
         })
     })
 }
@@ -333,7 +412,7 @@ priv fn BmpRibStore.ingest_bmp_message_epoch(
 ) {
     let _ = std.sync.Mutex.with<BmpState, ()>(store.state, |mut st: BmpState| -> () {
         let target_key: str = match msg {
-            .RouteMonitoring { peer, .. } | .PeerUp { peer, .. } | .PeerDown { peer, .. } => {
+            .RouteMonitoring { peer, .. } | .PeerUp { peer, .. } | .PeerDown { peer, .. } | .StatisticsReport { peer, .. } => {
                 // Ignore Adj-RIB-Out feeds so outbound export policies do not overwrite inbound RIB views.
                 if peer.is_adj_rib_out {
                     return
@@ -364,6 +443,7 @@ priv fn BmpRibStore.ingest_bmp_message_epoch(
                 session_epoch: epoch,
                 rib: net.bgp.Rib.new(false),
                 by_prefix: Map.new(),
+                peers: Map.new(),
             },
         }
         if epoch > 0u64 { rr.session_epoch = epoch }
@@ -379,12 +459,34 @@ priv fn BmpRibStore.ingest_bmp_message_epoch(
                 }
                 rr.last_update_unix = now_unix
             },
-            .PeerUp { .. } => {
-                rr.active_peers += 1u64
+            .PeerUp { peer, info, .. } => {
+                let paddr: str = std.text.show(peer.peer_addr)
+                let desc: str = ""
+                let strings: Vec<(u16, str)> = net.bgp.decode_bmp_init_strings(info)
+                for si in 0..strings.len() {
+                    let (_, txt): (u16, str) = strings[si]
+                    if !txt.is_empty() && desc.is_empty() { desc = txt.clone() }
+                }
+                let est_ts: i64 = if peer.timestamp_sec > 0u32 { peer.timestamp_sec.to_i64() } else { now_unix }
+                rr.peers.insert(paddr.clone(), TrackedBmpPeer {
+                    peer_addr: paddr,
+                    peer_asn: peer.peer_asn,
+                    peer_rid: std.text.show(peer.peer_bgp_id),
+                    up: true,
+                    established_unix: est_ts,
+                    description: desc,
+                })
+                recompute_active_peers(mut rr)
                 rr.last_update_unix = now_unix
             },
             .PeerDown { peer, .. } => {
-                if rr.active_peers > 0u64 { rr.active_peers -= 1u64 }
+                let paddr: str = std.text.show(peer.peer_addr)
+                if rr.peers.lookup(paddr) is .Some(existing_p) {
+                    let downed: TrackedBmpPeer = existing_p
+                    downed.up = false
+                    rr.peers.insert(paddr, downed)
+                }
+                recompute_active_peers(mut rr)
                 rr.rib.mark_peer_stale(peer.peer_addr)
                 rr.rib.flush_peer_stale(peer.peer_addr)
                 // Remove withdrawn peer routes from by_prefix index.
@@ -410,6 +512,27 @@ priv fn BmpRibStore.ingest_bmp_message_epoch(
                 rr.last_update_unix = now_unix
             },
             .RouteMonitoring { peer, bgp_pdu } => {
+                let paddr: str = std.text.show(peer.peer_addr)
+                match rr.peers.lookup(paddr) {
+                    .Some(existing_p) => {
+                        let upd_p: TrackedBmpPeer = existing_p
+                        upd_p.up = true
+                        if upd_p.peer_asn == 0u32 && peer.peer_asn > 0u32 { upd_p.peer_asn = peer.peer_asn }
+                        if upd_p.peer_rid.is_empty() { upd_p.peer_rid = std.text.show(peer.peer_bgp_id) }
+                        if upd_p.established_unix == 0i64 { upd_p.established_unix = now_unix }
+                        rr.peers.insert(paddr, upd_p)
+                    },
+                    .None => {
+                        rr.peers.insert(paddr.clone(), TrackedBmpPeer {
+                            peer_addr: paddr,
+                            peer_asn: peer.peer_asn,
+                            peer_rid: std.text.show(peer.peer_bgp_id),
+                            up: true,
+                            established_unix: now_unix,
+                        })
+                    },
+                }
+                recompute_active_peers(mut rr)
                 let four_byte: bool = !peer.is_as_path_2byte
                 let dec_opts: net.bgp.DecodeOptions = net.bgp.DecodeOptions {
                     four_byte_asn: four_byte,
@@ -441,7 +564,37 @@ priv fn BmpRibStore.ingest_bmp_message_epoch(
                     },
                 }
             },
-            .StatisticsReport { .. } | .Termination(_) | .RouteMirroring { .. } => {
+            .StatisticsReport { peer, stats } => {
+                let paddr: str = std.text.show(peer.peer_addr)
+                let cur_p: TrackedBmpPeer = match rr.peers.lookup(paddr) {
+                    .Some(ep) => ep,
+                    .None => TrackedBmpPeer {
+                        peer_addr: paddr.clone(),
+                        peer_asn: peer.peer_asn,
+                        peer_rid: std.text.show(peer.peer_bgp_id),
+                        up: true,
+                        established_unix: now_unix,
+                    },
+                }
+                for si in 0..stats.len() {
+                    if (try net.bgp.decode_bmp_stat(stats[si])) is .Ok(stat) {
+                        match stat {
+                            .PrefixesRejectedByPolicy(n) => cur_p.rejected_prefixes = n.to_u64(),
+                            .DuplicateUpdates(n) => cur_p.duplicate_updates = n.to_u64(),
+                            .DuplicatePrefixAds(n) => {
+                                if cur_p.duplicate_updates == 0u64 {
+                                    cur_p.duplicate_updates = n.to_u64()
+                                }
+                            },
+                            _ => (),
+                        }
+                    }
+                }
+                rr.peers.insert(paddr, cur_p)
+                recompute_active_peers(mut rr)
+                rr.last_update_unix = now_unix
+            },
+            .Termination(_) | .RouteMirroring { .. } => {
                 rr.last_update_unix = now_unix
             },
         }
@@ -611,15 +764,232 @@ priv fn apply_add_path_update_to_router(
     }
 }
 
-/// Returns `true` when `router_id` (by IP, router ID, or BMP `sysName`) currently has live routes in the BMP/BGP RIB.
+/// Returns `true` when `router_id` (by IP, router ID, or BMP `sysName`) currently has live routes
+/// or active peers in the BMP/BGP RIB.
 pub fn BmpRibStore.has_router(store: BmpRibStore, router_id: str) -> bool {
     std.sync.Mutex.with<BmpState, bool>(store.state, |mut st: BmpState| -> bool {
         let .Some(key) = resolve_router_key(st, router_id) else { return false }
         match st.routers.lookup(key) {
-            .Some(rr) => rr.total_routes > 0u64,
+            .Some(rr) => rr.total_routes > 0u64 || rr.active_peers > 0u64 || rr.peers.len() > 0u64,
             .None => false,
         }
     })
+}
+
+/// Ingests a BGP-4 speaker session establishment for `router_id` and `peer_ip`.
+pub fn BmpRibStore.note_bgp_speaker_up(
+    store: BmpRibStore,
+    router_id: str,
+    local_asn: u32,
+    peer_ip: std.sys.IpAddr,
+    peer_asn: u32,
+    peer_bgp_id: std.sys.Ipv4Addr,
+    description: str,
+    now_unix: i64,
+) {
+    let _ = std.sync.Mutex.with<BmpState, ()>(store.state, |mut st: BmpState| -> () {
+        let rr: RouterRib = match st.routers.remove(router_id) {
+            .Some(existing) => existing,
+            .None => RouterRib {
+                router_id: router_id.clone(),
+                local_asn,
+                rib: net.bgp.Rib.new(false),
+                by_prefix: Map.new(),
+                peers: Map.new(),
+            },
+        }
+        if local_asn > 0u32 && rr.local_asn == 0u32 { rr.local_asn = local_asn }
+        let paddr: str = std.text.show(peer_ip)
+        rr.peers.insert(paddr.clone(), TrackedBmpPeer {
+            peer_addr: paddr,
+            peer_asn,
+            peer_rid: std.text.show(peer_bgp_id),
+            up: true,
+            established_unix: now_unix,
+            description: description.clone(),
+        })
+        recompute_active_peers(mut rr)
+        rr.last_update_unix = now_unix
+        st.routers.insert(router_id.clone(), rr)
+    })
+}
+
+/// Ingests a BGP-4 `UPDATE` message received directly on a passive/outbound BGP-4 speaker session.
+pub fn BmpRibStore.ingest_bgp_speaker_update(
+    store: BmpRibStore,
+    router_id: str,
+    local_asn: u32,
+    peer_ip: std.sys.IpAddr,
+    peer_bgp_id: std.sys.Ipv4Addr,
+    msg: net.bgp.Message,
+    now_unix: i64,
+) {
+    let _ = std.sync.Mutex.with<BmpState, ()>(store.state, |mut st: BmpState| -> () {
+        let rr: RouterRib = match st.routers.remove(router_id) {
+            .Some(existing) => existing,
+            .None => RouterRib {
+                router_id: router_id.clone(),
+                local_asn,
+                rib: net.bgp.Rib.new(false),
+                by_prefix: Map.new(),
+                peers: Map.new(),
+            },
+        }
+        if local_asn > 0u32 && rr.local_asn == 0u32 { rr.local_asn = local_asn }
+        apply_bgp_message_to_router(mut rr, peer_ip, peer_bgp_id, msg, now_unix, st.max_routes_per_router)
+        st.routers.insert(router_id.clone(), rr)
+    })
+}
+
+/// Ingests an ADD-PATH BGP-4 `UPDATE` message received directly on a BGP-4 speaker session.
+pub fn BmpRibStore.ingest_bgp_speaker_add_path(
+    store: BmpRibStore,
+    router_id: str,
+    local_asn: u32,
+    peer_ip: std.sys.IpAddr,
+    peer_bgp_id: std.sys.Ipv4Addr,
+    upd: net.bgp.AddPathUpdate,
+    now_unix: i64,
+) {
+    let _ = std.sync.Mutex.with<BmpState, ()>(store.state, |mut st: BmpState| -> () {
+        let rr: RouterRib = match st.routers.remove(router_id) {
+            .Some(existing) => existing,
+            .None => RouterRib {
+                router_id: router_id.clone(),
+                local_asn,
+                rib: net.bgp.Rib.new(false),
+                by_prefix: Map.new(),
+                peers: Map.new(),
+            },
+        }
+        if local_asn > 0u32 && rr.local_asn == 0u32 { rr.local_asn = local_asn }
+        apply_add_path_update_to_router(mut rr, peer_ip, peer_bgp_id, upd, now_unix, st.max_routes_per_router)
+        st.routers.insert(router_id.clone(), rr)
+    })
+}
+
+/// Flushes routes from `peer_ip` and marks the peer down when a BGP-4 speaker session drops.
+pub fn BmpRibStore.note_bgp_speaker_down(
+    store: BmpRibStore,
+    router_id: str,
+    peer_ip: std.sys.IpAddr,
+    now_unix: i64,
+) {
+    let p4_zero: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([0u8, 0u8, 0u8, 0u8])
+    store.ingest_bmp_message(router_id, 0u32, .PeerDown {
+        peer: net.bgp.BmpPeerHeader {
+            peer_type: .Global,
+            is_ipv6: match peer_ip { .V6(_) => true, .V4(_) => false },
+            is_post_policy: true,
+            is_as_path_2byte: false,
+            is_adj_rib_out: false,
+            is_filtered: false,
+            distinguisher: [0u8; 8],
+            peer_addr: peer_ip,
+            peer_asn: 0u32,
+            peer_bgp_id: p4_zero,
+            timestamp_sec: now_unix.to_u32(),
+            timestamp_usec: 0u32,
+        },
+        reason: 1u8,
+        data: [],
+    }, now_unix)
+}
+
+/// Queries the structured BGP peer summary table (`PeerUp` / `PeerDown` / `StatisticsReport` +
+/// live IPv4/IPv6 prefix counts) for `router_id`.
+pub fn BmpRibStore.query_peers(
+    store: BmpRibStore,
+    router_id: str,
+    filter_spec: str,
+    vrf: str,
+    now_unix: i64,
+) -> lg.core.BgpPeerTable fails { lg.core.Error } {
+    let res: Result<lg.core.BgpPeerTable, lg.core.Error> =
+        std.sync.Mutex.with<BmpState, Result<lg.core.BgpPeerTable, lg.core.Error>>(
+            store.state,
+            |mut st: BmpState| -> Result<lg.core.BgpPeerTable, lg.core.Error> {
+                let .Some(resolved_key) = resolve_router_key(st, router_id) else {
+                    return .Err(.DeviceConnection {
+                        device: router_id.clone(),
+                        internal: "no BMP/BGP RIB data synced for router '${router_id}'",
+                    })
+                }
+                let .Some(rr) = st.routers.lookup(resolved_key) else {
+                    return .Err(.DeviceConnection {
+                        device: router_id.clone(),
+                        internal: "no BMP/BGP RIB data synced for router '${router_id}'",
+                    })
+                }
+
+                // Tally active IPv4 & IPv6 prefix counts per peer from `rr.by_prefix`.
+                let v4_counts: Map<str, u64> = Map.new()
+                let v6_counts: Map<str, u64> = Map.new()
+                let pfx_keys: Vec<str> = rr.by_prefix.keys_view().to_vec()
+                for pi in 0..pfx_keys.len() {
+                    let pk: str = pfx_keys[pi]
+                    let is_v6_pfx: bool = pk.contains(":")
+                    if rr.by_prefix.lookup(pk) is .Some(entries) {
+                        for ei in 0..entries.len() {
+                            let pa: str = std.text.show(entries[ei].route.peer_ip)
+                            if is_v6_pfx {
+                                let prev: u64 = v6_counts.lookup(pa) ?? 0u64
+                                v6_counts.insert(pa, prev + 1u64)
+                            } else {
+                                let prev: u64 = v4_counts.lookup(pa) ?? 0u64
+                                v4_counts.insert(pa, prev + 1u64)
+                            }
+                        }
+                    }
+                }
+
+                let out_peers: Vec<lg.core.BgpPeerSummary> = []
+                let estab_count: u64 = 0u64
+                let peer_keys: Vec<str> = rr.peers.keys_view().to_vec()
+                for ki in 0..peer_keys.len() {
+                    let pk: str = peer_keys[ki]
+                    let .Some(tp) = rr.peers.lookup(pk) else { continue }
+                    let c4: u64 = v4_counts.lookup(tp.peer_addr) ?? 0u64
+                    let c6: u64 = v6_counts.lookup(tp.peer_addr) ?? 0u64
+                    let uptime: i64 = if tp.up && tp.established_unix > 0i64 && now_unix > tp.established_unix {
+                        now_unix - tp.established_unix
+                    } else {
+                        0i64
+                    }
+                    let summary: lg.core.BgpPeerSummary = lg.core.BgpPeerSummary {
+                        peer_addr: tp.peer_addr.clone(),
+                        peer_asn: tp.peer_asn,
+                        peer_rid: tp.peer_rid.clone(),
+                        state: if tp.up { "Established" } else { "Down" },
+                        uptime_secs: uptime,
+                        prefixes_v4: c4,
+                        prefixes_v6: c6,
+                        prefixes_total: c4 + c6,
+                        rejected_prefixes: tp.rejected_prefixes,
+                        duplicate_updates: tp.duplicate_updates,
+                        description: tp.description.clone(),
+                    }
+                    if lg.parse.peer_matches_filter(summary, filter_spec) {
+                        if tp.up { estab_count += 1u64 }
+                        out_peers.push(summary)
+                    }
+                }
+
+                .Ok(lg.core.BgpPeerTable {
+                    vrf: if vrf.is_empty() { "default" } else { vrf.clone() },
+                    router_id: rr.router_id.clone(),
+                    local_asn: rr.local_asn,
+                    source: "bmp_rib",
+                    total_peers: out_peers.len(),
+                    established_peers: estab_count,
+                    peers: out_peers,
+                })
+            },
+        )
+    match res {
+        .Ok(t) => t,
+        .Err(e) => fail e,
+    }
 }
 
 /// Looks up the Longest-Prefix-Match origin ASN across any synced BMP RIB for `ip` (used for zero-I/O traceroute enrichment).
@@ -819,6 +1189,54 @@ priv fn route_has_community(r: net.bgp.RibRoute, target: str) -> bool {
     }
 }
 
+priv fn prefix_covers_candidate(parent_raw: str, cand_raw: str) -> bool {
+    if (try net.prefix.Ipv4Prefix.parse(parent_raw)) is .Ok(parent4) {
+        if (try net.prefix.Ipv4Prefix.parse(cand_raw)) is .Ok(cand4) {
+            return parent4.contains_prefix(cand4)
+        }
+        return false
+    }
+    if (try net.prefix.Ipv6Prefix.parse(parent_raw)) is .Ok(parent6) {
+        if (try net.prefix.Ipv6Prefix.parse(cand_raw)) is .Ok(cand6) {
+            return parent6.contains_prefix(cand6)
+        }
+        return false
+    }
+    false
+}
+
+priv fn push_prefix_entries_ordered(
+    rr: RouterRib,
+    entries: [StoredRouteEntry],
+    now_unix: i64,
+    comm_filter: lg.core.CommunityFilterConfig,
+    mut out_routes: Vec<lg.core.BgpRoute>,
+) {
+    let best_opt: Option<net.bgp.RibRoute> = if !entries.is_empty() {
+        rr.rib.best_route(entries[0].route.prefix)
+    } else {
+        .None
+    }
+    for i in 0..entries.len() {
+        let is_best: bool = match best_opt {
+            .Some(b) => route_same_key(entries[i].route, b),
+            .None => i == 0u64,
+        }
+        if is_best {
+            out_routes.push(rib_route_to_lg_route(entries[i], true, rr.local_asn, now_unix, comm_filter))
+        }
+    }
+    for i in 0..entries.len() {
+        let is_best: bool = match best_opt {
+            .Some(b) => route_same_key(entries[i].route, b),
+            .None => i == 0u64,
+        }
+        if !is_best {
+            out_routes.push(rib_route_to_lg_route(entries[i], false, rr.local_asn, now_unix, comm_filter))
+        }
+    }
+}
+
 /// Executes a `bgp_route`, `bgp_community`, or `bgp_aspath` lookup directly against the live
 /// in-memory BMP/BGP RIB for `router_id` (zero SSH).
 pub fn BmpRibStore.query_bgp(
@@ -826,6 +1244,28 @@ pub fn BmpRibStore.query_bgp(
     router_id: str,
     kind: lg.core.QueryKind,
     canonical_target: str,
+    vrf: str,
+    now_unix: i64,
+    comm_filter: lg.core.CommunityFilterConfig,
+) -> lg.core.BgpTable fails { lg.core.Error } {
+    store.query_bgp_with_mode(
+        router_id,
+        kind,
+        canonical_target,
+        .ExactOrLpm,
+        vrf,
+        now_unix,
+        comm_filter,
+    )?
+}
+
+/// Like [[BmpRibStore.query_bgp]], with explicit `BmpPrefixMode` (`.ExactOrLpm` vs `.LongerPrefixes`).
+pub fn BmpRibStore.query_bgp_with_mode(
+    store: BmpRibStore,
+    router_id: str,
+    kind: lg.core.QueryKind,
+    canonical_target: str,
+    prefix_mode: BmpPrefixMode,
     vrf: str,
     now_unix: i64,
     comm_filter: lg.core.CommunityFilterConfig,
@@ -857,54 +1297,45 @@ pub fn BmpRibStore.query_bgp(
 
             match kind {
                 .BgpRoute => {
-                    // Exact prefix match first, then longest-prefix-match (LPM) for host IP or more-specific prefix.
-                    let matched_prefix: Option<str> = if rr.by_prefix.lookup(canonical_target).is_some() {
-                        .Some(canonical_target.clone())
+                    if prefix_mode == .LongerPrefixes {
+                        let keys: Vec<str> = rr.by_prefix.keys_view().to_vec()
+                        keys.sort()
+                        for ki in 0..keys.len() {
+                            if table.routes.len() >= 500u64 { break }
+                            let k: str = keys[ki]
+                            if prefix_covers_candidate(canonical_target, k) {
+                                if rr.by_prefix.lookup(k) is .Some(entries) {
+                                    push_prefix_entries_ordered(rr, entries, now_unix, comm_filter, mut table.routes)
+                                }
+                            }
+                        }
                     } else {
-                        let lookup_ip: Option<std.sys.IpAddr> = match try std.sys.IpAddr.parse(canonical_target) {
-                            .Ok(ip) => .Some(ip),
-                            .Err(_) => match try net.prefix.Ipv4Prefix.parse(canonical_target) {
-                                .Ok(p4) => .Some(.V4(p4.network())),
-                                .Err(_) => match try net.prefix.Ipv6Prefix.parse(canonical_target) {
-                                    .Ok(p6) => .Some(.V6(p6.network())),
-                                    .Err(_) => .None,
+                        // Exact prefix match first, then longest-prefix-match (LPM) for host IP or more-specific prefix.
+                        let matched_prefix: Option<str> = if rr.by_prefix.lookup(canonical_target).is_some() {
+                            .Some(canonical_target.clone())
+                        } else {
+                            let lookup_ip: Option<std.sys.IpAddr> = match try std.sys.IpAddr.parse(canonical_target) {
+                                .Ok(ip) => .Some(ip),
+                                .Err(_) => match try net.prefix.Ipv4Prefix.parse(canonical_target) {
+                                    .Ok(p4) => .Some(.V4(p4.network())),
+                                    .Err(_) => match try net.prefix.Ipv6Prefix.parse(canonical_target) {
+                                        .Ok(p6) => .Some(.V6(p6.network())),
+                                        .Err(_) => .None,
+                                    },
                                 },
-                            },
-                        }
-                        match lookup_ip {
-                            .Some(ip) => match rr.rib.lookup_lpm(ip) {
-                                .Some(best) => .Some(prefix_to_str(best.prefix)),
+                            }
+                            match lookup_ip {
+                                .Some(ip) => match rr.rib.lookup_lpm(ip) {
+                                    .Some(best) => .Some(prefix_to_str(best.prefix)),
+                                    .None => .None,
+                                },
                                 .None => .None,
-                            },
-                            .None => .None,
+                            }
                         }
-                    }
 
-                    if matched_prefix is .Some(pfx_key) {
-                        if rr.by_prefix.lookup(pfx_key) is .Some(entries) {
-                            let best_opt: Option<net.bgp.RibRoute> = if !entries.is_empty() {
-                                rr.rib.best_route(entries[0].route.prefix)
-                            } else {
-                                .None
-                            }
-                            // Active best path first.
-                            for i in 0..entries.len() {
-                                let is_best: bool = match best_opt {
-                                    .Some(b) => route_same_key(entries[i].route, b),
-                                    .None => i == 0u64,
-                                }
-                                if is_best {
-                                    table.routes.push(rib_route_to_lg_route(entries[i], true, rr.local_asn, now_unix, comm_filter))
-                                }
-                            }
-                            for i in 0..entries.len() {
-                                let is_best: bool = match best_opt {
-                                    .Some(b) => route_same_key(entries[i].route, b),
-                                    .None => i == 0u64,
-                                }
-                                if !is_best {
-                                    table.routes.push(rib_route_to_lg_route(entries[i], false, rr.local_asn, now_unix, comm_filter))
-                                }
+                        if matched_prefix is .Some(pfx_key) {
+                            if rr.by_prefix.lookup(pfx_key) is .Some(entries) {
+                                push_prefix_entries_ordered(rr, entries, now_unix, comm_filter, mut table.routes)
                             }
                         }
                     }

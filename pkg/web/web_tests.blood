@@ -11,15 +11,7 @@ priv fn make_test_runtime(rate_limit: lg.core.RateLimitConfig) -> Runtime needs 
     let now: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
     engine.bmp.seed_demo(now)
     engine.rpki.seed_demo(now)
-    Runtime {
-        config: config.clone(),
-        engine,
-        store,
-        enricher: lg.enrich.Enricher.new(config.enrichment),
-        limiter: RateLimiter.new(config.rate_limit),
-        metrics: Metrics.new(),
-        demo_mode: true,
-    }
+    Runtime.new(config, move engine, move store, true)
 }
 
 priv fn json_field_str(val: std.json.Value, key: str) -> str {
@@ -30,7 +22,8 @@ priv fn json_field_str(val: std.json.Value, key: str) -> str {
 }
 
 priv fn run_assets_and_status_checks(rt: Runtime) needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Dns, lg.exec.DeviceCli, net.dns.Dns
+    std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Dns,
+    lg.exec.DeviceCli, net.dns.Dns, net.whois.Transport, http.Client
 } fails { http.RouteConflict, std.Malformed } {
     provide { LgExchange(rt), http.WorkerLane.None, http.PipeLane.None } {
         let srv: http.TestServer = http.TestServer.new()?
@@ -66,7 +59,8 @@ priv fn run_assets_and_status_checks(rt: Runtime) needs {
 }
 
 priv fn run_query_and_share_checks(rt: Runtime) needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Dns, lg.exec.DeviceCli, net.dns.Dns
+    std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Dns,
+    lg.exec.DeviceCli, net.dns.Dns, net.whois.Transport, http.Client
 } fails { http.RouteConflict, std.Malformed, std.json.Bad } {
     provide { LgExchange(rt), http.WorkerLane.None, http.PipeLane.None } {
         let srv: http.TestServer = http.TestServer.new()?
@@ -165,7 +159,8 @@ priv fn run_query_and_share_checks(rt: Runtime) needs {
 }
 
 priv fn run_rate_limit_checks(rt: Runtime) needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Dns, lg.exec.DeviceCli, net.dns.Dns
+    std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Dns,
+    lg.exec.DeviceCli, net.dns.Dns, net.whois.Transport, http.Client
 } fails { http.RouteConflict } {
     provide { LgExchange(rt), http.WorkerLane.None, http.PipeLane.None } {
         let srv: http.TestServer = http.TestServer.new()?
@@ -193,7 +188,13 @@ priv fn run_rate_limit_checks(rt: Runtime) needs {
 }
 
 test "ui assets, security headers, info, devices, status, and metrics" {
-    provide { std.sys.Host, lg.exec.DeviceCli.Demo, net.dns.Dns.Mock([]) } {
+    provide {
+        std.sys.Host,
+        lg.exec.DeviceCli.Demo,
+        net.dns.Dns.Mock([]),
+        lg.enrich.EmptyWhoisTransport,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
         let rt: Runtime = make_test_runtime(lg.core.RateLimitConfig { enabled: false })?
         defer Runtime.close(move rt)
         run_assets_and_status_checks(rt)?
@@ -201,7 +202,13 @@ test "ui assets, security headers, info, devices, status, and metrics" {
 }
 
 test "query bmp rib + arista vrf, cache hit, share lifecycle, and hostile input rejection" {
-    provide { std.sys.Host, lg.exec.DeviceCli.Demo, net.dns.Dns.Mock([]) } {
+    provide {
+        std.sys.Host,
+        lg.exec.DeviceCli.Demo,
+        net.dns.Dns.Mock([]),
+        lg.enrich.EmptyWhoisTransport,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
         let rt: Runtime = make_test_runtime(lg.core.RateLimitConfig { enabled: false })?
         defer Runtime.close(move rt)
         run_query_and_share_checks(rt)?
@@ -219,7 +226,13 @@ test "ipv6 /64 bucketing and rate limit enforcement" {
     assert !is_loopback_bind("0.0.0.0:8080")
     assert !is_loopback_bind("[::]:8080")
 
-    provide { std.sys.Host, lg.exec.DeviceCli.Demo, net.dns.Dns.Mock([]) } {
+    provide {
+        std.sys.Host,
+        lg.exec.DeviceCli.Demo,
+        net.dns.Dns.Mock([]),
+        lg.enrich.EmptyWhoisTransport,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
         let rt: Runtime = make_test_runtime(lg.core.RateLimitConfig {
             enabled: true,
             client_limit: 2u64,
@@ -232,7 +245,8 @@ test "ipv6 /64 bucketing and rate limit enforcement" {
 }
 
 priv fn run_cors_and_nonloopback_checks(rt: Runtime) needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Dns, lg.exec.DeviceCli, net.dns.Dns
+    std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Dns,
+    lg.exec.DeviceCli, net.dns.Dns, net.whois.Transport, http.Client
 } fails { http.RouteConflict, std.Malformed } {
     provide { LgExchange(rt), http.WorkerLane.None, http.PipeLane.None } {
         let srv: http.TestServer = http.TestServer.new()?
@@ -275,7 +289,8 @@ priv fn run_cors_and_nonloopback_checks(rt: Runtime) needs {
 }
 
 priv fn run_ipv6_loopback_checks(rt: Runtime) needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Dns, lg.exec.DeviceCli, net.dns.Dns
+    std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Dns,
+    lg.exec.DeviceCli, net.dns.Dns, net.whois.Transport, http.Client
 } fails { http.RouteConflict, std.Malformed } {
     provide { LgExchange(rt), http.WorkerLane.None, http.PipeLane.None } {
         let srv: http.TestServer = http.TestServer.new()?
@@ -290,43 +305,350 @@ priv fn run_ipv6_loopback_checks(rt: Runtime) needs {
 }
 
 test "ipv6 loopback [::1] bind with ::1/128 trusted_proxies honors X-Forwarded-For" {
-    provide { std.sys.Host, lg.exec.DeviceCli.Demo, net.dns.Dns.Mock([]) } {
+    provide {
+        std.sys.Host,
+        lg.exec.DeviceCli.Demo,
+        net.dns.Dns.Mock([]),
+        lg.enrich.EmptyWhoisTransport,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
         let config: lg.core.Config = lg.core.demo_config("[::1]:8080")
         config.server.trusted_proxies = ["::1/128"]
         config.rate_limit.enabled = false
         let store: lg.store.Store = lg.store.Store.open(":memory:")?
         let engine: lg.exec.Engine = lg.exec.Engine.new(config)
-        let rt: Runtime = Runtime {
-            config: config.clone(),
-            engine,
-            store,
-            enricher: lg.enrich.Enricher.new(config.enrichment),
-            limiter: RateLimiter.new(config.rate_limit),
-            metrics: Metrics.new(),
-            demo_mode: true,
-        }
+        let rt: Runtime = Runtime.new(config, move engine, move store, true)
         defer Runtime.close(move rt)
         run_ipv6_loopback_checks(rt)?
     }
 }
 
 test "cors allowlist, preflight, and non-loopback forwarding safeguard" {
-    provide { std.sys.Host, lg.exec.DeviceCli.Demo, net.dns.Dns.Mock([]) } {
+    provide {
+        std.sys.Host,
+        lg.exec.DeviceCli.Demo,
+        net.dns.Dns.Mock([]),
+        lg.enrich.EmptyWhoisTransport,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
         let config: lg.core.Config = lg.core.demo_config("0.0.0.0:8080")
         config.server.cors_origins = ["https://lg.example.net"]
         config.rate_limit.enabled = false
         let store: lg.store.Store = lg.store.Store.open(":memory:")?
         let engine: lg.exec.Engine = lg.exec.Engine.new(config)
-        let rt: Runtime = Runtime {
-            config: config.clone(),
-            engine,
-            store,
-            enricher: lg.enrich.Enricher.new(config.enrichment),
-            limiter: RateLimiter.new(config.rate_limit),
-            metrics: Metrics.new(),
-            demo_mode: true,
-        }
+        let rt: Runtime = Runtime.new(config, move engine, move store, true)
         defer Runtime.close(move rt)
         run_cors_and_nonloopback_checks(rt)?
+    }
+}
+
+priv fn run_sse_stream_checks(rt: Runtime) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Dns,
+    lg.exec.DeviceCli, net.dns.Dns, net.whois.Transport, http.Client
+} fails { http.RouteConflict, std.Malformed, http.BadReply } {
+    provide { LgExchange(rt), http.WorkerLane.None, http.PipeLane.None } {
+        let srv: http.TestServer = http.TestServer.new()?
+
+        // 1. Live SSE stream via POST /api/v1/query/stream emits `start`, `hop`s, `result`, and `done`.
+        let qbody: str = "{\"location\":\"syd-edge01-inet\",\"query_type\":\"traceroute\",\"target\":\"1.1.1.1\"}"
+        let r1: http.TestRes = srv.call(
+            http.TestReq.post("/api/v1/query/stream").body_json(qbody),
+        )
+        assert r1.status == 200u16
+        let ct: view str = r1.header("Content-Type") ?? ""
+        assert ct.contains("text/event-stream")
+
+        let wire_text: str = r1.body_text()?
+        let raw_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(wire_text.len())
+        raw_bytes.push_str(wire_text)
+        let parser: http.SseParser = http.SseParser.new()
+        let saw_start: bool = false
+        let hop_count: u64 = 0u64
+        let saw_result: bool = false
+        let saw_done: bool = false
+        let _ = parser.feed(raw_bytes, 0u64, raw_bytes.len(), |ev: http.SseEvent| -> bool {
+            if ev.event == "start" { saw_start = true }
+            else if ev.event == "hop" { hop_count += 1u64 }
+            else if ev.event == "result" && ev.data.contains("\"kind\":\"traceroute\"") { saw_result = true }
+            else if ev.event == "done" { saw_done = true }
+            true
+        })?
+        assert saw_start
+        assert hop_count >= 4u64
+        assert saw_result
+        assert saw_done
+
+        // 2. Subsequent GET /api/v1/query/stream serves cached SSE result cleanly.
+        let r2: http.TestRes = srv.get("/api/v1/query/stream?location=syd-edge01-inet&query_type=traceroute&target=1.1.1.1")
+        assert r2.status == 200u16
+        let wire2: str = r2.body_text()?
+        assert wire2.contains("event: result")
+        assert wire2.contains("\"cached\":true")
+        assert wire2.contains("event: done")
+    }
+}
+
+test "sse diagnostic streaming emits incremental traceroute hops and cached sse replay" {
+    provide {
+        std.sys.Host,
+        lg.exec.DeviceCli.Demo,
+        net.dns.Dns.Mock([]),
+        lg.enrich.EmptyWhoisTransport,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let rt: Runtime = make_test_runtime(lg.core.RateLimitConfig { enabled: false })?
+        defer Runtime.close(move rt)
+        run_sse_stream_checks(rt)?
+    }
+}
+
+priv fn run_peers_and_longer_api_checks(rt: Runtime) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Dns,
+    lg.exec.DeviceCli, net.dns.Dns, net.whois.Transport, http.Client
+} fails { http.RouteConflict, std.Malformed } {
+    provide { LgExchange(rt), http.WorkerLane.None, http.PipeLane.None } {
+        let srv: http.TestServer = http.TestServer.new()?
+
+        // 1. `bgp_peers` against router CLI (demo Arista EOS) returns `kind: "peers"` with dual-stack neighbors.
+        let p_cli: http.TestRes = srv.call(
+            http.TestReq.post("/api/v1/query").body_json("{\"location\":\"syd-edge01-inet\",\"query_type\":\"bgp_peers\",\"target\":\"all\"}"),
+        )
+        assert p_cli.status == 200u16
+        let p_cli_body: str = p_cli.body_text()?
+        assert p_cli_body.contains("\"kind\":\"peers\"")
+        assert p_cli_body.contains("\"established_peers\":3")
+
+        // 2. `bgp_peers` against BMP RIB vantage (`mel-core01`) returns live tracked BMP peers.
+        let p_bmp: http.TestRes = srv.call(
+            http.TestReq.post("/api/v1/query").body_json("{\"location\":\"mel-core01\",\"query_type\":\"bgp_peers\",\"target\":\"established\"}"),
+        )
+        assert p_bmp.status == 200u16
+        let p_bmp_body: str = p_bmp.body_text()?
+        assert p_bmp_body.contains("\"kind\":\"peers\"")
+        assert p_bmp_body.contains("\"source\":\"bmp_rib\"")
+
+        // 3. `bgp_route` with `longer_prefixes: true` against BMP RIB (`mel-core01`) finds `1.1.1.0/24` under `1.1.0.0/16`.
+        let l_bmp: http.TestRes = srv.call(
+            http.TestReq.post("/api/v1/query").body_json("{\"location\":\"mel-core01\",\"query_type\":\"bgp_route\",\"target\":\"1.1.0.0/16\",\"longer_prefixes\":true}"),
+        )
+        assert l_bmp.status == 200u16
+        let l_bmp_body: str = l_bmp.body_text()?
+        assert l_bmp_body.contains("\"prefix\":\"1.1.1.0/24\"")
+    }
+}
+
+test "api query supports bgp_peers summary tables and longer_prefixes route searches" {
+    provide {
+        std.sys.Host,
+        lg.exec.DeviceCli.Demo,
+        net.dns.Dns.Mock([]),
+        lg.enrich.EmptyWhoisTransport,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let rt: Runtime = make_test_runtime(lg.core.RateLimitConfig { enabled: false })?
+        defer Runtime.close(move rt)
+        run_peers_and_longer_api_checks(rt)?
+    }
+}
+
+priv fn run_whois_and_hostname_target_checks(rt: Runtime) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Dns,
+    lg.exec.DeviceCli, net.dns.Dns, net.whois.Transport, http.Client
+} fails { http.RouteConflict, std.Malformed } {
+    provide { LgExchange(rt), http.WorkerLane.None, http.PipeLane.None } {
+        let srv: http.TestServer = http.TestServer.new()?
+
+        // 1. `/api/v1/whois` returns structured ASN & prefix details and rejects private/flag queries.
+        let w_ok: http.TestRes = srv.get("/api/v1/whois?q=AS13335")
+        assert w_ok.status == 200u16
+        let w_body: str = w_ok.body_text()?
+        assert w_body.contains("\"handle\":\"AS13335\"")
+        assert w_body.contains("Cloudflare")
+
+        let w_priv: http.TestRes = srv.get("/api/v1/whois?q=10.0.0.1")
+        assert w_priv.status == 400u16
+
+        let w_flag: http.TestRes = srv.get("/api/v1/whois?q=-h%20internal.corp")
+        assert w_flag.status == 400u16
+
+        // 2. `/api/v1/dns` honors configured `enrichment.dns_server` via `net.dns.Dns.Mock`.
+        let d_ok: http.TestRes = srv.get("/api/v1/dns?q=one.example.net")
+        assert d_ok.status == 200u16
+        let d_body: str = d_ok.body_text()?
+        assert d_body.contains("\"1.1.1.1\"")
+        assert !d_body.contains("10.0.0.9")
+
+        // 3. `POST /api/v1/query` automatically resolves hostname targets (`one.example.net` -> `1.1.1.1`)
+        // for `bgp_route` and `traceroute`, while rejecting private-only hostnames (`internal.example.net`)!
+        let q_bgp: http.TestRes = srv.call(
+            http.TestReq.post("/api/v1/query")
+                .body_json("{\"location\":\"syd-edge01\",\"query_type\":\"bgp_route\",\"target\":\"one.example.net\"}"),
+        )
+        assert q_bgp.status == 200u16
+        let q_bgp_body: str = q_bgp.body_text()?
+        assert q_bgp_body.contains("\"target\":\"1.1.1.1\"")
+        assert q_bgp_body.contains("\"prefix\":\"1.1.1.0/24\"")
+
+        let q_tr: http.TestRes = srv.call(
+            http.TestReq.post("/api/v1/query")
+                .body_json("{\"location\":\"syd-edge01-inet\",\"query_type\":\"traceroute\",\"target\":\"one.example.net\"}"),
+        )
+        assert q_tr.status == 200u16
+        let q_tr_body: str = q_tr.body_text()?
+        assert q_tr_body.contains("\"resolved_ip\":\"1.1.1.1\"")
+
+        let q_priv: http.TestRes = srv.call(
+            http.TestReq.post("/api/v1/query")
+                .body_json("{\"location\":\"syd-edge01-inet\",\"query_type\":\"ping\",\"target\":\"internal.example.net\"}"),
+        )
+        assert q_priv.status == 400u16
+    }
+}
+
+test "whois endpoint, dns_server resolution, and automatic hostname query target resolution" {
+    let pub4: std.sys.Ipv4Addr = std.sys.Ipv4Addr.parse("1.1.1.1")?
+    let priv4: std.sys.Ipv4Addr = std.sys.Ipv4Addr.parse("10.0.0.9")?
+    let dns_rules: Vec<net.dns.MockRule> = [
+        net.dns.MockRule {
+            name: .Some("one.example.net"),
+            qtype: .Some(.A),
+            response: net.dns.Message {
+                header: net.dns.Header { id: 1u16, is_response: true },
+                answers: [
+                    net.dns.Record { name: "one.example.net", rtype: .A, rdata: .A(priv4) },
+                    net.dns.Record { name: "one.example.net", rtype: .A, rdata: .A(pub4) },
+                ],
+            },
+        },
+        net.dns.MockRule {
+            name: .Some("one.example.net"),
+            qtype: .Some(.Aaaa),
+            response: net.dns.Message {
+                header: net.dns.Header { id: 2u16, is_response: true },
+                answers: [],
+            },
+        },
+        net.dns.MockRule {
+            name: .Some("internal.example.net"),
+            qtype: .Some(.A),
+            response: net.dns.Message {
+                header: net.dns.Header { id: 3u16, is_response: true },
+                answers: [
+                    net.dns.Record { name: "internal.example.net", rtype: .A, rdata: .A(priv4) },
+                ],
+            },
+        },
+        net.dns.MockRule {
+            name: .Some("internal.example.net"),
+            qtype: .Some(.Aaaa),
+            response: net.dns.Message {
+                header: net.dns.Header { id: 4u16, is_response: true },
+                answers: [],
+            },
+        },
+    ]
+
+    provide {
+        std.sys.Host,
+        lg.exec.DeviceCli.Demo,
+        net.dns.Dns.Mock(dns_rules),
+        lg.enrich.EmptyWhoisTransport,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let rt: Runtime = make_test_runtime(lg.core.RateLimitConfig { enabled: false })?
+        defer Runtime.close(move rt)
+        let cur: lg.core.Config = rt.current_config()
+        let cfg: lg.core.EnrichmentConfig = cur.enrichment.clone()
+        cfg.dns_server = "9.9.9.9:53"
+        rt.enricher.update_config(cfg)
+        run_whois_and_hostname_target_checks(rt)?
+    }
+}
+
+priv fn run_metrics_auth_proxy_and_reload_checks(rt: Runtime) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Dns,
+    lg.exec.DeviceCli, net.dns.Dns, net.whois.Transport, http.Client
+} fails { http.RouteConflict, std.Malformed } {
+    provide { LgExchange(rt), http.WorkerLane.None, http.PipeLane.None } {
+        let srv: http.TestServer = http.TestServer.new()?
+
+        // 1. Before reload (`0.0.0.0:8080`, `trust_forwarded_headers = false`, `metrics_token = .None`):
+        //    forwarding headers are ignored and `/metrics` is open.
+        let m_open: http.TestRes = srv.get("/metrics")
+        assert m_open.status == 200u16
+        let ip_before: http.TestRes = srv.call(
+            http.TestReq.get("/api/v1/myip").header("X-Forwarded-For", "203.0.113.88, 10.99.1.5"),
+        )
+        assert ip_before.body_text()?.contains("\"ip\":\"direct\"")
+
+        // 2. Hot-reload configuration (`SIGHUP` path): enable `trust_forwarded_headers = true`,
+        //    set `metrics_token`, update site title, and add a new FRR device without dropping BMP RIB!
+        let next_cfg: lg.core.Config = rt.current_config()
+        next_cfg.site.title = "Hot-Reloaded LG"
+        next_cfg.server.trust_forwarded_headers = true
+        next_cfg.server.trusted_proxies = ["10.99.0.0/16"]
+        next_cfg.server.metrics_token = .Some("s3cret-prom-token")
+        next_cfg.devices.push(lg.core.DeviceConfig {
+            id: "frr-edge02",
+            name: "FRR Edge 02",
+            platform: .Frr,
+            address: "198.51.100.44",
+        })
+        rt.reload_config(next_cfg)
+
+        // 3. `/metrics` now requires constant-time Bearer token auth!
+        let m_unauth: http.TestRes = srv.get("/metrics")
+        assert m_unauth.status == 401u16
+        assert m_unauth.header("WWW-Authenticate") == .Some("Bearer realm=\"blood-lg-metrics\"")
+
+        let m_bad: http.TestRes = srv.call(
+            http.TestReq.get("/metrics").header("Authorization", "Bearer wrong-token"),
+        )
+        assert m_bad.status == 401u16
+
+        let m_good: http.TestRes = srv.call(
+            http.TestReq.get("/metrics").header("Authorization", "Bearer s3cret-prom-token"),
+        )
+        assert m_good.status == 200u16
+        assert m_good.body_text()?.contains("blood_lg_config_reloads_total{result=\"ok\"} 1")
+
+        // 4. `trust_forwarded_headers = true` extracts the rightmost untrusted IP (`203.0.113.88`).
+        let ip_after: http.TestRes = srv.call(
+            http.TestReq.get("/api/v1/myip").header("X-Forwarded-For", "203.0.113.88, 10.99.1.5"),
+        )
+        assert ip_after.body_text()?.contains("\"ip\":\"203.0.113.88\"")
+
+        // 5. `/api/v1/info` and `/api/v1/devices` immediately serve reloaded config AND
+        //    live in-memory BMP RIB routes survived the reload untouched!
+        assert srv.get("/api/v1/info").body_text()?.contains("\"title\":\"Hot-Reloaded LG\"")
+        assert srv.get("/api/v1/devices").body_text()?.contains("\"id\":\"frr-edge02\"")
+
+        let bmp_q: http.TestRes = srv.call(
+            http.TestReq.post("/api/v1/query")
+                .body_json("{\"location\":\"syd-edge01\",\"query_type\":\"bgp_route\",\"target\":\"1.1.1.1\"}"),
+        )
+        assert bmp_q.status == 200u16
+        assert bmp_q.body_text()?.contains("\"data_source\":\"bmp_rib\"")
+    }
+}
+
+test "metrics bearer token auth, non-loopback trust_forwarded_headers opt-in, and live config hot-reload" {
+    provide {
+        std.sys.Host,
+        lg.exec.DeviceCli.Demo,
+        net.dns.Dns.Mock([]),
+        lg.enrich.EmptyWhoisTransport,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let config: lg.core.Config = lg.core.demo_config("0.0.0.0:8080")
+        config.rate_limit.enabled = false
+        let store: lg.store.Store = lg.store.Store.open(":memory:")?
+        let engine: lg.exec.Engine = lg.exec.Engine.new(config)
+        let now: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+        engine.bmp.seed_demo(now)
+        engine.rpki.seed_demo(now)
+        let rt: Runtime = Runtime.new(config, move engine, move store, true)
+        defer Runtime.close(move rt)
+        run_metrics_auth_proxy_and_reload_checks(rt)?
     }
 }

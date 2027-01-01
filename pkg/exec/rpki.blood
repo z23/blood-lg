@@ -8,11 +8,13 @@ pub struct RpkiStatus {
     pub enabled: bool = false,
     pub server: str = "",
     pub synced: bool = false,
+    pub protocol_version: u8 = 0u8,
     pub vrp_count: u64 = 0u64,
     pub aspa_count: u64 = 0u64,
     pub session_id: u16 = 0u16,
     pub serial: u32 = 0u32,
     pub last_sync_unix: i64 = 0i64,
+    pub expires_unix: i64 = 0i64,
     pub last_error: str = "",
 }
 
@@ -23,9 +25,14 @@ priv struct RpkiState {
     priv aspa_default_role: str = "auto",
     priv server: str = "",
     priv synced: bool = false,
+    priv protocol_version: u8 = 0u8,
     priv session_id: u16 = 0u16,
     priv serial: u32 = 0u32,
+    priv refresh_interval_secs: u32 = 300u32,
+    priv retry_interval_secs: u32 = 60u32,
+    priv expire_interval_secs: u32 = 7200u32,
     priv last_sync_unix: i64 = 0i64,
+    priv expires_unix: i64 = 0i64,
     priv last_error: str = "",
     priv vrps: net.bgp.VrpTable,
     priv aspas: net.bgp.AspaTable,
@@ -48,6 +55,22 @@ pub fn RpkiStore.new(config: lg.core.RpkiConfig) -> RpkiStore {
             aspas: net.bgp.AspaTable.new(),
         }),
     }
+}
+
+/// Atomically updates RPKI settings on `SIGHUP` reload while preserving synced VRPs/ASPAs
+/// unless `rtr_server` changed.
+pub fn RpkiStore.update_config(store: RpkiStore, config: lg.core.RpkiConfig) {
+    let _ = std.sync.Mutex.with<RpkiState, ()>(store.state, |mut st: RpkiState| -> () {
+        st.enabled = config.enabled
+        st.aspa_enabled = config.aspa_enabled
+        st.provider_asns = config.provider_asns.clone()
+        st.aspa_default_role = config.aspa_default_role.clone()
+        if st.server != config.rtr_server {
+            st.server = config.rtr_server.clone()
+            st.synced = false
+            st.protocol_version = 0u8
+        }
+    })
 }
 
 /// Releases the RPKI store's mutex.
@@ -138,8 +161,159 @@ pub fn RpkiStore.insert_aspa(store: RpkiStore, customer_asn: u32, providers: Vec
     })
 }
 
-/// Performs one full RPKI-RTR synchronization (RFC 8210 v2 with fallback to v1) against `server`
-/// (e.g. `"127.0.0.1:3323"`), atomically swapping the validated VRP & ASPA tables on success.
+@derive(Copy)
+priv struct RtrSyncOutcome {
+    session_id: u16,
+    serial: u32,
+    refresh_interval: u32,
+    retry_interval: u32,
+    expire_interval: u32,
+    needs_reset: bool = false,
+}
+
+priv fn drain_rtr_pdus_with_intervals(
+    mut client: net.bgp.io.RtrClient,
+    expected_session_opt: Option<u16>,
+    version: u8,
+    mut vrps: net.bgp.VrpTable,
+    mut aspas: net.bgp.AspaTable,
+    timeout_ms: u32,
+) -> RtrSyncOutcome needs { std.sys.Net, std.sys.Poll } fails { net.bgp.io.Error } {
+    loop {
+        let .Some(pdu) = client.recv_pdu(timeout_ms)? else {
+            fail .Timeout
+        }
+        match pdu {
+            .CacheResponse { session_id, .. } => {
+                if expected_session_opt is .Some(exp_sid) && session_id != exp_sid {
+                    return RtrSyncOutcome {
+                        session_id,
+                        serial: 0u32,
+                        refresh_interval: 300u32,
+                        retry_interval: 60u32,
+                        expire_interval: 7200u32,
+                        needs_reset: true,
+                    }
+                }
+            },
+            .CacheReset { .. } => {
+                return RtrSyncOutcome {
+                    session_id: 0u16,
+                    serial: 0u32,
+                    refresh_interval: 300u32,
+                    retry_interval: 60u32,
+                    expire_interval: 7200u32,
+                    needs_reset: true,
+                }
+            },
+            .EndOfData { session_id, serial, refresh_interval, retry_interval, expire_interval, .. } => {
+                if expected_session_opt is .Some(exp_sid) && session_id != exp_sid {
+                    return RtrSyncOutcome {
+                        session_id,
+                        serial,
+                        refresh_interval,
+                        retry_interval,
+                        expire_interval,
+                        needs_reset: true,
+                    }
+                }
+                return RtrSyncOutcome {
+                    session_id,
+                    serial,
+                    refresh_interval: if refresh_interval > 0u32 { refresh_interval } else { 300u32 },
+                    retry_interval: if retry_interval > 0u32 { retry_interval } else { 60u32 },
+                    expire_interval: if expire_interval > 0u32 { expire_interval } else { 7200u32 },
+                    needs_reset: false,
+                }
+            },
+            .ErrorReport { .. } => {
+                fail .Protocol(.BadRtrPduType { got: 10u8 })
+            },
+            other => {
+                let _ = version
+                vrps.apply_pdu(other)
+                aspas.apply_pdu(other)
+            },
+        }
+    }
+}
+
+priv fn commit_rpki_sync(
+    store: RpkiStore,
+    version: u8,
+    outcome: RtrSyncOutcome,
+    move vrps: net.bgp.VrpTable,
+    move aspas: net.bgp.AspaTable,
+    now_unix: i64,
+) {
+    let exp_secs: i64 = if outcome.expire_interval > 0u32 {
+        outcome.expire_interval.to_i64()
+    } else {
+        7200i64
+    }
+    let _ = std.sync.Mutex.with<RpkiState, ()>(store.state, |mut st: RpkiState| -> () {
+        st.vrps = move vrps
+        st.aspas = move aspas
+        st.synced = true
+        st.protocol_version = version
+        st.session_id = outcome.session_id
+        st.serial = outcome.serial
+        st.refresh_interval_secs = outcome.refresh_interval
+        st.retry_interval_secs = outcome.retry_interval
+        st.expire_interval_secs = outcome.expire_interval
+        st.last_sync_unix = now_unix
+        st.expires_unix = now_unix + exp_secs
+        st.last_error = ""
+    })
+}
+
+priv fn run_full_reset_version(
+    addr: std.sys.SocketAddr,
+    version: u8,
+    timeout_ms: u32,
+) -> Result<(RtrSyncOutcome, net.bgp.VrpTable, net.bgp.AspaTable), net.bgp.io.Error> needs { std.sys.Net, std.sys.Poll } {
+    let client: net.bgp.io.RtrClient = match try net.bgp.io.RtrClient.connect(addr, version, timeout_ms) {
+        .Ok(c) => move c,
+        .Err(e) => return .Err(e),
+    }
+    let vrps: net.bgp.VrpTable = net.bgp.VrpTable.new()
+    let aspas: net.bgp.AspaTable = net.bgp.AspaTable.new()
+    if (try client.send_pdu(.ResetQuery { version })) is .Err(e) {
+        net.bgp.io.RtrClient.close(move client)
+        return .Err(e)
+    }
+    let out_res: Result<RtrSyncOutcome, net.bgp.io.Error> =
+        try drain_rtr_pdus_with_intervals(mut client, .None, version, mut vrps, mut aspas, timeout_ms)
+    net.bgp.io.RtrClient.close(move client)
+    match out_res {
+        .Ok(outcome) => if outcome.needs_reset {
+            .Err(.Protocol(.BadRtrPduType { got: 8u8 }))
+        } else {
+            .Ok((outcome, move vrps, move aspas))
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Purges expired VRP/ASPA tables if `now_unix > expires_unix` per RFC 8210 §6.
+pub fn RpkiStore.enforce_expiry(store: RpkiStore, now_unix: i64) -> bool {
+    std.sync.Mutex.with<RpkiState, bool>(store.state, |mut st: RpkiState| -> bool {
+        if st.synced && st.expires_unix > 0i64 && now_unix > st.expires_unix {
+            st.synced = false
+            st.vrps = net.bgp.VrpTable.new()
+            st.aspas = net.bgp.AspaTable.new()
+            st.last_error = "RPKI-RTR cache expired past EndOfData expire_interval"
+            return true
+        }
+        false
+    })
+}
+
+/// Synchronizes RPKI-RTR state against `server` (e.g. `"127.0.0.1:3323"`):
+/// - Uses incremental `SerialQuery` when already synced with a negotiated RTR session;
+/// - Automatically falls back to full `ResetQuery` (RTR v2 -> v1) on initial sync, `CacheReset`,
+///   or `session_id` change;
+/// - Tracks `EndOfData` `expire_interval` and purges stale ROAs/ASPAs if sync fails past expiry.
 pub fn RpkiStore.sync_once(
     store: RpkiStore,
     server: str,
@@ -149,59 +323,55 @@ pub fn RpkiStore.sync_once(
         std.Malformed { .. } => fail .Config { detail: "invalid RPKI-RTR server address '${server}'" }
     }
     let now_unix: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
-    let vrps: net.bgp.VrpTable = net.bgp.VrpTable.new()
-    let aspas: net.bgp.AspaTable = net.bgp.AspaTable.new()
 
-    // Try RTR v2 (ASPA-capable), falling back to RTR v1 (Routinator / StayRTR).
-    let client_res = try net.bgp.io.RtrClient.connect(addr, 2u8, timeout_ms)
-    let client: net.bgp.io.RtrClient = match client_res {
-        .Ok(c) => move c,
-        .Err(e) => {
-            record_rpki_error(store, "RTR connect failed: ${std.text.show(e)}")
-            fail .Io { detail: "RPKI-RTR connect failed" }
-        },
-    }
-    let sync_res = try client.sync_reset(mut vrps, mut aspas, timeout_ms)
-    net.bgp.io.RtrClient.close(move client)
-
-    match sync_res {
-        .Ok((sid, serial)) => {
-            let _ = std.sync.Mutex.with<RpkiState, ()>(store.state, |mut st: RpkiState| -> () {
-                st.vrps = move vrps
-                st.aspas = move aspas
-                st.synced = true
-                st.session_id = sid
-                st.serial = serial
-                st.last_sync_unix = now_unix
-                st.last_error = ""
-            })
-        },
-        .Err(e) => {
-            // Retry with RTR v1 if cache does not support v2 yet.
-            let c1: net.bgp.io.RtrClient = net.bgp.io.RtrClient.connect(addr, 1u8, timeout_ms) catch {
-                e2 => {
-                    record_rpki_error(store, "RTR v2 failed (${std.text.show(e)}); v1 connect failed (${std.text.show(e2)})")
-                    fail .Io { detail: "RPKI-RTR sync failed" }
+    let (was_synced, cur_ver, cur_sid, cur_serial, staged_vrps, staged_aspas):
+        (bool, u8, u16, u32, net.bgp.VrpTable, net.bgp.AspaTable) =
+        std.sync.Mutex.with<RpkiState, (bool, u8, u16, u32, net.bgp.VrpTable, net.bgp.AspaTable)>(
+            store.state,
+            |mut st: RpkiState| -> (bool, u8, u16, u32, net.bgp.VrpTable, net.bgp.AspaTable) {
+                if st.synced && st.protocol_version > 0u8 {
+                    (true, st.protocol_version, st.session_id, st.serial, st.vrps.clone(), st.aspas.clone())
+                } else {
+                    (false, 0u8, 0u16, 0u32, net.bgp.VrpTable.new(), net.bgp.AspaTable.new())
                 }
+            },
+        )
+
+    // 1. Fast incremental `SerialQuery` path when already synced.
+    if was_synced && cur_ver > 0u8 {
+        if (try net.bgp.io.RtrClient.connect(addr, cur_ver, timeout_ms)) is .Ok(client) {
+            let sent_ok: bool = (try client.send_pdu(
+                .SerialQuery { version: cur_ver, session_id: cur_sid, serial: cur_serial },
+            )).is_ok()
+            if sent_ok {
+                let inc_vrps: net.bgp.VrpTable = staged_vrps
+                let inc_aspas: net.bgp.AspaTable = staged_aspas
+                let inc_res: Result<RtrSyncOutcome, net.bgp.io.Error> =
+                    try drain_rtr_pdus_with_intervals(mut client, .Some(cur_sid), cur_ver, mut inc_vrps, mut inc_aspas, timeout_ms)
+                net.bgp.io.RtrClient.close(move client)
+                if inc_res is .Ok(outcome) && !outcome.needs_reset {
+                    commit_rpki_sync(store, cur_ver, outcome, move inc_vrps, move inc_aspas, now_unix)
+                    return
+                }
+            } else {
+                net.bgp.io.RtrClient.close(move client)
             }
-            let vrps1: net.bgp.VrpTable = net.bgp.VrpTable.new()
-            let aspas1: net.bgp.AspaTable = net.bgp.AspaTable.new()
-            let r1 = try c1.sync_reset(mut vrps1, mut aspas1, timeout_ms)
-            net.bgp.io.RtrClient.close(move c1)
-            match r1 {
-                .Ok((sid, serial)) => {
-                    let _ = std.sync.Mutex.with<RpkiState, ()>(store.state, |mut st: RpkiState| -> () {
-                        st.vrps = move vrps1
-                        st.aspas = move aspas1
-                        st.synced = true
-                        st.session_id = sid
-                        st.serial = serial
-                        st.last_sync_unix = now_unix
-                        st.last_error = ""
-                    })
+        }
+    }
+
+    // 2. Full `ResetQuery` path (RTR v2 with automatic v1 fallback).
+    match run_full_reset_version(addr, 2u8, timeout_ms) {
+        .Ok((outcome2, vrps2, aspas2)) => {
+            commit_rpki_sync(store, 2u8, outcome2, move vrps2, move aspas2, now_unix)
+        },
+        .Err(e2) => {
+            match run_full_reset_version(addr, 1u8, timeout_ms) {
+                .Ok((outcome1, vrps1, aspas1)) => {
+                    commit_rpki_sync(store, 1u8, outcome1, move vrps1, move aspas1, now_unix)
                 },
-                .Err(e2) => {
-                    record_rpki_error(store, "RTR sync failed: ${std.text.show(e2)}")
+                .Err(e1) => {
+                    record_rpki_error(store, "RTR v2 failed (${std.text.show(e2)}); v1 failed (${std.text.show(e1)})")
+                    let _ = store.enforce_expiry(now_unix)
                     fail .Io { detail: "RPKI-RTR sync failed" }
                 },
             }
@@ -222,11 +392,13 @@ pub fn RpkiStore.status(store: RpkiStore) -> RpkiStatus {
             enabled: st.enabled,
             server: st.server.clone(),
             synced: st.synced,
+            protocol_version: st.protocol_version,
             vrp_count: st.vrps.len(),
             aspa_count: st.aspas.len(),
             session_id: st.session_id,
             serial: st.serial,
             last_sync_unix: st.last_sync_unix,
+            expires_unix: st.expires_unix,
             last_error: st.last_error.clone(),
         }
     })

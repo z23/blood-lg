@@ -7,6 +7,12 @@ priv const EXIT_OK: u8 = 0u8
 priv const EXIT_ERR: u8 = 1u8
 priv const EXIT_USAGE: u8 = 2u8
 
+/// CLI usage / argument parsing error.
+@derive(std.Eq, std.Show)
+pub struct CliUsageError {
+    pub message: str,
+}
+
 /// Parsed CLI command.
 @derive(std.Eq, std.Show)
 pub enum CliAction {
@@ -61,16 +67,16 @@ priv fn write_stdout(text: str) needs { std.sys.Stdio } {
 }
 
 /// Parses CLI arguments (`args` excluding argv[0] or including it when called from `std.os.args()`).
-pub fn parse_cli_args(args: [str]) -> Result<CliAction, str> {
+pub fn parse_cli_args(args: [str]) -> CliAction fails { CliUsageError } {
     if args.is_empty() {
-        return .Ok(.Help)
+        return .Help
     }
     let first: str = args[0u64]
     if first == "-h" || first == "--help" || first == "help" {
-        return .Ok(.Help)
+        return .Help
     }
     if first == "-v" || first == "--version" || first == "version" {
-        return .Ok(.Version)
+        return .Version
     }
 
     if first == "serve" {
@@ -81,30 +87,30 @@ pub fn parse_cli_args(args: [str]) -> Result<CliAction, str> {
         while i < args.len() {
             let arg: str = args[i]
             if arg == "-h" || arg == "--help" {
-                return .Ok(.Help)
+                return .Help
             } else if arg == "--demo" {
                 demo = true
                 i += 1u64
             } else if arg == "-c" || arg == "--config" {
                 if i + 1u64 >= args.len() {
-                    return .Err("--config requires a file path")
+                    fail CliUsageError { message: "--config requires a file path" }
                 }
                 config_path = .Some(args[i + 1u64].clone())
                 i += 2u64
             } else if arg == "-b" || arg == "--bind" {
                 if i + 1u64 >= args.len() {
-                    return .Err("--bind requires a host:port address")
+                    fail CliUsageError { message: "--bind requires a host:port address" }
                 }
                 bind_override = .Some(args[i + 1u64].clone())
                 i += 2u64
             } else {
-                return .Err("unknown option '${arg}' for `serve`")
+                fail CliUsageError { message: "unknown option '${arg}' for `serve`" }
             }
         }
         if !demo && config_path is .None {
-            return .Err("`serve` requires either --config <path> or --demo")
+            fail CliUsageError { message: "`serve` requires either --config <path> or --demo" }
         }
-        return .Ok(.Serve { config_path, bind_override, demo })
+        return .Serve { config_path, bind_override, demo }
     }
 
     if first == "check" {
@@ -113,10 +119,10 @@ pub fn parse_cli_args(args: [str]) -> Result<CliAction, str> {
         while i < args.len() {
             let arg: str = args[i]
             if arg == "-h" || arg == "--help" {
-                return .Ok(.Help)
+                return .Help
             } else if arg == "-c" || arg == "--config" {
                 if i + 1u64 >= args.len() {
-                    return .Err("--config requires a file path")
+                    fail CliUsageError { message: "--config requires a file path" }
                 }
                 config_path = .Some(args[i + 1u64].clone())
                 i += 2u64
@@ -124,13 +130,13 @@ pub fn parse_cli_args(args: [str]) -> Result<CliAction, str> {
                 config_path = .Some(arg.clone())
                 i += 1u64
             } else {
-                return .Err("unknown option '${arg}' for `check`")
+                fail CliUsageError { message: "unknown option '${arg}' for `check`" }
             }
         }
         let .Some(path) = config_path else {
-            return .Err("`check` requires --config <path>")
+            fail CliUsageError { message: "`check` requires --config <path>" }
         }
-        return .Ok(.Check { config_path: path })
+        return .Check { config_path: path }
     }
 
     if first == "test" {
@@ -141,16 +147,16 @@ pub fn parse_cli_args(args: [str]) -> Result<CliAction, str> {
         while i < args.len() {
             let arg: str = args[i]
             if arg == "-h" || arg == "--help" {
-                return .Ok(.Help)
+                return .Help
             } else if arg == "-c" || arg == "--config" {
                 if i + 1u64 >= args.len() {
-                    return .Err("--config requires a file path")
+                    fail CliUsageError { message: "--config requires a file path" }
                 }
                 config_path = .Some(args[i + 1u64].clone())
                 i += 2u64
             } else if arg == "--target" || arg == "-t" {
                 if i + 1u64 >= args.len() {
-                    return .Err("--target requires an IP address or prefix")
+                    fail CliUsageError { message: "--target requires an IP address or prefix" }
                 }
                 target = args[i + 1u64].clone()
                 i += 2u64
@@ -158,19 +164,79 @@ pub fn parse_cli_args(args: [str]) -> Result<CliAction, str> {
                 device_id = .Some(arg.clone())
                 i += 1u64
             } else {
-                return .Err("unknown option '${arg}' for `test`")
+                fail CliUsageError { message: "unknown option '${arg}' for `test`" }
             }
         }
         let .Some(path) = config_path else {
-            return .Err("`test` requires --config <path>")
+            fail CliUsageError { message: "`test` requires --config <path>" }
         }
         let .Some(dev) = device_id else {
-            return .Err("`test` requires a <device-id> argument")
+            fail CliUsageError { message: "`test` requires a <device-id> argument" }
         }
-        return .Ok(.TestDevice { config_path: path, device_id: dev, target })
+        return .TestDevice { config_path: path, device_id: dev, target }
     }
 
-    .Err("unknown subcommand '${first}' (try --help)")
+    fail CliUsageError { message: "unknown subcommand '${first}' (try --help)" }
+}
+
+priv fn find_missing_device_files(config: lg.core.Config) -> Vec<str> needs { std.sys.Fs } {
+    let missing: Vec<str> = []
+    for i in 0..config.devices.len() {
+        let d: lg.core.DeviceConfig = config.devices[i]
+        if d.known_hosts_file is .Some(kh) && !kh.is_empty() {
+            let exists: bool = match try std.sys.Fs.exists(kh) {
+                .Ok(ok) => ok,
+                .Err(_) => false,
+            }
+            if !exists {
+                missing.push("device '${d.id}' known_hosts_file not found: '${kh}'")
+            }
+        }
+        if d.credential.identity_file is .Some(id_f) && !id_f.is_empty() {
+            let exists: bool = match try std.sys.Fs.exists(id_f) {
+                .Ok(ok) => ok,
+                .Err(_) => false,
+            }
+            if !exists {
+                missing.push("device '${d.id}' identity_file not found: '${id_f}'")
+            }
+        }
+        if d.proxy is .Some(px) {
+            if px.identity_file is .Some(pid_f) && !pid_f.is_empty() {
+                let exists: bool = match try std.sys.Fs.exists(pid_f) {
+                    .Ok(ok) => ok,
+                    .Err(_) => false,
+                }
+                if !exists {
+                    missing.push("device '${d.id}' proxy.identity_file not found: '${pid_f}'")
+                }
+            }
+        }
+    }
+    missing
+}
+
+/// Reloads and validates `config_path` into `rt` (`SIGHUP` live configuration reload).
+/// Preserves active in-memory BMP/BGP RIB and RPKI-RTR state; rejects invalid configs atomically.
+pub fn reload_runtime_config_file(
+    rt: lg.web.Runtime,
+    config_path: str,
+) -> u64 needs { std.sys.Fs, std.sys.Env } fails { lg.core.Error } {
+    let next_cfg: lg.core.Config = match try lg.core.load_config_file(config_path) {
+        .Ok(c) => c,
+        .Err(e) => {
+            rt.metrics.inc_reload(false)
+            fail e
+        },
+    }
+    let missing: Vec<str> = find_missing_device_files(next_cfg)
+    if !missing.is_empty() {
+        rt.metrics.inc_reload(false)
+        fail .Config { detail: missing[0].clone() }
+    }
+    let count: u64 = next_cfg.devices.len()
+    rt.reload_config(next_cfg)
+    count
 }
 
 priv fn run_check(config_path: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
@@ -182,44 +248,11 @@ priv fn run_check(config_path: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
         },
     }
 
-    // Verify optional SSH known_hosts / identity file paths exist on disk.
-    let missing_files: u64 = 0u64
-    for i in 0..config.devices.len() {
-        let d: lg.core.DeviceConfig = config.devices[i]
-        if d.known_hosts_file is .Some(kh) && !kh.is_empty() {
-            let exists: bool = match try std.sys.Fs.exists(kh) {
-                .Ok(ok) => ok,
-                .Err(_) => false,
-            }
-            if !exists {
-                std.sys.Stdio.eprintln("blood-lg: device '${d.id}' known_hosts_file not found: '${kh}'")
-                missing_files += 1u64
-            }
+    let missing_files: Vec<str> = find_missing_device_files(config)
+    if !missing_files.is_empty() {
+        for i in 0..missing_files.len() {
+            std.sys.Stdio.eprintln("blood-lg: ${missing_files[i]}")
         }
-        if d.credential.identity_file is .Some(id_f) && !id_f.is_empty() {
-            let exists: bool = match try std.sys.Fs.exists(id_f) {
-                .Ok(ok) => ok,
-                .Err(_) => false,
-            }
-            if !exists {
-                std.sys.Stdio.eprintln("blood-lg: device '${d.id}' identity_file not found: '${id_f}'")
-                missing_files += 1u64
-            }
-        }
-        if d.proxy is .Some(px) {
-            if px.identity_file is .Some(pid_f) && !pid_f.is_empty() {
-                let exists: bool = match try std.sys.Fs.exists(pid_f) {
-                    .Ok(ok) => ok,
-                    .Err(_) => false,
-                }
-                if !exists {
-                    std.sys.Stdio.eprintln("blood-lg: device '${d.id}' proxy.identity_file not found: '${pid_f}'")
-                    missing_files += 1u64
-                }
-            }
-        }
-    }
-    if missing_files > 0u64 {
         return EXIT_ERR
     }
 
@@ -230,6 +263,12 @@ priv fn run_check(config_path: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
         }
     }
     let bmp_note: str = if config.bmp.enabled { "on (${config.bmp.bind})" } else { "off" }
+    let bgp_note: str = if config.bgp.enabled {
+        let listen_part: str = if config.bgp.listen.is_empty() { "outbound-only" } else { config.bgp.listen }
+        "on (${listen_part}, ${config.bgp.peers.len()} peer(s))"
+    } else {
+        "off"
+    }
     let rpki_note: str = if config.rpki.enabled { "on (${config.rpki.rtr_server})" } else { "off" }
     write_stdout("ok: '${config_path}' valid\n")
     write_stdout("  site:       ${config.site.title} (AS${config.site.primary_asn})\n")
@@ -237,6 +276,7 @@ priv fn run_check(config_path: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
     write_stdout("  devices:    ${config.devices.len()} total (${vrf_count} VRF-scoped)\n")
     write_stdout("  directives: ${config.custom_directives.len()} custom\n")
     write_stdout("  bmp:        ${bmp_note}\n")
+    write_stdout("  bgp:        ${bgp_note}\n")
     write_stdout("  rpki-rtr:   ${rpki_note}\n")
     EXIT_OK
 }
@@ -268,8 +308,8 @@ priv fn run_device_test(
     write_stdout("Testing device '${device.name}' (id=${device.id}, vrf=${vrf_label}, target=${target})...\n")
 
     let checks: Vec<str> = match device.platform {
-        .AristaEos => ["bgp_route", "ping", "traceroute"],
         .BmpOnly => ["bgp_route"],
+        .AristaEos | .JuniperJunos | .Frr | .Bird | .CiscoIosXr | .CiscoNxos => ["bgp_route", "ping", "traceroute"],
     }
     let failures: u64 = 0u64
     for i in 0..checks.len() {
@@ -296,11 +336,13 @@ priv fn run_rpki_sync_loop(
     rt: lg.web.Runtime,
     stop: std.sync.Atomic<bool>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
-    let server: str = rt.config.rpki.rtr_server
-    let refresh_secs: u64 = if rt.config.rpki.refresh_secs < 30u64 { 30u64 } else { rt.config.rpki.refresh_secs }
     while !stop.load(.Acquire) {
-        if (try rt.engine.rpki.sync_once(server, 10_000u32)) is .Err(e) {
-            std.sys.Stdio.eprintln("blood-lg: RPKI-RTR sync warning (${server}): ${e.internal_detail()}")
+        let cur_cfg: lg.core.Config = rt.current_config()
+        let refresh_secs: u64 = if cur_cfg.rpki.refresh_secs < 30u64 { 30u64 } else { cur_cfg.rpki.refresh_secs }
+        if cur_cfg.rpki.enabled && !cur_cfg.rpki.rtr_server.is_empty() {
+            if (try rt.engine.rpki.sync_once(cur_cfg.rpki.rtr_server, 10_000u32)) is .Err(e) {
+                std.sys.Stdio.eprintln("blood-lg: RPKI-RTR sync warning (${cur_cfg.rpki.rtr_server}): ${e.internal_detail()}")
+            }
         }
         // Sleep in 500ms ticks so shutdown stops promptly.
         let ticks: u64 = refresh_secs * 2u64
@@ -331,12 +373,14 @@ priv fn run_serve_scoped(
     rt: lg.web.Runtime,
     stop: std.sync.Atomic<bool>,
     demo_mode: bool,
+    config_path_opt: Option<str>,
+    reload_flush_ch: Option<view std.sync.Channel<()>>,
 ) -> u8 needs {
-    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random,
     std.sys.Dns, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.os.Libc,
-    lg.exec.DeviceCli, net.dns.Dns
+    lg.exec.DeviceCli, net.dns.Dns, net.whois.Transport, http.Client
 } {
-    let sigs: std.sys.SignalWatcher = match try std.sys.Signals.open([.Int, .Term]) {
+    let sigs: std.sys.SignalWatcher = match try std.sys.Signals.open([.Int, .Term, .Hup]) {
         .Ok(w) => move w,
         .Err(e) => {
             http.BoundServer.close(move bound)
@@ -363,12 +407,13 @@ priv fn run_serve_scoped(
         },
     }
 
+    let boot_cfg: lg.core.Config = rt.current_config()
     let http_err: Option<lg.core.Error> = .None
     scope {
         let web_task: std.tasks.Task<Option<lg.core.Error>, std.tasks.NoError> = fork {
             match ch.try_recv() {
                 .Ok(b) => {
-                    match try lg.web.run_bound_server(move b, rt, stop) {
+                    match try lg.web.run_bound_server(move b, handle, rt, stop) {
                         .Ok(_) => Option<lg.core.Error>.None,
                         .Err(e) => {
                             stop.store(true, .Release)
@@ -381,19 +426,26 @@ priv fn run_serve_scoped(
         }
 
         let bmp_task: std.tasks.Task<(), std.tasks.NoError> = fork {
-            if !demo_mode && rt.config.bmp.enabled {
-                if (try std.sys.SocketAddr.parse_bytes(rt.config.bmp.bind)) is .Ok(sa) {
-                    std.sys.Stdio.eprintln("blood-lg: BMP v3 collector listening on ${rt.config.bmp.bind}")
-                    if (try lg.exec.run_bmp_collector(sa, rt.config.site.primary_asn, rt.engine.bmp, stop)) is .Err(e) {
+            if !demo_mode && boot_cfg.bmp.enabled {
+                if (try std.sys.SocketAddr.parse_bytes(boot_cfg.bmp.bind)) is .Ok(sa) {
+                    std.sys.Stdio.eprintln("blood-lg: BMP v3 collector listening on ${boot_cfg.bmp.bind}")
+                    if (try lg.exec.run_bmp_collector(sa, boot_cfg.site.primary_asn, rt.engine.bmp, stop)) is .Err(e) {
                         std.sys.Stdio.eprintln("blood-lg: BMP collector stopped: ${e.internal_detail()}")
                     }
                 }
             }
         }
 
+        let bgp_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            if !demo_mode && boot_cfg.bgp.enabled && (!boot_cfg.bgp.peers.is_empty() || !boot_cfg.bgp.listen.is_empty()) {
+                std.sys.Stdio.eprintln("blood-lg: BGP-4 speaker collector starting (${boot_cfg.bgp.peers.len()} peer(s), listen='${boot_cfg.bgp.listen}')")
+                lg.exec.run_bgp_speaker(boot_cfg.bgp, boot_cfg.site.primary_asn, rt.engine.bmp, stop)
+            }
+        }
+
         let rpki_task: std.tasks.Task<(), std.tasks.NoError> = fork {
-            if !demo_mode && rt.config.rpki.enabled {
-                std.sys.Stdio.eprintln("blood-lg: RPKI-RTR sync loop started (${rt.config.rpki.rtr_server})")
+            if !demo_mode && boot_cfg.rpki.enabled {
+                std.sys.Stdio.eprintln("blood-lg: RPKI-RTR sync loop started (${boot_cfg.rpki.rtr_server})")
                 run_rpki_sync_loop(rt, stop)
             }
         }
@@ -402,7 +454,7 @@ priv fn run_serve_scoped(
             run_store_prune_loop(rt, stop)
         }
 
-        // Wait on SIGINT/SIGTERM or web server exit.
+        // Wait on SIGINT/SIGTERM (graceful drain) or SIGHUP (hot-reload config + flush idle SSH pool).
         while !stop.load(.Acquire) {
             match try std.sys.Signals.wait(sigs, .Some(250_000_000u64)) {
                 .Ok(.Some(.Int)) | .Ok(.Some(.Term)) => {
@@ -411,14 +463,35 @@ priv fn run_serve_scoped(
                     handle.shutdown()
                     break
                 },
+                .Ok(.Some(.Hup)) => {
+                    if config_path_opt is .Some(cfg_path) {
+                        match try reload_runtime_config_file(rt, cfg_path) {
+                            .Ok(dev_count) => {
+                                if reload_flush_ch is .Some(fch) {
+                                    let _ = fch.try_send(())
+                                }
+                                std.sys.Stdio.eprintln("blood-lg: SIGHUP reloaded '${cfg_path}' (${dev_count} device(s))")
+                            },
+                            .Err(e) => {
+                                std.sys.Stdio.eprintln("blood-lg: SIGHUP reload rejected (keeping active config): ${e.internal_detail()}")
+                            },
+                        }
+                    } else {
+                        std.sys.Stdio.eprintln("blood-lg: SIGHUP ignored in --demo mode")
+                    }
+                },
                 _ => (),
             }
         }
 
         stop.store(true, .Release)
         handle.shutdown()
+        if reload_flush_ch is .Some(fch) {
+            fch.close()
+        }
         http_err = std.tasks.Task.join_ok<Option<lg.core.Error>>(move web_task)
         let _ = std.tasks.Task.join_ok<()>(move bmp_task)
+        let _ = std.tasks.Task.join_ok<()>(move bgp_task)
         let _ = std.tasks.Task.join_ok<()>(move rpki_task)
         let _ = std.tasks.Task.join_ok<()>(move prune_task)
     }
@@ -434,9 +507,9 @@ priv fn run_serve(
     config: lg.core.Config,
     demo_mode: bool,
 ) -> u8 needs {
-    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random,
     std.sys.Dns, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.os.Libc,
-    lg.exec.DeviceCli, net.dns.Dns
+    lg.exec.DeviceCli, net.dns.Dns, net.whois.Transport, http.Client
 } {
     let store: lg.store.Store = match try lg.store.Store.open(config.server.db_path) {
         .Ok(s) => s,
@@ -451,32 +524,67 @@ priv fn run_serve(
         engine.bmp.seed_demo(now_unix)
         engine.rpki.seed_demo(now_unix)
     }
-    let rt: lg.web.Runtime = lg.web.Runtime {
-        config: config.clone(),
-        engine,
-        store,
-        enricher: lg.enrich.Enricher.new(config.enrichment),
-        limiter: lg.web.RateLimiter.new(config.rate_limit),
-        metrics: lg.web.Metrics.new(),
-        demo_mode,
-    }
+    let rt: lg.web.Runtime = lg.web.Runtime.new(config, move engine, move store, demo_mode)
     defer lg.web.Runtime.close(move rt)
+    run_serve_runtime(rt, demo_mode, .None, .None)
+}
 
-    let (bound, handle, actual_port): (http.BoundServer, http.ServerHandle, u16) = lg.web.bind_server(config.server.bind) catch {
+priv fn run_serve_runtime(
+    rt: lg.web.Runtime,
+    demo_mode: bool,
+    config_path_opt: Option<str>,
+    reload_flush_ch: Option<view std.sync.Channel<()>>,
+) -> u8 needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random,
+    std.sys.Dns, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.os.Libc,
+    lg.exec.DeviceCli, net.dns.Dns, net.whois.Transport, http.Client
+} {
+    let boot_cfg: lg.core.Config = rt.current_config()
+    let (bound, handle, actual_port): (http.BoundServer, http.ServerHandle, u16) = lg.web.bind_server(boot_cfg.server.bind) catch {
         e => {
-            std.sys.Stdio.eprintln("blood-lg: failed to bind '${config.server.bind}': ${e.internal_detail()}")
+            std.sys.Stdio.eprintln("blood-lg: failed to bind '${boot_cfg.server.bind}': ${e.internal_detail()}")
             return EXIT_ERR
         },
     }
     defer handle.release()
 
     let mode_label: str = if demo_mode { "DEMO" } else { "LIVE" }
-    if !lg.web.is_loopback_bind(config.server.bind) && !config.server.trusted_proxies.is_empty() {
-        std.sys.Stdio.eprintln("blood-lg: warning: non-loopback bind '${config.server.bind}'; forwarding headers are ignored unless bound to loopback behind a reverse proxy")
+    if !lg.web.is_loopback_bind(boot_cfg.server.bind)
+        && !boot_cfg.server.trust_forwarded_headers
+        && !boot_cfg.server.trusted_proxies.is_empty()
+    {
+        std.sys.Stdio.eprintln("blood-lg: warning: non-loopback bind '${boot_cfg.server.bind}'; forwarding headers are ignored unless bound to loopback or server.trust_forwarded_headers = true")
     }
-    std.sys.Stdio.eprintln("blood-lg ${lg.core.VERSION} [${mode_label}]: listening on http://${config.server.bind} (port=${actual_port}, ${config.devices.len()} device(s), workers=${config.server.workers})")
+    std.sys.Stdio.eprintln("blood-lg ${lg.core.VERSION} [${mode_label}]: listening on http://${boot_cfg.server.bind} (port=${actual_port}, ${boot_cfg.devices.len()} device(s), workers=${boot_cfg.server.workers})")
     let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
-    run_serve_scoped(move bound, handle, rt, stop, demo_mode)
+    run_serve_scoped(move bound, handle, rt, stop, demo_mode, config_path_opt, reload_flush_ch)
+}
+
+priv fn run_pooled_live_serve(
+    rt: lg.web.Runtime,
+    ssh_pool: lg.exec.SshSessionPool,
+    config_path: str,
+) -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Signals, std.sys.Stdio,
+    std.tasks.Tasks, pty.PtySys, std.os.Libc, net.dns.Dns, net.whois.Transport, http.Client, tls.Tls
+} {
+    let flush_ch: std.sync.Channel<()> = std.sync.Channel.new<()>(4u64)
+    defer std.sync.Channel.release<()>(move flush_ch)
+    let exit_code: u8 = EXIT_OK
+    provide { lg.exec.DeviceCli.Pooled(ssh_pool, rt.engine.ssh_pool_metrics) } {
+        scope {
+            let flush_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                while (try flush_ch.recv()).is_ok() {
+                    ssh_pool.flush(rt.engine.ssh_pool_metrics)
+                }
+            }
+            exit_code = run_serve_runtime(rt, false, .Some(config_path.clone()), .Some(flush_ch))
+            flush_ch.close()
+            std.tasks.Task.join_ok<()>(move flush_task)
+        }
+    }
+    exit_code
 }
 
 /// Testable CLI runner returning the process exit code.
@@ -484,13 +592,13 @@ pub fn run_cli(
     args: [str],
 ) -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
-    std.sys.Random, std.sys.Dns, std.sys.Signals, std.sys.Stdio,
-    std.tasks.Tasks, pty.PtySys, std.os.Libc, net.dns.Dns
+    std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Signals, std.sys.Stdio,
+    std.tasks.Tasks, pty.PtySys, std.os.Libc, net.dns.Dns, net.whois.Transport, http.Client, tls.Tls
 } {
-    let action: CliAction = match parse_cli_args(args) {
+    let action: CliAction = match try parse_cli_args(args) {
         .Ok(a) => a,
-        .Err(msg) => {
-            std.sys.Stdio.eprintln("blood-lg: ${msg}")
+        .Err(err) => {
+            std.sys.Stdio.eprintln("blood-lg: ${err.message}")
             return EXIT_USAGE
         },
     }
@@ -535,9 +643,19 @@ pub fn run_cli(
                         return EXIT_ERR
                     }
                 }
-                provide { lg.exec.DeviceCli.Live } {
-                    run_serve(config, false)
+                let store: lg.store.Store = match try lg.store.Store.open(config.server.db_path) {
+                    .Ok(s) => s,
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("blood-lg: failed to open SQLite store '${config.server.db_path}': ${e.internal_detail()}")
+                        return EXIT_ERR
+                    },
                 }
+                let engine: lg.exec.Engine = lg.exec.Engine.new(config)
+                let rt: lg.web.Runtime = lg.web.Runtime.new(config, move engine, move store, false)
+                defer lg.web.Runtime.close(move rt)
+                let ssh_pool: lg.exec.SshSessionPool = lg.exec.SshSessionPool.new()
+                defer lg.exec.SshSessionPool.close(move ssh_pool, rt.engine.ssh_pool_metrics)
+                run_pooled_live_serve(rt, ssh_pool, path)
             }
         },
     }
@@ -551,6 +669,11 @@ pub fn main() -> u8 {
         std.tasks.PoolTasks,
         pty.PtySys,
         net.dns.Dns.Live,
+        net.whois.Transport.Live,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+        http.DnsLookup,
+        http.Client.Live,
     } {
         let all_args: Vec<str> = std.os.args()
         run_cli(all_args.view_of())

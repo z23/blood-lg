@@ -109,6 +109,12 @@ pub const UI_INDEX_HTML: str = "<!DOCTYPE html>
         </button>
       </div>
 
+      <div id=\"bgp-route-opts\" class=\"presets-row hidden\">
+        <label class=\"chip-btn\" style=\"display:inline-flex;align-items:center;gap:0.42rem;cursor:pointer;\">
+          <input type=\"checkbox\" id=\"longer-prefixes-chk\">
+          <span>More-specifics (longer-prefixes)</span>
+        </label>
+      </div>
       <div id=\"dns-results\" class=\"dns-results hidden\"></div>
       <div id=\"demo-presets\" class=\"presets-row hidden\"></div>
       <div id=\"form-error\" class=\"form-error hidden\" role=\"alert\"></div>

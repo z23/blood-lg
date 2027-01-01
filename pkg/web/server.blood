@@ -74,18 +74,20 @@ pub fn bind_server(
     }
 }
 
-/// Runs the looking glass HTTP server with a bounded `http.WorkerPool` for concurrent query
-/// execution until `stop` is triggered.
+/// Runs the looking glass HTTP server with a bounded `http.WorkerPool` and SSE streaming workers
+/// for concurrent query execution until `stop` is triggered.
 pub fn run_bound_server(
     move bound: http.BoundServer,
+    handle: http.ServerHandle,
     rt: Runtime,
     stop: std.sync.Atomic<bool>,
 ) needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random,
-    std.sys.Dns, std.tasks.Tasks, lg.exec.DeviceCli, net.dns.Dns
+    std.sys.Dns, std.tasks.Tasks, lg.exec.DeviceCli, net.dns.Dns, net.whois.Transport, http.Client
 } fails { lg.core.Error } {
+    let init_cfg: lg.core.Config = rt.current_config()
     let max_w: u64 = http.WorkerPool.max_workers()
-    let desired_w: u64 = rt.config.server.workers
+    let desired_w: u64 = init_cfg.server.workers
     let workers: u64 = if desired_w > max_w { max_w } else if desired_w == 0u64 { 1u64 } else { desired_w }
     let wcfg: http.WorkerConfig = http.WorkerConfig {
         offload: http.OffloadOptions { max_in_flight: workers * 8u64 },
@@ -115,6 +117,7 @@ pub fn run_bound_server(
     }
 
     let srv_err: Option<lg.core.Error> = .None
+    rt.streams.live_workers.store(true, .Release)
     provide {
         http.SseHub.None,
         http.PipeLane.None,
@@ -126,6 +129,22 @@ pub fn run_bound_server(
         scope {
             let pool_task: std.tasks.Task<(), std.tasks.NoError> = fork {
                 pool.run()
+            }
+            let stream_task_1: std.tasks.Task<(), std.tasks.NoError> = fork {
+                while !stop.load(.Acquire) {
+                    match try rt.streams.jobs.recv() {
+                        .Ok(job) => execute_stream_job_async(rt, job, handle),
+                        .Err(_) => break,
+                    }
+                }
+            }
+            let stream_task_2: std.tasks.Task<(), std.tasks.NoError> = fork {
+                while !stop.load(.Acquire) {
+                    match try rt.streams.jobs.recv() {
+                        .Ok(job) => execute_stream_job_async(rt, job, handle),
+                        .Err(_) => break,
+                    }
+                }
             }
             let http_task: std.tasks.Task<Option<lg.core.Error>, std.tasks.NoError> = fork {
                 match ch.try_recv() {
@@ -140,19 +159,25 @@ pub fn run_bound_server(
                             },
                         }
                         pool.close()
+                        rt.streams.jobs.close()
                         out_err
                     },
                     .Err(_) => {
                         pool.close()
+                        rt.streams.jobs.close()
                         Option<lg.core.Error>.Some(.Io { detail: "missing bound server" })
                     },
                 }
             }
             srv_err = std.tasks.Task.join_ok<Option<lg.core.Error>>(move http_task)
             pool.close()
+            rt.streams.jobs.close()
             std.tasks.Task.join_ok<()>(move pool_task)
+            std.tasks.Task.join_ok<()>(move stream_task_1)
+            std.tasks.Task.join_ok<()>(move stream_task_2)
         }
     }
+    rt.streams.live_workers.store(false, .Release)
     if srv_err is .Some(e) {
         fail e
     }

@@ -1,11 +1,12 @@
-/// Built-in Arista EOS (+VRF) and BMP RIB directive catalog and safe command renderer
-/// (`namespace lg.core`). Zero FFI, zero `std.Unsafe`.
+/// Multi-vendor router (+VRF) and BMP RIB directive catalog and safe command renderer
+/// (`namespace lg.core`). Supports Arista EOS (SSH & eAPI), Juniper Junos, FRRouting, BIRD 2,
+/// Cisco IOS-XR, Cisco NX-OS, and BMP-only RIB vantage points. Zero FFI, zero `std.Unsafe`.
 namespace lg.core
 
 /// Built-in directive IDs supported by `platform`.
 pub fn builtin_directives_for_platform(platform: PlatformKind) -> Vec<DirectiveDescriptor> {
     match platform {
-        .AristaEos => [
+        .AristaEos | .JuniperJunos | .Frr | .Bird | .CiscoIosXr | .CiscoNxos => [
             DirectiveDescriptor {
                 id: "bgp_route",
                 name: "BGP Route",
@@ -23,6 +24,12 @@ pub fn builtin_directives_for_platform(platform: PlatformKind) -> Vec<DirectiveD
                 name: "BGP AS Path",
                 kind: .BgpAsPath,
                 description: "AS Path Regular Expression (e.g. _65001$)",
+            },
+            DirectiveDescriptor {
+                id: "bgp_peers",
+                name: "BGP Peers",
+                kind: .BgpPeers,
+                description: "Filter ('all', 'ipv4', 'ipv6', 'established', ASN, or Peer IP)",
             },
             DirectiveDescriptor {
                 id: "ping",
@@ -56,11 +63,17 @@ pub fn builtin_directives_for_platform(platform: PlatformKind) -> Vec<DirectiveD
                 kind: .BgpAsPath,
                 description: "AS Path Regular Expression (BMP/BGP RIB)",
             },
+            DirectiveDescriptor {
+                id: "bgp_peers",
+                name: "BGP Peers",
+                kind: .BgpPeers,
+                description: "Filter ('all', 'ipv4', 'ipv6', 'established', ASN, or Peer IP)",
+            },
         ],
     }
 }
 
-/// Built-in directive descriptor for a device, respecting platform capabilities (`AristaEos` vs `BmpOnly`).
+/// Built-in and operator-configured directive descriptors for `device`.
 pub fn device_directives(config: Config, device: DeviceConfig) -> Vec<DirectiveDescriptor> {
     let builtins: Vec<DirectiveDescriptor> = builtin_directives_for_platform(device.platform)
 
@@ -140,7 +153,7 @@ pub fn find_device(config: Config, location: str) -> Option<DeviceConfig> {
     .None
 }
 
-/// Validated, canonicalized command plan ready for Arista EOS CLI execution.
+/// Validated, canonicalized command plan ready for multi-vendor CLI or eAPI execution.
 @derive(std.Eq, std.Show)
 pub struct CommandPlan {
     pub kind: QueryKind,
@@ -149,6 +162,7 @@ pub struct CommandPlan {
     pub canonical_target: str,
     pub commands: Vec<str>,
     pub expect_json: bool = false,
+    pub structured: bool = false,
     pub tolerate_partial_af: bool = false,
     pub retain: bool = true,
 }
@@ -217,18 +231,499 @@ priv fn replace_token(haystack: str, needle: str, replacement: str) -> str {
     out
 }
 
-/// Validates a query request against `device` and constructs the exact Arista EOS (+VRF) CLI
+priv fn platform_uses_json(p: PlatformKind, structured_output: bool) -> bool {
+    if !structured_output { return false }
+    match p {
+        .AristaEos | .JuniperJunos | .Frr | .CiscoNxos => true,
+        .Bird | .CiscoIosXr | .BmpOnly => false,
+    }
+}
+
+priv fn junos_table_name(vrf: Option<str>, is_v6: bool) -> str {
+    match vrf {
+        .Some(v) => if is_v6 { "${v}.inet6.0" } else { "${v}.inet.0" },
+        .None => if is_v6 { "inet6.0" } else { "inet.0" },
+    }
+}
+
+/// Converts a Cisco/Arista `_`-delimited AS-path regex into a Junos `aspath-regex` pattern.
+priv fn junos_aspath_regex(canon: str) -> str {
+    let b: [u8] = canon
+    let out: str = ""
+    let in_class: bool = false
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if !in_class && c == 0x5bu8 {
+            in_class = true
+            out.push_byte(c & 0x7fu8)
+        } else if in_class && c == 0x5du8 {
+            in_class = false
+            out.push_byte(c & 0x7fu8)
+        } else if !in_class && c == 0x5fu8 {
+            if i == 0u64 {
+                out.push(".* ")
+            } else if i == 1u64 && b[0] == 0x5eu8 {
+                ()
+            } else if i + 1u64 == b.len() {
+                out.push(" .*")
+            } else if i + 2u64 == b.len() && b[i + 1u64] == 0x24u8 {
+                ()
+            } else {
+                out.push(" ")
+            }
+        } else {
+            out.push_byte(c & 0x7fu8)
+        }
+    }
+    out
+}
+
+priv fn split_colon_parts(s: str) -> Vec<str> {
+    let b: [u8] = s
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0..b.len() {
+        if b[i] == 0x3au8 {
+            out.push(s[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    out.push(s[start..b.len()].clone())
+    out
+}
+
+priv fn bird_community_where(comm: BgpCommunityKind) -> str {
+    match comm {
+        .Standard { pair, match_all, .. } => {
+            if match_all {
+                return "source = RTS_BGP"
+            }
+            let parts: Vec<str> = split_colon_parts(pair)
+            if parts.len() == 2u64 {
+                "(${parts[0]}, ${parts[1]}) ~ bgp_community"
+            } else {
+                "source = RTS_BGP"
+            }
+        },
+        .Large { canonical } => {
+            let parts: Vec<str> = split_colon_parts(canonical)
+            if parts.len() == 3u64 {
+                "(${parts[0]}, ${parts[1]}, ${parts[2]}) ~ bgp_large_community"
+            } else {
+                "source = RTS_BGP"
+            }
+        },
+        .Extended { is_rt, admin_val } => {
+            let parts: Vec<str> = split_colon_parts(admin_val)
+            let kind_kw: str = if is_rt { "rt" } else { "ro" }
+            if parts.len() == 2u64 {
+                "(${kind_kw}, ${parts[0]}, ${parts[1]}) ~ bgp_ext_community"
+            } else {
+                "source = RTS_BGP"
+            }
+        },
+    }
+}
+
+priv fn is_decimal_u32_token(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() || b.len() > 10u64 { return false }
+    let acc: u64 = 0u64
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c < 0x30u8 || c > 0x39u8 { return false }
+        acc = acc * 10u64 + (c - 0x30u8).to_u64()
+        if acc > 4_294_967_295u64 { return false }
+    }
+    true
+}
+
+/// Translates an AS-path expression into a BIRD 2 `where` filter (`bgp_path ~ [= ... =]` when the
+/// expression is a pure ASN sequence/anchor, or `bgp_path.first` / `bgp_path.last` narrowing
+/// paired with `parse_bird_bgp` post-filtering for general regexes).
+priv fn bird_aspath_where(canon: str) -> str {
+    let s: str = canon.trim()
+    let anchored_start: bool = s.starts_with("^")
+    let anchored_end: bool = s.ends_with("$")
+    let b: [u8] = s
+    let lo: u64 = if anchored_start { 1u64 } else { 0u64 }
+    let hi: u64 = if anchored_end && b.len() > lo { b.len() - 1u64 } else { b.len() }
+    let inner: str = s[lo..hi].clone()
+    let ib: [u8] = inner
+
+    let tokens: Vec<str> = []
+    let pure_seq: bool = true
+    let i: u64 = 0u64
+    while i < ib.len() {
+        while i < ib.len() && (ib[i] == 0x5fu8 || ib[i] == 0x20u8) {
+            i += 1u64
+        }
+        if i >= ib.len() { break }
+        let start: u64 = i
+        while i < ib.len() && ib[i] != 0x5fu8 && ib[i] != 0x20u8 {
+            i += 1u64
+        }
+        let tok: str = inner[start..i].clone()
+        if is_decimal_u32_token(tok) {
+            tokens.push(tok)
+        } else {
+            pure_seq = false
+            break
+        }
+    }
+
+    if pure_seq && !tokens.is_empty() {
+        let mask: str = if anchored_start { "" } else { "* " }
+        mask.push(join_strings(tokens, " "))
+        if !anchored_end { mask.push(" *") }
+        return "bgp_path ~ [= ${mask} =]"
+    }
+
+    // Extract leading `^<ASN>_` or trailing `<ASN>$` anchor when present for fast BIRD pre-filtering.
+    if anchored_start && ib.len() > 0u64 {
+        let k: u64 = 0u64
+        while k < ib.len() && ib[k] >= 0x30u8 && ib[k] <= 0x39u8 { k += 1u64 }
+        if k > 0u64 && k < ib.len() && (ib[k] == 0x5fu8 || ib[k] == 0x20u8) {
+            let lead: str = inner[0u64..k].clone()
+            if is_decimal_u32_token(lead) {
+                return "bgp_path.first = ${lead}"
+            }
+        }
+    }
+    if anchored_end && ib.len() > 0u64 {
+        let k: u64 = ib.len()
+        while k > 0u64 && ib[k - 1u64] >= 0x30u8 && ib[k - 1u64] <= 0x39u8 { k -= 1u64 }
+        if k < ib.len() && (k == 0u64 || ib[k - 1u64] == 0x5fu8 || ib[k - 1u64] == 0x20u8 || ib[k - 1u64] == 0x5du8 || ib[k - 1u64] == 0x2bu8 || ib[k - 1u64] == 0x2au8) {
+            let tail: str = inner[k..ib.len()].clone()
+            if is_decimal_u32_token(tail) {
+                return "bgp_path.last = ${tail}"
+            }
+        }
+    }
+    "source = RTS_BGP"
+}
+
+@derive(std.Eq, std.Show, Copy)
+priv enum PrefixMatchMode {
+    ExactOrLpm,
+    LongerPrefixes,
+}
+
+priv fn build_bgp_route_cmds(
+    device: DeviceConfig,
+    validated: ValidatedIpTarget,
+    mode: PrefixMatchMode,
+) -> Vec<str> {
+    let canon: str = validated.canonical()
+    let is_v6: bool = validated.is_v6()
+    let af: str = if is_v6 { "ipv6" } else { "ipv4" }
+    let longer: bool = mode == .LongerPrefixes && !validated.is_host()
+    let longer_kw: str = if longer { " longer-prefixes" } else { "" }
+    match device.platform {
+        .AristaEos | .BmpOnly => {
+            let vrf_suffix: str = match device.vrf { .Some(v) => " vrf ${v}", .None => "" }
+            let json_suffix: str = if device.structured_output { " | json" } else { "" }
+            let cmd: str = if is_v6 {
+                "show ipv6 bgp ${canon}${longer_kw}${vrf_suffix}${json_suffix}"
+            } else {
+                "show ip bgp ${canon}${longer_kw}${vrf_suffix}${json_suffix}"
+            }
+            [cmd]
+        },
+        .JuniperJunos => {
+            let tbl: str = junos_table_name(device.vrf, is_v6)
+            let junos_longer: str = if longer { " orlonger" } else { "" }
+            let json_suffix: str = if device.structured_output { " | display json" } else { "" }
+            ["show route protocol bgp table ${tbl} ${canon}${junos_longer} extensive${json_suffix}"]
+        },
+        .Frr => {
+            let vrf_clause: str = match device.vrf { .Some(v) => " vrf ${v}", .None => "" }
+            let json_suffix: str = if device.structured_output { " json" } else { "" }
+            ["show bgp${vrf_clause} ${af} unicast ${canon}${longer_kw}${json_suffix}"]
+        },
+        .Bird => {
+            let tbl_clause: str = match device.vrf { .Some(v) => " table ${v}", .None => "" }
+            if longer {
+                ["birdc -r 'show route${tbl_clause} where net ~ [ ${canon}+ ] all'"]
+            } else {
+                ["birdc -r 'show route${tbl_clause} for ${canon} all'"]
+            }
+        },
+        .CiscoIosXr => {
+            let vrf_clause: str = match device.vrf { .Some(v) => " vrf ${v}", .None => "" }
+            ["show bgp${vrf_clause} ${af} unicast ${canon}${longer_kw}"]
+        },
+        .CiscoNxos => {
+            let vrf_suffix: str = match device.vrf { .Some(v) => " vrf ${v}", .None => "" }
+            let json_suffix: str = if device.structured_output { " | json" } else { "" }
+            ["show bgp ${af} unicast ${canon}${longer_kw}${vrf_suffix}${json_suffix}"]
+        },
+    }
+}
+
+priv fn build_bgp_peers_cmds(device: DeviceConfig) -> Vec<str> {
+    match device.platform {
+        .AristaEos | .BmpOnly => {
+            let vrf_suffix: str = match device.vrf { .Some(v) => " vrf ${v}", .None => "" }
+            let json_suffix: str = if device.structured_output { " | json" } else { "" }
+            [
+                "show ip bgp summary${vrf_suffix}${json_suffix}",
+                "show ipv6 bgp summary${vrf_suffix}${json_suffix}",
+            ]
+        },
+        .JuniperJunos => {
+            let ri_clause: str = match device.vrf { .Some(v) => " instance ${v}", .None => "" }
+            let json_suffix: str = if device.structured_output { " | display json" } else { "" }
+            ["show bgp summary${ri_clause}${json_suffix}"]
+        },
+        .Frr => {
+            let vrf_clause: str = match device.vrf { .Some(v) => " vrf ${v}", .None => "" }
+            let json_suffix: str = if device.structured_output { " json" } else { "" }
+            ["show bgp${vrf_clause} summary${json_suffix}"]
+        },
+        .Bird => ["birdc -r 'show protocols all'"],
+        .CiscoIosXr => {
+            let vrf_clause: str = match device.vrf { .Some(v) => " vrf ${v}", .None => "" }
+            [
+                "show bgp${vrf_clause} ipv4 unicast summary",
+                "show bgp${vrf_clause} ipv6 unicast summary",
+            ]
+        },
+        .CiscoNxos => {
+            let vrf_suffix: str = match device.vrf { .Some(v) => " vrf ${v}", .None => "" }
+            let json_suffix: str = if device.structured_output { " | json" } else { "" }
+            ["show bgp all summary${vrf_suffix}${json_suffix}"]
+        },
+    }
+}
+
+priv fn build_bgp_community_cmds(device: DeviceConfig, parsed_comm: BgpCommunityKind) -> Vec<str> {
+    let comm_clause: str = match parsed_comm {
+        .Standard { eos_arg, .. } => "community ${eos_arg}",
+        .Large { canonical } => "large-community ${canonical}",
+        .Extended { is_rt, admin_val } => if is_rt {
+            "extcommunity rt ${admin_val}"
+        } else {
+            "extcommunity soo ${admin_val}"
+        },
+    }
+    match device.platform {
+        .AristaEos | .BmpOnly => {
+            let vrf_suffix: str = match device.vrf { .Some(v) => " vrf ${v}", .None => "" }
+            if device.structured_output {
+                [
+                    "show bgp ipv4 unicast ${comm_clause} detail${vrf_suffix} | json",
+                    "show bgp ipv6 unicast ${comm_clause} detail${vrf_suffix} | json",
+                ]
+            } else {
+                [
+                    "show bgp ipv4 unicast ${comm_clause}${vrf_suffix}",
+                    "show bgp ipv6 unicast ${comm_clause}${vrf_suffix}",
+                ]
+            }
+        },
+        .JuniperJunos => {
+            let jcomm: str = match parsed_comm {
+                .Standard { .. } => parsed_comm.canonical(),
+                .Large { canonical } => "large:${canonical}",
+                .Extended { is_rt, admin_val } => if is_rt {
+                    "target:${admin_val}"
+                } else {
+                    "origin:${admin_val}"
+                },
+            }
+            let tbl4: str = junos_table_name(device.vrf, false)
+            let tbl6: str = junos_table_name(device.vrf, true)
+            let json_suffix: str = if device.structured_output { " | display json" } else { "" }
+            [
+                "show route protocol bgp table ${tbl4} community ${jcomm} extensive${json_suffix}",
+                "show route protocol bgp table ${tbl6} community ${jcomm} extensive${json_suffix}",
+            ]
+        },
+        .Frr => {
+            let vrf_clause: str = match device.vrf { .Some(v) => " vrf ${v}", .None => "" }
+            let json_suffix: str = if device.structured_output { " json" } else { "" }
+            [
+                "show bgp${vrf_clause} ipv4 unicast ${comm_clause}${json_suffix}",
+                "show bgp${vrf_clause} ipv6 unicast ${comm_clause}${json_suffix}",
+            ]
+        },
+        .Bird => {
+            let tbl_clause: str = match device.vrf { .Some(v) => " table ${v}", .None => "" }
+            let where_expr: str = bird_community_where(parsed_comm)
+            ["birdc -r 'show route${tbl_clause} where ${where_expr} all'"]
+        },
+        .CiscoIosXr => {
+            let vrf_clause: str = match device.vrf { .Some(v) => " vrf ${v}", .None => "" }
+            [
+                "show bgp${vrf_clause} ipv4 unicast ${comm_clause}",
+                "show bgp${vrf_clause} ipv6 unicast ${comm_clause}",
+            ]
+        },
+        .CiscoNxos => {
+            let vrf_suffix: str = match device.vrf { .Some(v) => " vrf ${v}", .None => "" }
+            let json_suffix: str = if device.structured_output { " | json" } else { "" }
+            [
+                "show bgp ipv4 unicast ${comm_clause}${vrf_suffix}${json_suffix}",
+                "show bgp ipv6 unicast ${comm_clause}${vrf_suffix}${json_suffix}",
+            ]
+        },
+    }
+}
+
+priv fn build_bgp_aspath_cmds(device: DeviceConfig, canon: str) -> Vec<str> {
+    let cli_expr: str = if canon.contains(" ") { "\"${canon}\"" } else { canon.clone() }
+    match device.platform {
+        .AristaEos | .BmpOnly => {
+            let vrf_suffix: str = match device.vrf { .Some(v) => " vrf ${v}", .None => "" }
+            let json_suffix: str = if device.structured_output { " | json" } else { "" }
+            [
+                "show ip bgp regexp ${cli_expr}${vrf_suffix}${json_suffix}",
+                "show ipv6 bgp regexp ${cli_expr}${vrf_suffix}${json_suffix}",
+            ]
+        },
+        .JuniperJunos => {
+            let tbl4: str = junos_table_name(device.vrf, false)
+            let tbl6: str = junos_table_name(device.vrf, true)
+            let json_suffix: str = if device.structured_output { " | display json" } else { "" }
+            let jexpr: str = junos_aspath_regex(canon)
+            [
+                "show route protocol bgp table ${tbl4} aspath-regex \"${jexpr}\" extensive${json_suffix}",
+                "show route protocol bgp table ${tbl6} aspath-regex \"${jexpr}\" extensive${json_suffix}",
+            ]
+        },
+        .Frr => {
+            let vrf_clause: str = match device.vrf { .Some(v) => " vrf ${v}", .None => "" }
+            let json_suffix: str = if device.structured_output { " json" } else { "" }
+            [
+                "show bgp${vrf_clause} ipv4 unicast regexp ${cli_expr}${json_suffix}",
+                "show bgp${vrf_clause} ipv6 unicast regexp ${cli_expr}${json_suffix}",
+            ]
+        },
+        .Bird => {
+            let tbl_clause: str = match device.vrf { .Some(v) => " table ${v}", .None => "" }
+            let where_expr: str = bird_aspath_where(canon)
+            ["birdc -r 'show route${tbl_clause} where ${where_expr} all'"]
+        },
+        .CiscoIosXr => {
+            let vrf_clause: str = match device.vrf { .Some(v) => " vrf ${v}", .None => "" }
+            [
+                "show bgp${vrf_clause} ipv4 unicast regexp ${cli_expr}",
+                "show bgp${vrf_clause} ipv6 unicast regexp ${cli_expr}",
+            ]
+        },
+        .CiscoNxos => {
+            let vrf_suffix: str = match device.vrf { .Some(v) => " vrf ${v}", .None => "" }
+            let json_suffix: str = if device.structured_output { " | json" } else { "" }
+            [
+                "show bgp ipv4 unicast regexp ${cli_expr}${vrf_suffix}${json_suffix}",
+                "show bgp ipv6 unicast regexp ${cli_expr}${vrf_suffix}${json_suffix}",
+            ]
+        },
+    }
+}
+
+@derive(Copy)
+priv enum DiagVerb {
+    Ping,
+    Traceroute,
+}
+
+priv fn resolve_diag_source(device: DeviceConfig, is_v6: bool) -> Option<str> {
+    let include_source: bool = match device.vrf {
+        .Some(_) => device.source_in_vrf,
+        .None => true,
+    }
+    if !include_source { return .None }
+    let cand: Option<str> = if is_v6 { device.source6.clone() } else { device.source4.clone() }
+    match cand {
+        .Some(s) if !s.is_empty() => .Some(s),
+        _ => .None,
+    }
+}
+
+priv fn build_diag_cmd(verb: DiagVerb, device: DeviceConfig, target: ValidatedIpTarget) -> str {
+    let canon: str = target.canonical()
+    let is_v6: bool = target.is_v6()
+    let src_opt: Option<str> = resolve_diag_source(device, is_v6)
+    let src_clause: str = match src_opt {
+        .Some(s) => " source ${s}",
+        .None => "",
+    }
+    match device.platform {
+        .AristaEos | .BmpOnly => {
+            let vrf_clause: str = match device.vrf { .Some(v) => " vrf ${v}", .None => "" }
+            match verb {
+                .Ping => if is_v6 {
+                    "ping ipv6${vrf_clause} ${canon}${src_clause}"
+                } else {
+                    "ping${vrf_clause} ${canon}${src_clause}"
+                },
+                .Traceroute => if is_v6 {
+                    "traceroute6${vrf_clause} ${canon}${src_clause}"
+                } else {
+                    "traceroute${vrf_clause} ${canon}${src_clause}"
+                },
+            }
+        },
+        .JuniperJunos => {
+            let ri_clause: str = match device.vrf { .Some(v) => " routing-instance ${v}", .None => "" }
+            match verb {
+                .Ping => "ping${ri_clause} ${canon}${src_clause} count 5 rapid",
+                .Traceroute => "traceroute${ri_clause} ${canon}${src_clause}",
+            }
+        },
+        .Frr => {
+            let vrf_clause: str = match device.vrf { .Some(v) => " vrf ${v}", .None => "" }
+            match verb {
+                .Ping => "ping${vrf_clause} ${canon}",
+                .Traceroute => "traceroute${vrf_clause} ${canon}",
+            }
+        },
+        .Bird => {
+            match verb {
+                .Ping => {
+                    let iface_flag: str = match device.vrf {
+                        .Some(v) => " -I ${v}",
+                        .None => match src_opt {
+                            .Some(s) => " -I ${s}",
+                            .None => "",
+                        },
+                    }
+                    "ping -c 5 -W 2${iface_flag} ${canon}"
+                },
+                .Traceroute => {
+                    let vrf_flag: str = match device.vrf { .Some(v) => " -i ${v}", .None => "" }
+                    let src_flag: str = match src_opt { .Some(s) => " -s ${s}", .None => "" }
+                    "traceroute -w 2 -q 3${vrf_flag}${src_flag} ${canon}"
+                },
+            }
+        },
+        .CiscoIosXr => {
+            let vrf_clause: str = match device.vrf { .Some(v) => " vrf ${v}", .None => "" }
+            match verb {
+                .Ping => "ping${vrf_clause} ${canon}${src_clause} count 5",
+                .Traceroute => "traceroute${vrf_clause} ${canon}${src_clause}",
+            }
+        },
+        .CiscoNxos => {
+            let vrf_clause: str = match device.vrf { .Some(v) => " vrf ${v}", .None => "" }
+            match verb {
+                .Ping => {
+                    let pverb: str = if is_v6 { "ping6" } else { "ping" }
+                    "${pverb} ${canon}${vrf_clause}${src_clause} count 5"
+                },
+                .Traceroute => {
+                    let tverb: str = if is_v6 { "traceroute6" } else { "traceroute" }
+                    "${tverb} ${canon}${vrf_clause}${src_clause}"
+                },
+            }
+        },
+    }
+}
+
+/// Validates a query request against `device` and constructs the exact vendor-native (+VRF) CLI
 /// commands to run.
-///
-/// Built-in Arista EOS rules:
-/// - `bgp_route`: validates IPv4/IPv6 address or prefix; emits `show ip[v6] bgp <target> [vrf <vrf>] [| json]`.
-/// - `bgp_community`: validates standard/large/extended community grammar; emits Arista's address-family
-///   `show bgp ipv4/ipv6 unicast community <target> detail [vrf <vrf>] | json` (which carries full
-///   community lists and matches IPv6 routes cleanly on EOS).
-/// - `bgp_aspath`: validates AS-path regex; emits `show ip/ipv6 bgp regexp <target> [vrf <vrf>] [| json]`.
-/// - `ping`: validates single IPv4/IPv6 host (no reserved/loopback/unspecified/link-local/multicast);
-///   emits `ping [vrf <vrf>] ip[v6] <target> [source <src>]` (respecting `device.source_in_vrf`).
-/// - `traceroute`: validates single IPv4/IPv6 host; emits `traceroute [vrf <vrf>] ip[v6] <target> [source <src>]`.
 pub fn build_command_plan(
     config: Config,
     device: DeviceConfig,
@@ -237,18 +732,14 @@ pub fn build_command_plan(
     let .Some(desc) = find_device_directive(config, device, req.query_type) else {
         fail .NotFound { kind: "Query type", name: req.query_type.clone() }
     }
-    if req.targets.is_empty() {
+    if req.targets.is_empty() && desc.kind != .BgpPeers {
         fail .Validation { field: "target", message: "At least one target is required." }
     }
     if !desc.multiple && req.targets.len() > 1u64 {
         fail .Validation { field: "target", message: "This query type accepts only a single target." }
     }
 
-    let vrf_suffix: str = match device.vrf {
-        .Some(v) => " vrf ${v}",
-        .None => "",
-    }
-    let json_suffix: str = if device.structured_output { " | json" } else { "" }
+    let uses_json: bool = platform_uses_json(device.platform, device.structured_output)
 
     match desc.kind {
         .BgpRoute => {
@@ -264,71 +755,70 @@ pub fn build_command_plan(
                 le: 128u8,
             }
             let validated: ValidatedIpTarget = validate_ip_target(req.targets[0], ip_policy)?
-            let canon: str = validated.canonical()
-            let cmd: str = if validated.is_v6() {
-                "show ipv6 bgp ${canon}${vrf_suffix}${json_suffix}"
-            } else {
-                "show ip bgp ${canon}${vrf_suffix}${json_suffix}"
+            if req.longer_prefixes && validated.is_host() {
+                fail .Validation {
+                    field: "target",
+                    message: "A CIDR prefix (e.g. 1.1.0.0/16 or 2606:4700::/32) is required when searching longer-prefixes.",
+                }
             }
+            let canon: str = validated.canonical()
+            let pmode: PrefixMatchMode = if req.longer_prefixes { .LongerPrefixes } else { .ExactOrLpm }
+            let cmds: Vec<str> = build_bgp_route_cmds(device, validated, pmode)
             CommandPlan {
                 kind: .BgpRoute,
                 directive_id: desc.id,
                 directive_name: desc.name,
                 canonical_target: canon,
-                commands: [cmd],
-                expect_json: device.structured_output,
+                commands: cmds,
+                expect_json: uses_json,
+                structured: device.structured_output,
+                retain: desc.retain,
+            }
+        },
+        .BgpPeers => {
+            let raw_t: str = if req.targets.is_empty() { "all" } else { req.targets[0].clone() }
+            let canon: str = validate_bgp_peer_filter(raw_t)?
+            let cmds: Vec<str> = build_bgp_peers_cmds(device)
+            CommandPlan {
+                kind: .BgpPeers,
+                directive_id: desc.id,
+                directive_name: desc.name,
+                canonical_target: canon,
+                commands: cmds,
+                expect_json: uses_json,
+                structured: device.structured_output,
+                tolerate_partial_af: cmds.len() > 1u64,
                 retain: desc.retain,
             }
         },
         .BgpCommunity => {
             let parsed_comm: BgpCommunityKind = parse_bgp_community(req.targets[0])?
             let canon: str = parsed_comm.canonical()
-            let comm_clause: str = match parsed_comm {
-                .Standard { eos_arg, .. } => "community ${eos_arg}",
-                .Large { canonical } => "large-community ${canonical}",
-                .Extended { is_rt, admin_val } => if is_rt {
-                    "extcommunity rt ${admin_val}"
-                } else {
-                    "extcommunity soo ${admin_val}"
-                },
-            }
-            let cmds: Vec<str> = if device.structured_output {
-                [
-                    "show bgp ipv4 unicast ${comm_clause} detail${vrf_suffix} | json",
-                    "show bgp ipv6 unicast ${comm_clause} detail${vrf_suffix} | json",
-                ]
-            } else {
-                [
-                    "show bgp ipv4 unicast ${comm_clause}${vrf_suffix}",
-                    "show bgp ipv6 unicast ${comm_clause}${vrf_suffix}",
-                ]
-            }
+            let cmds: Vec<str> = build_bgp_community_cmds(device, parsed_comm)
             CommandPlan {
                 kind: .BgpCommunity,
                 directive_id: desc.id,
                 directive_name: desc.name,
                 canonical_target: canon,
                 commands: cmds,
-                expect_json: device.structured_output,
-                tolerate_partial_af: true,
+                expect_json: uses_json,
+                structured: device.structured_output,
+                tolerate_partial_af: cmds.len() > 1u64,
                 retain: desc.retain,
             }
         },
         .BgpAsPath => {
             let canon: str = validate_bgp_aspath(req.targets[0])?
-            let cli_expr: str = if canon.contains(" ") { "\"${canon}\"" } else { canon.clone() }
-            let cmds: Vec<str> = [
-                "show ip bgp regexp ${cli_expr}${vrf_suffix}${json_suffix}",
-                "show ipv6 bgp regexp ${cli_expr}${vrf_suffix}${json_suffix}",
-            ]
+            let cmds: Vec<str> = build_bgp_aspath_cmds(device, canon)
             CommandPlan {
                 kind: .BgpAsPath,
                 directive_id: desc.id,
                 directive_name: desc.name,
                 canonical_target: canon,
                 commands: cmds,
-                expect_json: device.structured_output,
-                tolerate_partial_af: true,
+                expect_json: uses_json,
+                structured: device.structured_output,
+                tolerate_partial_af: cmds.len() > 1u64,
                 retain: desc.retain,
             }
         },
@@ -347,7 +837,7 @@ pub fn build_command_plan(
             }
             let validated: ValidatedIpTarget = validate_ip_target(req.targets[0], ip_policy)?
             let canon: str = validated.canonical()
-            let cmd: str = build_arista_diag_cmd("ping", device, validated)
+            let cmd: str = build_diag_cmd(.Ping, device, validated)
             CommandPlan {
                 kind: .Ping,
                 directive_id: desc.id,
@@ -355,6 +845,7 @@ pub fn build_command_plan(
                 canonical_target: canon,
                 commands: [cmd],
                 expect_json: false,
+                structured: true,
                 retain: desc.retain,
             }
         },
@@ -373,7 +864,7 @@ pub fn build_command_plan(
             }
             let validated: ValidatedIpTarget = validate_ip_target(req.targets[0], ip_policy)?
             let canon: str = validated.canonical()
-            let cmd: str = build_arista_diag_cmd("traceroute", device, validated)
+            let cmd: str = build_diag_cmd(.Traceroute, device, validated)
             CommandPlan {
                 kind: .Traceroute,
                 directive_id: desc.id,
@@ -381,6 +872,7 @@ pub fn build_command_plan(
                 canonical_target: canon,
                 commands: [cmd],
                 expect_json: false,
+                structured: true,
                 retain: desc.retain,
             }
         },
@@ -409,48 +901,10 @@ pub fn build_command_plan(
                 canonical_target: joined,
                 commands: cmds,
                 expect_json: false,
+                structured: false,
                 retain: cd.retain,
             }
         },
-    }
-}
-
-priv fn build_arista_diag_cmd(verb: str, device: DeviceConfig, target: ValidatedIpTarget) -> str {
-    let canon: str = target.canonical()
-    let include_source: bool = match device.vrf {
-        .Some(_) => device.source_in_vrf,
-        .None => true,
-    }
-    let src_opt: Option<str> = if include_source {
-        if target.is_v6() { device.source6.clone() } else { device.source4.clone() }
-    } else {
-        .None
-    }
-    let src_clause: str = match src_opt {
-        .Some(s) if !s.is_empty() => " source ${s}",
-        _ => "",
-    }
-    let vrf_clause: str = match device.vrf {
-        .Some(v) => " vrf ${v}",
-        .None => "",
-    }
-    // Arista EOS EXEC syntax:
-    // - IPv4 ping:       `ping [vrf <vrf>] <dst> [source <src>]`
-    // - IPv6 ping:       `ping ipv6 [vrf <vrf>] <dst> [source <src>]`
-    // - IPv4 traceroute: `traceroute [vrf <vrf>] <dst> [source <src>]`
-    // - IPv6 traceroute: `traceroute6 [vrf <vrf>] <dst> [source <src>]`
-    if verb == "ping" {
-        if target.is_v6() {
-            "ping ipv6${vrf_clause} ${canon}${src_clause}"
-        } else {
-            "ping${vrf_clause} ${canon}${src_clause}"
-        }
-    } else {
-        if target.is_v6() {
-            "traceroute6${vrf_clause} ${canon}${src_clause}"
-        } else {
-            "traceroute${vrf_clause} ${canon}${src_clause}"
-        }
     }
 }
 

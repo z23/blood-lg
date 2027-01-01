@@ -1,11 +1,11 @@
-/// Bounded, public-unicast-only DNS A/AAAA resolution, reverse PTR lookup, and ASN organization
-/// labeling (`namespace lg.enrich`).
+/// Bounded, public-unicast-only DNS A/AAAA resolution, reverse PTR lookup, Team Cymru DNS
+/// ASN/organization enrichment, and RFC 3912 WHOIS / RFC 9083 RDAP lookups (`namespace lg.enrich`).
 ///
 /// Strictly refuses private, CGNAT, loopback, link-local, ULA, multicast, documentation, and
 /// reserved addresses so visitors cannot use the looking glass to probe internal networks.
 namespace lg.enrich
 
-/// Resolved public IP addresses for a hostname lookup (`/api/v1/dns`).
+/// Resolved public IP addresses for a hostname lookup (`/api/v1/dns` and hostname query targets).
 @derive(std.Eq, std.Show)
 pub struct DnsLookupResult {
     pub hostname: str,
@@ -13,32 +13,127 @@ pub struct DnsLookupResult {
     pub ipv6: Vec<str> = [],
 }
 
+/// Validated public resource target for `/api/v1/whois`.
+@derive(std.Eq, std.Show, Copy)
+pub enum ValidatedWhoisTarget {
+    Asn(u32),
+    Ip(std.sys.IpAddr),
+    Prefix(net.prefix.IpPrefix),
+}
+
+/// Normalized WHOIS / RDAP lookup response returned by `/api/v1/whois`.
+@derive(std.Eq, std.Show)
+pub struct WhoisLookupResult {
+    pub query: str,
+    pub kind: str,
+    pub source: str,
+    pub server: str = "",
+    pub handle: str = "",
+    pub name: str = "",
+    pub org_name: str = "",
+    pub country: str = "",
+    pub net_range: str = "",
+    pub cidrs: Vec<str> = [],
+    pub origin_asns: Vec<str> = [],
+    pub updated: str = "",
+    pub cached: bool = false,
+    pub raw: str = "",
+}
+
+/// Convenience stub WHOIS transport layer for offline tests that do not dial Port 43.
+pub layer EmptyWhoisTransport: net.whois.Transport {
+    fn exchange(
+        _server: net.whois.Server,
+        _query: str,
+        _options: net.whois.ExchangeOptions,
+    ) -> Vec<u8> fails { net.whois.Error } {
+        fail .ConnectionClosed
+    }
+}
+
 priv struct CachedPtr {
     priv hostname: str,
     priv expires_unix: i64,
 }
 
-priv struct EnrichState {
-    priv ptr_cache: Map<str, CachedPtr>,
+priv struct CachedAsnOrg {
+    priv org: str,
+    priv expires_unix: i64,
 }
 
-/// Thread-safe enrichment helper with bounded in-memory PTR TTL cache.
-pub struct Enricher {
+@derive(Copy)
+priv struct CachedIpOrigin {
+    priv asn: Option<u32>,
+    priv expires_unix: i64,
+}
+
+priv struct CachedWhois {
+    priv result: WhoisLookupResult,
+    priv expires_unix: i64,
+}
+
+priv struct EnrichState {
     priv config: lg.core.EnrichmentConfig,
+    priv ptr_cache: Map<str, CachedPtr>,
+    priv asn_org_cache: Map<u32, CachedAsnOrg>,
+    priv ip_origin_cache: Map<str, CachedIpOrigin>,
+    priv whois_cache: Map<str, CachedWhois>,
+}
+
+/// Thread-safe enrichment service with bounded in-memory TTL caches for PTR, Team Cymru ASN/Org,
+/// and WHOIS/RDAP responses.
+pub struct Enricher {
     priv state: std.sync.Mutex<EnrichState>,
 }
 
 pub fn Enricher.new(config: lg.core.EnrichmentConfig) -> Enricher {
     Enricher {
-        config: config.clone(),
-        state: std.sync.Mutex.new(EnrichState { ptr_cache: Map.new() }),
+        state: std.sync.Mutex.new(EnrichState {
+            config: config.clone(),
+            ptr_cache: Map.new(),
+            asn_org_cache: Map.new(),
+            ip_origin_cache: Map.new(),
+            whois_cache: Map.new(),
+        }),
     }
+}
+
+/// Atomically updates enrichment configuration (used on `SIGHUP` hot-reload).
+pub fn Enricher.update_config(enricher: Enricher, config: lg.core.EnrichmentConfig) {
+    let _ = std.sync.Mutex.with<EnrichState, ()>(enricher.state, |mut st: EnrichState| -> () {
+        st.config = config.clone()
+    })
+}
+
+/// Returns a snapshot of the active [[lg.core.EnrichmentConfig]].
+pub fn Enricher.current_config(enricher: Enricher) -> lg.core.EnrichmentConfig {
+    std.sync.Mutex.with<EnrichState, lg.core.EnrichmentConfig>(
+        enricher.state,
+        |mut st: EnrichState| -> lg.core.EnrichmentConfig {
+            st.config.clone()
+        },
+    )
 }
 
 /// Releases the enricher's mutex.
 pub fn Enricher.close(move enricher: Enricher) {
-    let Enricher { state, .. } = move enricher
+    let Enricher { state } = move enricher
     let _ = std.sync.Mutex.into_inner<EnrichState>(move state)
+}
+
+priv fn resolve_dns_query_options(cfg: lg.core.EnrichmentConfig) -> Option<net.dns.QueryOptions> {
+    let server_addr: std.sys.SocketAddr = if cfg.dns_server.is_empty() {
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([1u8, 1u8, 1u8, 1u8]), 53u16)
+    } else {
+        match try std.sys.SocketAddr.parse_bytes(cfg.dns_server) {
+            .Ok(sa) => sa,
+            .Err(_) => return .None,
+        }
+    }
+    .Some(net.dns.QueryOptions {
+        server: server_addr,
+        timeout_ms: if cfg.timeout_ms == 0u32 { 3_000u32 } else { cfg.timeout_ms },
+    })
 }
 
 /// Filters a raw list of resolved IP strings down to unique, publicly routable unicast IPv4/IPv6.
@@ -51,13 +146,15 @@ pub fn filter_public_addrs(hostname: str, raw_addrs: [str]) -> DnsLookupResult {
             continue
         }
         match try std.sys.IpAddr.parse(ip_s) {
-            .Ok(.V4(_)) => {
-                let dup: bool = for j in 0..ipv4.len() { if ipv4[j] == ip_s { break true } } else { false }
-                if !dup { ipv4.push(ip_s) }
+            .Ok(.V4(v4)) => {
+                let canon4: str = std.text.show(v4)
+                let dup: bool = for j in 0..ipv4.len() { if ipv4[j] == canon4 { break true } } else { false }
+                if !dup { ipv4.push(canon4) }
             },
-            .Ok(.V6(_)) => {
-                let dup: bool = for j in 0..ipv6.len() { if ipv6[j] == ip_s { break true } } else { false }
-                if !dup { ipv6.push(ip_s) }
+            .Ok(.V6(v6)) => {
+                let canon6: str = std.text.show(v6)
+                let dup: bool = for j in 0..ipv6.len() { if ipv6[j] == canon6 { break true } } else { false }
+                if !dup { ipv6.push(canon6) }
             },
             .Err(_) => (),
         }
@@ -70,15 +167,54 @@ pub fn filter_public_addrs(hostname: str, raw_addrs: [str]) -> DnsLookupResult {
 pub fn resolve_hostname_public(
     hostname: str,
 ) -> DnsLookupResult needs { std.sys.Dns } fails { lg.core.Error } {
-    let valid_host: str = lg.core.validate_hostname(hostname)?
+    let valid_host: str = std.text.ascii_lower_str(lg.core.validate_hostname(hostname)?)
     let raw_addrs: Vec<str> = std.sys.Dns.resolve(valid_host) catch {
-        _ => fail .Io { detail: "DNS resolution failed" }
+        e => fail .Io { detail: "DNS resolution failed: ${std.text.show(e)}" }
+    }
+    filter_public_addrs(valid_host, raw_addrs.view_of())
+}
+
+/// Resolves `hostname` honoring `enrichment.dns_server` (via `net.dns.Dns` `.A` + `.Aaaa` queries
+/// when `dns_server` is configured, or `std.sys.Dns.resolve` when using the system resolver),
+/// returning ONLY publicly routable unicast IPv4 and IPv6 addresses.
+pub fn Enricher.resolve_hostname(
+    enricher: Enricher,
+    hostname: str,
+) -> DnsLookupResult needs { std.sys.Dns, net.dns.Dns } fails { lg.core.Error } {
+    let cfg: lg.core.EnrichmentConfig = enricher.current_config()
+    if cfg.dns_server.is_empty() {
+        return resolve_hostname_public(hostname)?
+    }
+    let valid_host: str = std.text.ascii_lower_str(lg.core.validate_hostname(hostname)?)
+    let .Some(opts) = resolve_dns_query_options(cfg) else {
+        fail .Config { detail: "invalid enrichment.dns_server '${cfg.dns_server}'" }
+    }
+    let raw_addrs: Vec<str> = []
+    let any_ok: bool = false
+    if (try net.dns.Dns.query(opts, valid_host, .A)) is .Ok(msg_a) {
+        any_ok = true
+        for i in 0..msg_a.answers.len() {
+            if msg_a.answers[i].rdata is .A(v4) {
+                raw_addrs.push(std.text.show(v4))
+            }
+        }
+    }
+    if (try net.dns.Dns.query(opts, valid_host, .Aaaa)) is .Ok(msg_aaaa) {
+        any_ok = true
+        for i in 0..msg_aaaa.answers.len() {
+            if msg_aaaa.answers[i].rdata is .Aaaa(v6) {
+                raw_addrs.push(std.text.show(v6))
+            }
+        }
+    }
+    if !any_ok {
+        fail .Io { detail: "DNS query against '${cfg.dns_server}' failed" }
     }
     filter_public_addrs(valid_host, raw_addrs.view_of())
 }
 
 /// Returns a human-readable organization label for common global transit/cloud/DNS/demo ASNs
-/// (zero network I/O; instant UI tooltips for AS-path graphs).
+/// (zero network I/O; instant UI tooltips and offline fallback).
 pub fn well_known_asn_org(asn: u32) -> str {
     match asn {
         174u32 => "Cogent Communications",
@@ -111,13 +247,243 @@ pub fn well_known_asn_org(asn: u32) -> str {
     }
 }
 
-/// Annotates every node in `table.graph` with organization labels where known.
+priv fn parse_u32_strict(s: str) -> Option<u32> {
+    let trimmed: str = s.trim()
+    if trimmed.is_empty() || trimmed.len() > 10u64 { return .None }
+    let n_opt: Option<u64> = try std.num.parse_u64(trimmed)
+    let .Some(n) = n_opt else { return .None }
+    if n == 0u64 || n > 4_294_967_295u64 { return .None }
+    .Some(n.to_u32())
+}
+
+/// Builds the Team Cymru DNS query domain for `ip` (`<rev>.origin.asn.cymru.com` for IPv4,
+/// `<rev-nibbles>.origin6.asn.cymru.com` for IPv6).
+pub fn cymru_origin_qname(ip: std.sys.IpAddr) -> str {
+    match ip {
+        .V4(v4) => {
+            let o: [u8; 4] = v4.octets()
+            "${o[3]}.${o[2]}.${o[1]}.${o[0]}.origin.asn.cymru.com"
+        },
+        .V6(v6) => {
+            let rev: str = net.dns.reverse_ipv6(v6)
+            let stem: str = if rev.ends_with(".ip6.arpa") && rev.len() > 9u64 {
+                rev[0u64..(rev.len() - 9u64)].clone()
+            } else {
+                rev
+            }
+            "${stem}.origin6.asn.cymru.com"
+        },
+    }
+}
+
+/// Parses a Team Cymru IP-to-ASN `TXT` record (`"13335 | 1.1.1.0/24 | AU | apnic | 2011-08-11"`),
+/// returning `(origin_asn, bgp_prefix, country)`.
+pub fn parse_cymru_origin_txt(txt: str) -> Option<(u32, str, str)> {
+    let parts: Vec<str> = txt.split("|")
+    if parts.len() < 2u64 { return .None }
+    let asn_field: str = parts[0].trim().clone()
+    let asn_tokens: Vec<str> = asn_field.split(" ")
+    let first_asn: Option<u32> = for i in 0..asn_tokens.len() {
+        let tok: str = asn_tokens[i].trim()
+        if !tok.is_empty() {
+            break parse_u32_strict(tok)
+        }
+    } else {
+        .None
+    }
+    let .Some(asn) = first_asn else { return .None }
+    let pfx: str = parts[1].trim().clone()
+    let cc: str = if parts.len() >= 3u64 { parts[2].trim().clone() } else { "" }
+    .Some((asn, pfx, cc))
+}
+
+/// Parses a Team Cymru ASN-to-Org `TXT` record
+/// (`"13335 | US | arin | 2010-07-14 | CLOUDFLARENET - Cloudflare, Inc., US"`),
+/// returning `(asn, country, rir, org_name)`.
+pub fn parse_cymru_asn_txt(txt: str) -> Option<(u32, str, str, str)> {
+    let parts: Vec<str> = txt.split("|")
+    if parts.len() < 5u64 { return .None }
+    let .Some(asn) = parse_u32_strict(parts[0]) else { return .None }
+    let cc: str = parts[1].trim().clone()
+    let rir: str = parts[2].trim().clone()
+    let org: str = parts[4].trim().clone()
+    if org.is_empty() { return .None }
+    .Some((asn, cc, rir, org))
+}
+
+priv fn join_txt_chunks(chunks: [Vec<u8>]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..chunks.len() {
+        out.push_bytes(chunks[i].view_of())
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn query_first_txt(opts: net.dns.QueryOptions, qname: str) -> Option<str> needs { net.dns.Dns } {
+    let msg: net.dns.Message = match try net.dns.Dns.query(opts, qname, .Txt) {
+        .Ok(m) => m,
+        .Err(_) => return .None,
+    }
+    for i in 0..msg.answers.len() {
+        if msg.answers[i].rdata is .Txt(chunks) {
+            let txt: str = join_txt_chunks(chunks.view_of()).trim().clone()
+            if !txt.is_empty() {
+                return .Some(txt)
+            }
+        }
+    }
+    .None
+}
+
+/// Resolves an ASN's organization name via bounded TTL cache, Team Cymru `AS<asn>.asn.cymru.com`
+/// DNS `TXT` (when `asn_cymru_enabled` is true), and `well_known_asn_org` fallback.
+pub fn Enricher.lookup_asn_org(
+    enricher: Enricher,
+    asn: u32,
+    now_unix: i64,
+) -> str needs { net.dns.Dns } {
+    if asn == 0u32 { return "" }
+    // Private / documentation ASNs (64496..65551, 4200000000..4294967294): skip public Cymru DNS.
+    if (asn >= 64496u32 && asn <= 65551u32) || asn >= 4_200_000_000u32 {
+        return well_known_asn_org(asn)
+    }
+
+    let (cached_opt, cfg): (Option<str>, lg.core.EnrichmentConfig) =
+        std.sync.Mutex.with<EnrichState, (Option<str>, lg.core.EnrichmentConfig)>(
+            enricher.state,
+            |mut st: EnrichState| -> (Option<str>, lg.core.EnrichmentConfig) {
+                let hit: Option<str> = match st.asn_org_cache.lookup(asn) {
+                    .Some(entry) if entry.expires_unix > now_unix => .Some(entry.org.clone()),
+                    _ => .None,
+                }
+                (hit, st.config.clone())
+            },
+        )
+    if cached_opt is .Some(org) {
+        return org
+    }
+
+    if !cfg.asn_cymru_enabled {
+        return well_known_asn_org(asn)
+    }
+
+    let resolved_org: str = match resolve_dns_query_options(cfg) {
+        .Some(opts) => match query_first_txt(opts, "AS${asn}.asn.cymru.com") {
+            .Some(txt) => match parse_cymru_asn_txt(txt) {
+                .Some((_, _, _, org)) => org,
+                .None => well_known_asn_org(asn),
+            },
+            .None => well_known_asn_org(asn),
+        },
+        .None => well_known_asn_org(asn),
+    }
+
+    let ttl: i64 = if resolved_org.is_empty() { 300i64 } else { 3600i64 }
+    let _ = std.sync.Mutex.with<EnrichState, ()>(enricher.state, |mut st: EnrichState| -> () {
+        if st.asn_org_cache.len() > 4096u64 {
+            st.asn_org_cache = Map.new()
+        }
+        st.asn_org_cache.insert(asn, CachedAsnOrg {
+            org: resolved_org.clone(),
+            expires_unix: now_unix + ttl,
+        })
+    })
+    resolved_org
+}
+
+/// Resolves a public IP's origin ASN via Team Cymru DNS `TXT` (`origin.asn.cymru.com` /
+/// `origin6.asn.cymru.com`) with bounded TTL cache and `well_known_ip_asn` fallback.
+pub fn Enricher.lookup_ip_origin_asn(
+    enricher: Enricher,
+    ip: std.sys.IpAddr,
+    now_unix: i64,
+) -> Option<u32> needs { net.dns.Dns } {
+    let ip_s: str = std.text.show(ip)
+    if !lg.core.is_public_unicast_str(ip_s) {
+        return .None
+    }
+
+    let (has_cached, cached_val, cfg): (bool, Option<u32>, lg.core.EnrichmentConfig) =
+        std.sync.Mutex.with<EnrichState, (bool, Option<u32>, lg.core.EnrichmentConfig)>(
+            enricher.state,
+            |mut st: EnrichState| -> (bool, Option<u32>, lg.core.EnrichmentConfig) {
+                match st.ip_origin_cache.lookup(ip_s) {
+                    .Some(entry) if entry.expires_unix > now_unix => (true, entry.asn, st.config.clone()),
+                    _ => (false, .None, st.config.clone()),
+                }
+            },
+        )
+    if has_cached {
+        return cached_val
+    }
+
+    if !cfg.asn_cymru_enabled {
+        return well_known_ip_asn(ip)
+    }
+
+    let found_asn: Option<u32> = match resolve_dns_query_options(cfg) {
+        .Some(opts) => match query_first_txt(opts, cymru_origin_qname(ip)) {
+            .Some(txt) => match parse_cymru_origin_txt(txt) {
+                .Some((asn, _, _)) => .Some(asn),
+                .None => well_known_ip_asn(ip),
+            },
+            .None => well_known_ip_asn(ip),
+        },
+        .None => well_known_ip_asn(ip),
+    }
+
+    let ttl: i64 = if found_asn.is_some() { 3600i64 } else { 300i64 }
+    let _ = std.sync.Mutex.with<EnrichState, ()>(enricher.state, |mut st: EnrichState| -> () {
+        if st.ip_origin_cache.len() > 4096u64 {
+            st.ip_origin_cache = Map.new()
+        }
+        st.ip_origin_cache.insert(ip_s, CachedIpOrigin {
+            asn: found_asn,
+            expires_unix: now_unix + ttl,
+        })
+    })
+    found_asn
+}
+
+/// Annotates every node in `table.graph` with static well-known organization labels (zero I/O).
 pub fn annotate_bgp_graph(move table: lg.core.BgpTable) -> lg.core.BgpTable {
     for i in 0..table.graph.nodes.len() {
         if table.graph.nodes[i].org.is_empty() {
             let org: str = well_known_asn_org(table.graph.nodes[i].asn)
             if !org.is_empty() {
                 table.graph.nodes[i].org = org
+            }
+        }
+    }
+    move table
+}
+
+/// Annotates every node in `table.graph` using Team Cymru DNS `TXT` ASN/Org lookups (bounded by
+/// `max_concurrent` and cached) with `well_known_asn_org` fallback.
+pub fn Enricher.enrich_bgp_table(
+    enricher: Enricher,
+    move table: lg.core.BgpTable,
+    now_unix: i64,
+) -> lg.core.BgpTable needs { net.dns.Dns } {
+    let cfg: lg.core.EnrichmentConfig = enricher.current_config()
+    if !cfg.asn_cymru_enabled {
+        return annotate_bgp_graph(move table)
+    }
+    let max_lookups: u64 = if cfg.max_concurrent == 0u64 { 8u64 } else { cfg.max_concurrent * 2u64 }
+    let lookups: u64 = 0u64
+    for i in 0..table.graph.nodes.len() {
+        if !table.graph.nodes[i].org.is_empty() { continue }
+        let asn: u32 = table.graph.nodes[i].asn
+        if lookups < max_lookups {
+            lookups += 1u64
+            let org: str = enricher.lookup_asn_org(asn, now_unix)
+            if !org.is_empty() {
+                table.graph.nodes[i].org = org
+            }
+        } else {
+            let wk: str = well_known_asn_org(asn)
+            if !wk.is_empty() {
+                table.graph.nodes[i].org = wk
             }
         }
     }
@@ -172,80 +538,518 @@ pub fn annotate_traceroute_hops_well_known(
     move trace
 }
 
-/// Enriches missing traceroute hop hostnames via bounded PTR lookups over `net.dns`, strictly
-/// skipping non-public addresses and preserving router-provided hostnames.
+/// Enriches missing traceroute hop hostnames via bounded PTR lookups AND missing public hop
+/// ASNs/Orgs via Team Cymru DNS `TXT` lookups over `net.dns`, strictly skipping non-public
+/// addresses and preserving router-provided hostnames.
 pub fn Enricher.enrich_traceroute(
     enricher: Enricher,
     move trace: lg.core.TracerouteResult,
     now_unix: i64,
 ) -> lg.core.TracerouteResult needs { net.dns.Dns } {
-    if !enricher.config.ptr_enabled {
-        return move trace
-    }
-    let server_opt: Option<std.sys.SocketAddr> = if enricher.config.dns_server.is_empty() {
-        .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([1u8, 1u8, 1u8, 1u8]), 53u16))
-    } else {
-        match try std.sys.SocketAddr.parse_bytes(enricher.config.dns_server) {
-            .Ok(sa) => .Some(sa),
-            .Err(_) => .None,
-        }
-    }
-    let .Some(dns_addr) = server_opt else { return move trace }
-    let opts: net.dns.QueryOptions = net.dns.QueryOptions {
-        server: dns_addr,
-        timeout_ms: enricher.config.timeout_ms,
-    }
+    let cfg: lg.core.EnrichmentConfig = enricher.current_config()
+    let opts_opt: Option<net.dns.QueryOptions> = resolve_dns_query_options(cfg)
+    let max_lookups: u64 = if cfg.max_concurrent == 0u64 { 8u64 } else { cfg.max_concurrent * 2u64 }
 
-    let lookups_done: u64 = 0u64
-    let max_lookups: u64 = if enricher.config.max_concurrent == 0u64 { 8u64 } else { enricher.config.max_concurrent * 2u64 }
+    if cfg.ptr_enabled {
+        if opts_opt is .Some(opts) {
+            let lookups_done: u64 = 0u64
+            for i in 0..trace.hops.len() {
+                if !trace.hops[i].hostname.is_empty() { continue }
+                let ip_s: str = trace.hops[i].responder.clone()
+                if !lg.core.is_public_unicast_str(ip_s) { continue }
 
-    for i in 0..trace.hops.len() {
-        if !trace.hops[i].hostname.is_empty() { continue }
-        let ip_s: str = trace.hops[i].responder.clone()
-        if !lg.core.is_public_unicast_str(ip_s) { continue }
-
-        // Check in-memory PTR cache first.
-        let cached_opt: Option<str> = std.sync.Mutex.with<EnrichState, Option<str>>(
-            enricher.state,
-            |mut st: EnrichState| -> Option<str> {
-                match st.ptr_cache.lookup(ip_s) {
-                    .Some(entry) if entry.expires_unix > now_unix => .Some(entry.hostname.clone()),
-                    _ => .None,
+                let cached_opt: Option<str> = std.sync.Mutex.with<EnrichState, Option<str>>(
+                    enricher.state,
+                    |mut st: EnrichState| -> Option<str> {
+                        match st.ptr_cache.lookup(ip_s) {
+                            .Some(entry) if entry.expires_unix > now_unix => .Some(entry.hostname.clone()),
+                            _ => .None,
+                        }
+                    },
+                )
+                if cached_opt is .Some(h) {
+                    trace.hops[i].hostname = h
+                    continue
                 }
-            },
-        )
-        if cached_opt is .Some(h) {
-            trace.hops[i].hostname = h
-            continue
-        }
 
-        if lookups_done >= max_lookups { break }
-        lookups_done += 1u64
+                if lookups_done >= max_lookups { break }
+                lookups_done += 1u64
 
-        let ptr_opt: Option<str> = match try std.sys.IpAddr.parse(ip_s) {
-            .Ok(.V4(v4)) => match try net.dns.lookup_ptr_v4(opts, v4) {
-                .Ok(res) => res,
-                .Err(_) => .None,
-            },
-            .Ok(.V6(v6)) => match try net.dns.lookup_ptr_v6(opts, v6) {
-                .Ok(res) => res,
-                .Err(_) => .None,
-            },
-            .Err(_) => .None,
-        }
-        let resolved: str = ptr_opt ?? ""
-        if !resolved.is_empty() {
-            trace.hops[i].hostname = resolved.clone()
-        }
-        let _ = std.sync.Mutex.with<EnrichState, ()>(enricher.state, |mut st: EnrichState| -> () {
-            if st.ptr_cache.len() > 4096u64 {
-                st.ptr_cache = Map.new()
+                let ptr_opt: Option<str> = match try std.sys.IpAddr.parse(ip_s) {
+                    .Ok(.V4(v4)) => match try net.dns.lookup_ptr_v4(opts, v4) {
+                        .Ok(res) => res,
+                        .Err(_) => .None,
+                    },
+                    .Ok(.V6(v6)) => match try net.dns.lookup_ptr_v6(opts, v6) {
+                        .Ok(res) => res,
+                        .Err(_) => .None,
+                    },
+                    .Err(_) => .None,
+                }
+                let resolved: str = ptr_opt ?? ""
+                if !resolved.is_empty() {
+                    trace.hops[i].hostname = resolved.clone()
+                }
+                let _ = std.sync.Mutex.with<EnrichState, ()>(enricher.state, |mut st: EnrichState| -> () {
+                    if st.ptr_cache.len() > 4096u64 {
+                        st.ptr_cache = Map.new()
+                    }
+                    st.ptr_cache.insert(ip_s, CachedPtr {
+                        hostname: resolved,
+                        expires_unix: now_unix + 300i64,
+                    })
+                })
             }
-            st.ptr_cache.insert(ip_s, CachedPtr {
-                hostname: resolved,
-                expires_unix: now_unix + 300i64,
-            })
-        })
+        }
+    }
+
+    if cfg.asn_cymru_enabled {
+        let asn_lookups: u64 = 0u64
+        for i in 0..trace.hops.len() {
+            let ip_s: str = trace.hops[i].responder.clone()
+            if !lg.core.is_public_unicast_str(ip_s) { continue }
+            if trace.hops[i].asn.is_none() && asn_lookups < max_lookups {
+                if (try std.sys.IpAddr.parse(ip_s)) is .Ok(ip) {
+                    asn_lookups += 1u64
+                    if enricher.lookup_ip_origin_asn(ip, now_unix) is .Some(asn) {
+                        trace.hops[i].asn = .Some(asn)
+                    }
+                }
+            }
+            if trace.hops[i].asn is .Some(asn) && trace.hops[i].org.is_empty() {
+                trace.hops[i].org = enricher.lookup_asn_org(asn, now_unix)
+            }
+        }
     }
     move trace
+}
+
+// ---------------------------------------------------------------------------
+// Validated Public-Only WHOIS & RDAP Enrichment (`/api/v1/whois`)
+// ---------------------------------------------------------------------------
+
+/// Validates a `/api/v1/whois?q=...` query: accepts positive 32-bit ASNs (`AS13335` or `13335`),
+/// publicly routable unicast IPv4/IPv6 addresses, or publicly routable IPv4/IPv6 CIDR prefixes.
+/// Rejects private/RFC1918/loopback/reserved ranges and WHOIS server flags (`-h ...`).
+pub fn validate_whois_target(raw: str) -> ValidatedWhoisTarget fails { lg.core.Error } {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > 64u64 {
+        fail .Validation { field: "q", message: "Query 'q' must be an ASN, public IP address, or public CIDR prefix." }
+    }
+    let lower: str = std.text.ascii_lower_str(trimmed)
+    if lower.starts_with("as") && lower.len() > 2u64 {
+        if parse_u32_strict(lower[2u64..lower.len()]) is .Some(asn) {
+            return .Asn(asn)
+        }
+        fail .Validation { field: "q", message: "Invalid ASN '${trimmed}' (expected AS1..AS4294967295)." }
+    }
+    if parse_u32_strict(trimmed) is .Some(asn) {
+        return .Asn(asn)
+    }
+
+    if trimmed.contains("/") {
+        if (try net.prefix.Ipv4Prefix.parse(trimmed)) is .Ok(p4) {
+            let net_s: str = std.text.show(p4.network())
+            if !lg.core.is_public_unicast_str(net_s) {
+                fail .Validation { field: "q", message: "WHOIS lookup is restricted to publicly routable prefixes." }
+            }
+            return .Prefix(.V4(p4))
+        }
+        if (try net.prefix.Ipv6Prefix.parse(trimmed)) is .Ok(p6) {
+            let net_s: str = std.text.show(p6.network())
+            if !lg.core.is_public_unicast_str(net_s) {
+                fail .Validation { field: "q", message: "WHOIS lookup is restricted to publicly routable prefixes." }
+            }
+            return .Prefix(.V6(p6))
+        }
+        fail .Validation { field: "q", message: "Invalid CIDR prefix '${trimmed}'." }
+    }
+
+    if (try std.sys.IpAddr.parse(trimmed)) is .Ok(ip) {
+        let canon_s: str = std.text.show(ip)
+        if !lg.core.is_public_unicast_str(canon_s) {
+            fail .Validation { field: "q", message: "WHOIS lookup is restricted to publicly routable IP addresses." }
+        }
+        return .Ip(ip)
+    }
+
+    fail .Validation {
+        field: "q",
+        message: "WHOIS target must be a valid ASN (e.g. AS13335), public IP, or public CIDR prefix.",
+    }
+}
+
+priv fn whois_target_canonical(t: ValidatedWhoisTarget) -> (str, str, str) {
+    match t {
+        .Asn(asn) => ("AS${asn}", "asn", "AS${asn}"),
+        .Ip(ip) => {
+            let s: str = std.text.show(ip)
+            (s.clone(), "ip", s)
+        },
+        .Prefix(pfx) => {
+            let s: str = match pfx {
+                .V4(p4) => "${std.text.show(p4.network())}/${p4.len()}",
+                .V6(p6) => "${std.text.show(p6.network())}/${p6.len()}",
+            }
+            (s.clone(), "prefix", s)
+        },
+    }
+}
+
+priv fn extract_rdap_entity_org(entities: [net.whois.RdapEntity]) -> str {
+    for i in 0..entities.len() {
+        if entities[i].vcard is .Some(vc) {
+            if vc.org is .Some(o) && !o.trim().is_empty() { return o.trim().clone() }
+            if vc.fn_name is .Some(fn_s) && !fn_s.trim().is_empty() { return fn_s.trim().clone() }
+        }
+        if !entities[i].entities.is_empty() {
+            let nested: str = extract_rdap_entity_org(entities[i].entities.view_of())
+            if !nested.is_empty() { return nested }
+        }
+    }
+    ""
+}
+
+priv fn extract_rdap_updated(events: [net.whois.RdapEvent]) -> str {
+    for i in 0..events.len() {
+        if std.text.eq_ignore_ascii_case(events[i].event_action, "last changed")
+            || std.text.eq_ignore_ascii_case(events[i].event_action, "registration")
+        {
+            return events[i].event_date.clone()
+        }
+    }
+    if !events.is_empty() { events[0].event_date.clone() } else { "" }
+}
+
+priv fn format_rdap_summary_raw(res: WhoisLookupResult) -> str {
+    let out: str = "RDAP Object (${res.server})\n"
+    if !res.handle.is_empty() { out.push("Handle:       ${res.handle}\n") }
+    if !res.name.is_empty() { out.push("Name:         ${res.name}\n") }
+    if !res.org_name.is_empty() { out.push("Organization: ${res.org_name}\n") }
+    if !res.country.is_empty() { out.push("Country:      ${res.country}\n") }
+    if !res.net_range.is_empty() { out.push("NetRange:     ${res.net_range}\n") }
+    if !res.cidrs.is_empty() { out.push("CIDR:         ${std.text.join(res.cidrs, ", ")}\n") }
+    if !res.updated.is_empty() { out.push("Updated:      ${res.updated}\n") }
+    out
+}
+
+priv fn lookup_via_rdap(
+    base_url: str,
+    timeout_ms: u32,
+    target: ValidatedWhoisTarget,
+    canon_query: str,
+    kind_label: str,
+) -> Result<WhoisLookupResult, net.whois.Error> needs { http.Client, std.sys.Clock } {
+    let t_ms: u64 = if timeout_ms == 0u32 { 5_000u64 } else { timeout_ms.to_u64() }
+    let scheme_pol: net.whois.SchemePolicy = if std.text.ascii_lower_str(base_url).starts_with("http://") {
+        .AllowHttpFallback
+    } else {
+        .HttpsOnly
+    }
+    let client: net.whois.RdapClient = net.whois.RdapClient.with_config(
+        net.whois.BootstrapTable.new(),
+        net.whois.RdapConfig {
+            timeout: http.ClientTimeout {
+                connect_ms: t_ms,
+                headers_ms: t_ms,
+                total_ms: t_ms * 2u64,
+                idle_ms: t_ms,
+            },
+            max_response_bytes: 1_048_576u64,
+            scheme_policy: scheme_pol,
+            user_agent: .Some("blood-lg/${lg.core.VERSION}"),
+        },
+    )
+    let rdap_q: net.whois.RdapQuery = match target {
+        .Asn(a) => .Autnum(a),
+        .Ip(ip) => .Ip(ip),
+        .Prefix(p) => .Prefix(p),
+    }
+    let obj: net.whois.RdapObject = match try client.lookup_at(base_url, rdap_q) {
+        .Ok(o) => o,
+        .Err(e) => return .Err(e),
+    }
+    let cidrs: Vec<str> = []
+    for i in 0..obj.cidrs.len() {
+        let c_s: str = obj.cidrs[i].to_cidr_str()
+        if !c_s.is_empty() { cidrs.push(c_s) }
+    }
+    let net_range: str = match (obj.start_address, obj.end_address) {
+        (.Some(s), .Some(e)) => "${s} - ${e}",
+        (.Some(s), .None) => s.clone(),
+        _ => "",
+    }
+    let org_from_vcard: str = match obj.vcard {
+        .Some(vc) => match vc.org {
+            .Some(o) => o.clone(),
+            .None => match vc.fn_name {
+                .Some(f) => f.clone(),
+                .None => "",
+            },
+        },
+        .None => "",
+    }
+    let obj_name: str = match obj.name { .Some(nm) => nm.clone(), .None => "" }
+    let org_name: str = if !org_from_vcard.is_empty() {
+        org_from_vcard
+    } else {
+        let ent_org: str = extract_rdap_entity_org(obj.entities.view_of())
+        if !ent_org.is_empty() { ent_org } else { obj_name.clone() }
+    }
+    let origins: Vec<str> = match target {
+        .Asn(a) => ["AS${a}"],
+        _ => match obj.start_autnum {
+            .Some(a) => ["AS${a}"],
+            .None => [],
+        },
+    }
+    let srv_s: str = match obj.port43 { .Some(p) => p.clone(), .None => base_url.clone() }
+    let hdl_s: str = match obj.handle { .Some(h) => h.clone(), .None => "" }
+    let cc_s: str = match obj.country { .Some(c) => c.clone(), .None => "" }
+    let out: WhoisLookupResult = WhoisLookupResult {
+        query: canon_query.clone(),
+        kind: kind_label.clone(),
+        source: "rdap",
+        server: srv_s,
+        handle: hdl_s,
+        name: obj_name,
+        org_name,
+        country: cc_s,
+        net_range,
+        cidrs,
+        origin_asns: origins,
+        updated: extract_rdap_updated(obj.events.view_of()),
+    }
+    out.raw = format_rdap_summary_raw(out)
+    .Ok(out)
+}
+
+priv fn truncate_whois_raw(raw: str, max_bytes: u64) -> str {
+    let b: [u8] = raw
+    if b.len() <= max_bytes {
+        return raw.clone()
+    }
+    let end: u64 = raw.floor_char_boundary(max_bytes)
+    let cut: str = raw[0u64..end].clone()
+    "${cut}\n... [truncated]"
+}
+
+priv fn build_demo_whois_result(
+    target: ValidatedWhoisTarget,
+    canon_query: str,
+    kind_label: str,
+) -> WhoisLookupResult {
+    match target {
+        .Asn(asn) => {
+            let org: str = {
+                let wk: str = well_known_asn_org(asn)
+                if wk.is_empty() { "Autonomous System AS${asn}" } else { wk }
+            }
+            WhoisLookupResult {
+                query: canon_query.clone(),
+                kind: kind_label.clone(),
+                source: "demo",
+                server: "demo.whois.blood-lg.invalid",
+                handle: "AS${asn}",
+                name: "AS${asn}-NET",
+                org_name: org.clone(),
+                country: "AU",
+                origin_asns: ["AS${asn}"],
+                updated: "2027-01-01",
+                raw: "ASNumber:       ${asn}\nASName:         AS${asn}-NET\nOrgName:        ${org}\nCountry:        AU\nSource:         DEMO\n",
+            }
+        },
+        .Ip(ip) => {
+            let asn_opt: Option<u32> = well_known_ip_asn(ip)
+            let asn_str: str = match asn_opt { .Some(a) => "AS${a}", .None => "AS65000" }
+            let org: str = match asn_opt { .Some(a) => well_known_asn_org(a), .None => "Demo Public Network" }
+            WhoisLookupResult {
+                query: canon_query.clone(),
+                kind: kind_label.clone(),
+                source: "demo",
+                server: "demo.whois.blood-lg.invalid",
+                handle: "NET-${canon_query}",
+                name: "DEMO-PUBLIC-NET",
+                org_name: org.clone(),
+                country: "US",
+                cidrs: [canon_query.clone()],
+                origin_asns: [asn_str.clone()],
+                updated: "2027-01-01",
+                raw: "NetName:        DEMO-PUBLIC-NET\nOrgName:        ${org}\nOriginAS:       ${asn_str}\nQuery:          ${canon_query}\nSource:         DEMO\n",
+            }
+        },
+        .Prefix(pfx) => {
+            let ip: std.sys.IpAddr = match pfx {
+                .V4(p4) => .V4(p4.network()),
+                .V6(p6) => .V6(p6.network()),
+            }
+            let asn_opt: Option<u32> = well_known_ip_asn(ip)
+            let asn_str: str = match asn_opt { .Some(a) => "AS${a}", .None => "AS65000" }
+            let org: str = match asn_opt { .Some(a) => well_known_asn_org(a), .None => "Demo Routed Prefix" }
+            WhoisLookupResult {
+                query: canon_query.clone(),
+                kind: kind_label.clone(),
+                source: "demo",
+                server: "demo.whois.blood-lg.invalid",
+                handle: canon_query.clone(),
+                name: "DEMO-PREFIX",
+                org_name: org.clone(),
+                country: "US",
+                cidrs: [canon_query.clone()],
+                origin_asns: [asn_str.clone()],
+                updated: "2027-01-01",
+                raw: "route:          ${canon_query}\ndescr:          ${org}\norigin:         ${asn_str}\nsource:         DEMO\n",
+            }
+        },
+    }
+}
+
+/// Executes a cached, public-only WHOIS / RDAP lookup for `raw_query` (`AS<N>`, `<ip>`, or `<cidr>`).
+pub fn Enricher.lookup_whois(
+    enricher: Enricher,
+    raw_query: str,
+    demo_mode: bool,
+    now_unix: i64,
+) -> WhoisLookupResult needs { net.whois.Transport, http.Client, std.sys.Clock } fails { lg.core.Error } {
+    let target: ValidatedWhoisTarget = validate_whois_target(raw_query)?
+    let (canon_query, kind_label, wire_query): (str, str, str) = whois_target_canonical(target)
+
+    let (cached_opt, cfg): (Option<WhoisLookupResult>, lg.core.EnrichmentConfig) =
+        std.sync.Mutex.with<EnrichState, (Option<WhoisLookupResult>, lg.core.EnrichmentConfig)>(
+            enricher.state,
+            |mut st: EnrichState| -> (Option<WhoisLookupResult>, lg.core.EnrichmentConfig) {
+                let hit: Option<WhoisLookupResult> = match st.whois_cache.lookup(canon_query) {
+                    .Some(entry) if entry.expires_unix > now_unix => {
+                        let copy: WhoisLookupResult = entry.result.clone()
+                        copy.cached = true
+                        .Some(copy)
+                    },
+                    _ => .None,
+                }
+                (hit, st.config.clone())
+            },
+        )
+    if cached_opt is .Some(hit) {
+        return hit
+    }
+
+    if demo_mode {
+        return build_demo_whois_result(target, canon_query, kind_label)
+    }
+
+    // 1. Optional HTTPS RDAP path when `enrichment.rdap_base_url` is configured.
+    if !cfg.rdap_base_url.is_empty() {
+        match lookup_via_rdap(cfg.rdap_base_url, cfg.timeout_ms, target, canon_query, kind_label) {
+            .Ok(rdap_res) => {
+                let _ = std.sync.Mutex.with<EnrichState, ()>(enricher.state, |mut st: EnrichState| -> () {
+                    if st.whois_cache.len() > 2048u64 {
+                        st.whois_cache = Map.new()
+                    }
+                    st.whois_cache.insert(canon_query.clone(), CachedWhois {
+                        result: rdap_res.clone(),
+                        expires_unix: now_unix + 600i64,
+                    })
+                })
+                return rdap_res
+            },
+            .Err(rdap_err) => {
+                if cfg.whois_server.is_empty() {
+                    if rdap_err.is_not_found() {
+                        fail .NotFound { kind: "WHOIS/RDAP Object", name: canon_query }
+                    }
+                }
+            },
+        }
+    }
+
+    // 2. RFC 3912 Port 43 WHOIS path with fail-closed public-only referral chasing.
+    let start_host: str = if cfg.whois_server.is_empty() {
+        net.whois.IANA_WHOIS
+    } else {
+        cfg.whois_server.clone()
+    }
+    let start_server: net.whois.Server = match net.whois.parse_referral_target(start_host) {
+        .Some(s) => s,
+        .None => net.whois.Server.new(start_host),
+    }
+    let whois_client: net.whois.Client = net.whois.Client.with_config(net.whois.Config {
+        default_server: start_server,
+        timeout_ms: if cfg.timeout_ms == 0u32 { 5_000u32 } else { cfg.timeout_ms },
+        max_response_bytes: 262_144u64,
+        max_referrals: 4u32,
+        referrals: .Follow,
+        referral_scope: .PublicOnly,
+        referral_ports: .StandardOnly,
+    })
+    let resp: net.whois.Response = whois_client.query(wire_query) catch {
+        e => fail .Io { detail: "WHOIS lookup failed: ${std.text.show(e)}" }
+    }
+
+    let org_raw: str = resp.parsed.org_name.clone()
+        ?? resp.parsed.first("as-name")
+        ?? resp.parsed.first("asname")
+        ?? resp.parsed.first("descr")
+        ?? ""
+    let org_final: str = if !org_raw.is_empty() {
+        org_raw
+    } else {
+        match target {
+            .Asn(a) => well_known_asn_org(a),
+            _ => "",
+        }
+    }
+    let handle_s: str = resp.parsed.first("aut-num")
+        ?? resp.parsed.first("asnumber")
+        ?? resp.parsed.net_name.clone()
+        ?? canon_query.clone()
+    let name_s: str = resp.parsed.net_name.clone()
+        ?? resp.parsed.first("asname")
+        ?? resp.parsed.first("as-name")
+        ?? ""
+    let origins: Vec<str> = if !resp.parsed.origin_as.is_empty() {
+        resp.parsed.origin_as.clone()
+    } else if !resp.parsed.origins.is_empty() {
+        resp.parsed.origins.clone()
+    } else {
+        match target {
+            .Asn(a) => ["AS${a}"],
+            _ => [],
+        }
+    }
+    let cidrs: Vec<str> = if !resp.parsed.cidrs.is_empty() {
+        resp.parsed.cidrs.clone()
+    } else {
+        resp.parsed.routes.clone()
+    }
+    let country_s: str = resp.parsed.country.clone() ?? ""
+    let net_range_s: str = resp.parsed.net_range.clone() ?? ""
+    let updated_s: str = resp.parsed.updated_date.clone() ?? ""
+
+    let out: WhoisLookupResult = WhoisLookupResult {
+        query: canon_query.clone(),
+        kind: kind_label.clone(),
+        source: "whois",
+        server: resp.server.host.clone(),
+        handle: handle_s,
+        name: name_s,
+        org_name: org_final,
+        country: country_s,
+        net_range: net_range_s,
+        cidrs,
+        origin_asns: origins,
+        updated: updated_s,
+        cached: false,
+        raw: truncate_whois_raw(resp.raw, 32_768u64),
+    }
+
+    let _ = std.sync.Mutex.with<EnrichState, ()>(enricher.state, |mut st: EnrichState| -> () {
+        if st.whois_cache.len() > 2048u64 {
+            st.whois_cache = Map.new()
+        }
+        st.whois_cache.insert(canon_query, CachedWhois {
+            result: out.clone(),
+            expires_unix: now_unix + 600i64,
+        })
+    })
+    out
 }

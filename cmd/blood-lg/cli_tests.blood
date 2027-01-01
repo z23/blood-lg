@@ -2,43 +2,37 @@
 namespace blood_lg
 
 test "parse_cli_args handles serve, demo, check, test, help, and version" {
-    assert parse_cli_args([]) == .Ok(.Help)
-    assert parse_cli_args(["--help"]) == .Ok(.Help)
-    assert parse_cli_args(["-v"]) == .Ok(.Version)
+    assert parse_cli_args([])? == .Help
+    assert parse_cli_args(["--help"])? == .Help
+    assert parse_cli_args(["-v"])? == .Version
 
-    assert parse_cli_args(["serve", "--demo", "--bind", "127.0.0.1:9000"]) == .Ok(
-        .Serve {
-            config_path: .None,
-            bind_override: .Some("127.0.0.1:9000"),
-            demo: true,
-        },
-    )
+    assert parse_cli_args(["serve", "--demo", "--bind", "127.0.0.1:9000"])? == .Serve {
+        config_path: .None,
+        bind_override: .Some("127.0.0.1:9000"),
+        demo: true,
+    }
 
-    assert parse_cli_args(["serve", "-c", "/etc/blood-lg.toml"]) == .Ok(
-        .Serve {
-            config_path: .Some("/etc/blood-lg.toml"),
-            bind_override: .None,
-            demo: false,
-        },
-    )
+    assert parse_cli_args(["serve", "-c", "/etc/blood-lg.toml"])? == .Serve {
+        config_path: .Some("/etc/blood-lg.toml"),
+        bind_override: .None,
+        demo: false,
+    }
 
-    assert parse_cli_args(["check", "--config", "examples/blood-lg.toml"]) == .Ok(
-        .Check { config_path: "examples/blood-lg.toml" },
-    )
+    assert parse_cli_args(["check", "--config", "examples/blood-lg.toml"])? == .Check {
+        config_path: "examples/blood-lg.toml",
+    }
 
-    assert parse_cli_args(["test", "-c", "blood-lg.toml", "syd-edge01", "--target", "8.8.8.8"]) == .Ok(
-        .TestDevice {
-            config_path: "blood-lg.toml",
-            device_id: "syd-edge01",
-            target: "8.8.8.8",
-        },
-    )
+    assert parse_cli_args(["test", "-c", "blood-lg.toml", "syd-edge01", "--target", "8.8.8.8"])? == .TestDevice {
+        config_path: "blood-lg.toml",
+        device_id: "syd-edge01",
+        target: "8.8.8.8",
+    }
 
     // Invalid invocations return clean usage errors.
-    assert parse_cli_args(["serve"]).is_err()
-    assert parse_cli_args(["check"]).is_err()
-    assert parse_cli_args(["test", "-c", "a.toml"]).is_err()
-    assert parse_cli_args(["unknown"]).is_err()
+    assert (try parse_cli_args(["serve"])).is_err()
+    assert (try parse_cli_args(["check"])).is_err()
+    assert (try parse_cli_args(["test", "-c", "a.toml"])).is_err()
+    assert (try parse_cli_args(["unknown"])).is_err()
 }
 
 test "run_cli help and version exit cleanly with 0" {
@@ -48,9 +42,59 @@ test "run_cli help and version exit cleanly with 0" {
         std.tasks.PoolTasks,
         pty.PtySys,
         net.dns.Dns.Mock([]),
+        lg.enrich.EmptyWhoisTransport,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        tls.Disabled,
     } {
         assert run_cli(["--version"]) == 0u8
         assert run_cli(["--help"]) == 0u8
         assert run_cli(["bogus-subcommand"]) == 2u8
+        assert run_cli(["check", "--config", "examples/blood-lg.toml"]) == 0u8
+    }
+}
+
+test "reload_runtime_config_file swaps valid TOML and rejects invalid TOML atomically" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-lg-reload-")?
+        defer {
+            let _ = try std.r#test.TempDir.close(move tmp)
+        }
+        let cfg_path: str = std.path.join(tmp.path(), "blood-lg.toml")
+        let init_cfg: lg.core.Config = lg.core.demo_config("127.0.0.1:0")
+        let store: lg.store.Store = lg.store.Store.open(":memory:")?
+        let engine: lg.exec.Engine = lg.exec.Engine.new(init_cfg)
+        engine.bmp.seed_demo(1_760_000_000i64)
+        let rt: lg.web.Runtime = lg.web.Runtime.new(init_cfg, move engine, move store, false)
+        defer lg.web.Runtime.close(move rt)
+
+        std.sys.write_text(cfg_path, "
+[site]
+title = \"Reloaded From Disk\"
+primary_asn = 65001
+
+[server]
+bind = \"127.0.0.1:9090\"
+metrics_token = \"tok-from-file\"
+
+[[device]]
+id = \"junos-pe1\"
+name = \"Juniper PE1\"
+platform = \"juniper_junos\"
+address = \"192.0.2.10\"
+")?
+
+        let dev_count: u64 = reload_runtime_config_file(rt, cfg_path)?
+        assert dev_count == 1u64
+        let snap1: lg.core.Config = rt.current_config()
+        assert snap1.site.title == "Reloaded From Disk"
+        assert snap1.server.metrics_token == .Some("tok-from-file")
+        // Bound address is preserved across reload; live BMP RIB routes remain intact!
+        assert snap1.server.bind == "127.0.0.1:0"
+        assert rt.engine.bmp.status().total_routes > 0u64
+
+        // Invalid TOML reload is rejected cleanly while keeping `Reloaded From Disk` active!
+        std.sys.write_text(cfg_path, "[server]\ntrust_forwarded_headers = true\ntrusted_proxies = []\n")?
+        assert (try reload_runtime_config_file(rt, cfg_path)).is_err()
+        assert rt.current_config().site.title == "Reloaded From Disk"
     }
 }

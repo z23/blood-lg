@@ -419,3 +419,552 @@ test "live bmp tcp collector accepts concurrent routers, matches peer ip and sys
         run_live_bmp_tcp_check(store, stop)?
     }
 }
+
+test "arista eapi json-rpc transport handles auth, enable, json/text cmds, and partial af errors" {
+    let dev: lg.core.DeviceConfig = lg.core.DeviceConfig {
+        id: "eos-eapi",
+        name: "Arista eAPI Spine",
+        platform: .AristaEos,
+        transport: .AristaEapi,
+        address: "198.51.100.26",
+        port: 443u16,
+        credential: lg.core.CredentialConfig {
+            username: "lguser",
+            password: .Some("s3cret"),
+            enable_secret: .Some("en4ble"),
+            auto_enable: true,
+        },
+    }
+    assert resolve_eapi_url(dev) == "https://198.51.100.26/command-api"
+
+    let eapi_bgp_reply: str = "{\"jsonrpc\":\"2.0\",\"id\":\"blood-lg\",\"result\":[{},{\"vrfs\":{\"default\":{\"vrf\":\"default\",\"routerId\":\"203.0.113.26\",\"asn\":\"65000\",\"bgpRouteEntries\":{\"1.1.1.0/24\":{\"maskLength\":24,\"totalPaths\":1,\"bgpRoutePaths\":[{\"asPathEntry\":{\"asPath\":\"65100 13335\"},\"localPreference\":200,\"med\":10,\"nextHop\":\"198.51.100.1\",\"routeType\":{\"origin\":\"IGP\",\"valid\":true,\"active\":true}}]}}}}}]}"
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty().with_route(
+        http.StubRoute.text(
+            http.Method.Post,
+            http.StubMatch.Url { url: "https://198.51.100.26/command-api" },
+            200u16,
+            eapi_bgp_reply,
+        ),
+    )
+
+    provide { http.Client.Stub(move stub_cfg) } {
+        let outs: Vec<str> = run_eapi_commands(dev, ["show ip bgp 1.1.1.0/24 | json"], .Strict)?
+        assert outs.len() == 1u64
+        assert outs[0].contains("\"bgpRouteEntries\"")
+
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        // Basic base64("lguser:s3cret") == "bGd1c2VyOnMzY3JldA=="
+        assert reqs[0].headers.get("Authorization") == .Some("Basic bGd1c2VyOnMzY3JldA==")
+        match reqs[0].body {
+            .Json { data } => {
+                assert data.contains("\"method\":\"runCmds\"")
+                assert data.contains("\"input\":\"en4ble\"")
+                assert data.contains("\"show ip bgp 1.1.1.0/24\"")
+                assert !data.contains("| json")
+                assert data.contains("\"format\":\"json\"")
+            },
+            _ => assert false,
+        }
+
+        // HTTP 401 maps to sanitized `DeviceAuth`.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(
+            http.Method.Post,
+            http.StubMatch.Any,
+            401u16,
+            "Unauthorized",
+        )
+        match try run_eapi_commands(dev, ["show ip bgp 1.1.1.0/24 | json"], .Strict) {
+            .Err(.DeviceAuth { .. }) => (),
+            _ => assert false,
+        }
+
+        // JSON-RPC error maps to `DeviceCommand`.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(
+            http.Method.Post,
+            http.StubMatch.Any,
+            200u16,
+            "{\"jsonrpc\":\"2.0\",\"id\":\"blood-lg\",\"error\":{\"code\":1002,\"message\":\"invalid command\"}}",
+        )
+        match try run_eapi_commands(dev, ["show ipv6 bgp regexp _13335$ | json"], .Strict) {
+            .Err(.DeviceCommand { .. }) => (),
+            _ => assert false,
+        }
+    }
+}
+
+test "engine dispatches multi-vendor structured bgp queries with rpki overlay" {
+    let cfg: lg.core.Config = lg.core.Config {
+        site: lg.core.SiteConfig { primary_asn: 65000u32 },
+        rpki: lg.core.RpkiConfig { enabled: true, aspa_enabled: true },
+        devices: [
+            lg.core.DeviceConfig {
+                id: "frr1",
+                name: "FRR Core",
+                platform: .Frr,
+                address: "198.51.100.22",
+                bgp_source: .Cli,
+            },
+        ],
+    }
+    let engine: Engine = Engine.new(cfg)
+    defer Engine.close(move engine)
+    engine.rpki.seed_demo(1_760_000_000i64)
+
+    let frr_json: str = "{\"prefix\":\"1.1.1.0/24\",\"prefixLen\":24,\"paths\":[{\"aspath\":{\"string\":\"65100 13335\"},\"origin\":\"IGP\",\"metric\":10,\"locPrf\":200,\"valid\":true,\"bestpath\":{\"overall\":true},\"nexthops\":[{\"ip\":\"198.51.100.1\",\"used\":true}]}]}"
+    let mocks: Vec<MockCliReply> = [
+        MockCliReply { command: "show bgp ipv4 unicast 1.1.1.0/24 json", output: frr_json },
+    ]
+    provide { std.sys.Host, DeviceCli.Mock(mocks) } {
+        let resp: lg.core.QueryResponse = execute_query(engine, cfg, lg.core.QueryRequest {
+            location: "frr1",
+            query_type: "bgp_route",
+            targets: ["1.1.1.0/24"],
+        })?
+        assert resp.data_source == "frr_cli"
+        match resp.payload {
+            .Bgp { table } => {
+                assert table.source == "frr_cli"
+                assert table.routes.len() == 1u64
+                assert table.routes[0].rov == .Valid
+                assert table.routes[0].aspa == .Valid
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "ssh session pool reuses warm pty sessions, streams lines live, and flushes cleanly" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let sh_profile: net.cli.PlatformProfile = net.cli.PlatformProfile {
+            name: "test_sh",
+            prompt_pattern: "(?m)^LGPROMPT# $",
+            on_open_commands: [],
+            error_markers: ["SYNTAX_ERR:"],
+            exit_command: "exit",
+            newline: "\n",
+        }
+        let fake_router_sh: str = r#"stty -echo 2>/dev/null || true; printf 'LGPROMPT# '; while IFS= read -r cmd; do cmd=$(printf '%s' "$cmd" | tr -d '\r'); case "$cmd" in exit) exit 0 ;; 'show pid') echo "PID=$$" ;; 'traceroute 1.1.1.1') printf ' 1  203.0.113.1  0.70 ms\n'; sleep 0.02; printf ' 2  1.1.1.1  1.40 ms\n' ;; *) echo "SYNTAX_ERR: $cmd" ;; esac; printf 'LGPROMPT# '; done"#
+        let pool: SshSessionPool = SshSessionPool.with_local_command(
+            "/bin/sh",
+            ["-c", fake_router_sh],
+            sh_profile,
+        )
+        let metrics: SshPoolMetrics = SshPoolMetrics.new()
+        defer SshSessionPool.close(move pool, metrics)
+
+        let dev: lg.core.DeviceConfig = lg.core.DeviceConfig {
+            id: "sh-dev",
+            name: "Local PTY Router",
+            platform: .Bird,
+            address: "127.0.0.1",
+            ssh_pool_max_idle: 2u64,
+            ssh_pool_ttl_secs: 300u64,
+            timeout_secs: 5u64,
+        }
+
+        let r1: Vec<str> = pool.run_commands(metrics, dev, ["show pid"], .Strict)?
+        let snap1: SshPoolSnapshot = metrics.snapshot()
+        assert snap1.misses == 1u64
+        assert snap1.hits == 0u64
+        assert snap1.idle_sessions == 1u64
+
+        // Second command checks out the exact same warm PTY child PID!
+        let r2: Vec<str> = pool.run_commands(metrics, dev, ["show pid"], .Strict)?
+        let snap2: SshPoolSnapshot = metrics.snapshot()
+        assert snap2.hits == 1u64
+        assert r1[0].trim() == r2[0].trim()
+
+        // Incremental streaming emits lines live over `Channel<str>` and keeps the session pooled!
+        let line_ch: std.sync.Channel<str> = std.sync.Channel.new<str>(16u64)
+        defer std.sync.Channel.release<str>(move line_ch)
+        let r3: Vec<str> = pool.run_commands_streaming(
+            metrics,
+            dev,
+            ["traceroute 1.1.1.1"],
+            .Strict,
+            line_ch,
+        )?
+        assert r3.len() == 1u64
+        let streamed: Vec<str> = []
+        while line_ch.try_recv() is .Ok(ln) {
+            if !ln.trim().is_empty() { streamed.push(ln) }
+        }
+        assert streamed.len() == 2u64
+        assert streamed[0].contains("203.0.113.1")
+        assert streamed[1].contains("1.1.1.1")
+        assert metrics.snapshot().hits == 2u64
+        assert metrics.snapshot().idle_sessions == 1u64
+
+        // `flush` drains all idle sessions so the next command opens a fresh session.
+        pool.flush(metrics)
+        assert metrics.snapshot().idle_sessions == 0u64
+        let r4: Vec<str> = pool.run_commands(metrics, dev, ["show pid"], .Strict)?
+        assert metrics.snapshot().misses == 2u64
+        assert r4[0].trim() != r1[0].trim()
+    }
+}
+
+test "bmp peer summary tracking and longer-prefixes RIB coverage search" {
+    let bmp: BmpRibStore = BmpRibStore.new(lg.core.BmpConfig {})
+    defer BmpRibStore.close(move bmp)
+
+    bmp.seed_demo(1700010000i64)
+    let cf: lg.core.CommunityFilterConfig = lg.core.CommunityFilterConfig {}
+
+    // 1. `query_peers` inspects live seeded BMP peers and per-family prefix counts.
+    let peers_all: lg.core.BgpPeerTable = bmp.query_peers("198.51.100.11", "all", "default", 1700010000i64)?
+    assert peers_all.total_peers >= 4u64
+    assert peers_all.established_peers >= 4u64
+
+    let peers_v6: lg.core.BgpPeerTable = bmp.query_peers("198.51.100.11", "ipv6", "default", 1700010000i64)?
+    assert peers_v6.total_peers == 1u64
+    assert peers_v6.peers[0].prefixes_v6 == 1u64
+
+    // 2. Add a second more-specific prefix under 1.1.0.0/16 and run `.LongerPrefixes` search.
+    let peer_ip: std.sys.IpAddr = std.sys.IpAddr.parse("198.51.100.1")?
+    let rid: std.sys.Ipv4Addr = std.sys.Ipv4Addr.parse("198.51.100.1")?
+    bmp.upsert_route("198.51.100.11", 65000u32, "syd-edge01.as65000.net", net.bgp.RibRoute {
+        prefix: net.bgp.Prefix.v4(1u8, 1u8, 2u8, 0u8, 24u8),
+        peer_ip,
+        peer_bgp_id: rid,
+        next_hop: .Some(peer_ip),
+        as_path: [net.bgp.AsSegment { kind: .AsSequence, asns: [65100u32, 13335u32] }],
+        local_pref: 200u32,
+    }, 1700010000i64)
+
+    let longer_tbl: lg.core.BgpTable = bmp.query_bgp_with_mode(
+        "198.51.100.11",
+        .BgpRoute,
+        "1.1.0.0/16",
+        .LongerPrefixes,
+        "default",
+        1700010060i64,
+        cf,
+    )?
+    // Both 1.1.1.0/24 (3 paths) and 1.1.2.0/24 (1 path) are covered by 1.1.0.0/16; 8.8.8.0/24 is excluded!
+    assert longer_tbl.routes.len() == 4u64
+    for i in 0..longer_tbl.routes.len() {
+        assert longer_tbl.routes[i].prefix.starts_with("1.1.")
+    }
+}
+
+priv fn run_fake_bgp_route_server(
+    listener_ch: std.sync.Channel<std.os.Fd>,
+    done_ch: std.sync.Channel<()>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Ok(srv_listener) = listener_ch.try_recv() else { return }
+    let .Ok(accepted_fd) = (try std.sys.Net.accept(srv_listener)) else {
+        std.sys.Net.close_quiet(move srv_listener)
+        return
+    }
+    std.sys.Net.close_quiet(move srv_listener)
+    let .Ok(rs_id) = (try std.sys.Ipv4Addr.parse("198.51.100.77")) else {
+        std.sys.Net.close_quiet(move accepted_fd)
+        return
+    }
+    let srv_cfg: net.bgp.SessionConfig = net.bgp.SessionConfig {
+        local_asn: 65100u32,
+        peer_asn: 65000u32,
+        local_bgp_id: rs_id,
+        hold_time: 90u16,
+        families: [net.bgp.AddressFamily { afi: .Ipv4, safi: .Unicast }],
+        enable_four_byte_asn: true,
+    }
+    let .Ok(srv_peer) = (try net.bgp.io.BgpPeer.from_fd(move accepted_fd, srv_cfg)) else {
+        return
+    }
+    if (try srv_peer.establish(5_000u32)).is_err() {
+        net.bgp.io.BgpPeer.close(move srv_peer)
+        return
+    }
+    if (try std.sys.Ipv4Addr.parse("198.51.100.77")) is .Ok(nh4) {
+        let upd: net.bgp.Message = .Update {
+            withdrawn: [],
+            attrs: [
+                .Origin(.Igp),
+                .AsPath([net.bgp.AsSegment { kind: .AsSequence, asns: [65100u32, 13335u32] }]),
+                .NextHop(nh4),
+                .Communities([net.bgp.Community { asn: 65100u16, value: 777u16 }]),
+            ],
+            nlri: [net.bgp.Prefix.v4(198u8, 51u8, 100u8, 0u8, 24u8)],
+        }
+        match try srv_peer.send_update(upd) { .Ok(_) => (), .Err(_) => () }
+    }
+    match try done_ch.recv() { .Ok(_) => (), .Err(_) => () }
+    net.bgp.io.BgpPeer.close(move srv_peer)
+}
+
+priv fn run_bgp_speaker_loopback_check() needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks
+} fails { std.Malformed, std.sys.IoError } {
+    let bmp: BmpRibStore = BmpRibStore.new(lg.core.BmpConfig {})
+    defer BmpRibStore.close(move bmp)
+
+    let bind_sa: std.sys.SocketAddr = std.sys.SocketAddr.parse_bytes("127.0.0.1:0")?
+    let listener: std.os.Fd = std.sys.Net.listen(bind_sa, std.sys.ListenOptions {})?
+    let port: u16 = std.sys.Net.local_port(listener) catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        },
+    }
+
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let peer_cfg: lg.core.BgpSpeakerPeerConfig = lg.core.BgpSpeakerPeerConfig {
+        id: "loopback-rs",
+        router_id: "203.0.113.77",
+        address: "127.0.0.1",
+        port,
+        peer_asn: 65100u32,
+        local_asn: 65000u32,
+        local_bgp_id: "203.0.113.1",
+        hold_time: 90u16,
+    }
+
+    let listener_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(1u64)
+    defer std.sync.Channel.close_drain<std.os.Fd>(move listener_ch, |move f: std.os.Fd| -> () {
+        std.sys.Net.close_quiet(move f)
+    })
+    let done_ch: std.sync.Channel<()> = std.sync.Channel.new<()>(1u64)
+    defer std.sync.Channel.release<()>(move done_ch)
+
+    match listener_ch.try_send(move listener) {
+        .Ok(_) => (),
+        .Err(err) => {
+            match move err {
+                .Full { item } => std.sys.Net.close_quiet(move item),
+                .Closed { item } => std.sys.Net.close_quiet(move item),
+            }
+            assert false
+        },
+    }
+
+    scope {
+        let server_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            run_fake_bgp_route_server(listener_ch, done_ch)
+        }
+
+        let client_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            match try run_outbound_bgp_peer_once(peer_cfg, 65000u32, bmp, stop) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+        }
+
+        let landed: bool = false
+        for _ in 0..120u64 {
+            if bmp.status().total_routes >= 1u64 {
+                landed = true
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(25i64))
+        }
+        assert landed
+
+        let cf: lg.core.CommunityFilterConfig = lg.core.CommunityFilterConfig {}
+        let qres = try bmp.query_bgp("203.0.113.77", .BgpRoute, "198.51.100.1", "default", 1700010100i64, cf)
+        assert qres.is_ok()
+        if qres is .Ok(tbl) {
+            assert tbl.routes.len() == 1u64
+            assert tbl.routes[0].origin_as == .Some(13335u32)
+        }
+        let pres = try bmp.query_peers("203.0.113.77", "established", "default", 1700010100i64)
+        assert pres.is_ok()
+        if pres is .Ok(ptbl) {
+            assert ptbl.established_peers == 1u64
+            assert ptbl.peers[0].peer_asn == 65100u32
+        }
+
+        stop.store(true, .Release)
+        done_ch.close()
+        std.tasks.Task.join_ok<()>(move server_task)
+        std.tasks.Task.join_ok<()>(move client_task)
+    }
+}
+
+test "live loopback BGP-4 speaker session ingests routes and peer state into BmpRibStore" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        run_bgp_speaker_loopback_check()?
+    }
+}
+
+priv fn read_one_rtr_pdu(fd: std.os.Fd) -> Option<net.bgp.RtrPdu> needs { std.sys.Net } {
+    let stream: net.bgp.RtrStream = net.bgp.RtrStream.new()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    for _ in 0..16u64 {
+        buf.clear()
+        let n: u64 = match try std.sys.Net.recv_upto(fd, mut buf, 256u64) {
+            .Ok(c) => c,
+            .Err(_) => return .None,
+        }
+        if n == 0u64 { return .None }
+        if (try stream.push(buf.view_of())).is_err() { return .None }
+        match try stream.next_pdu() {
+            .Ok(.Some(p)) => return .Some(p),
+            .Ok(.None) => (),
+            .Err(_) => return .None,
+        }
+    }
+    .None
+}
+
+priv fn send_rtr_pdus(fd: std.os.Fd, pdus: [net.bgp.RtrPdu]) needs { std.sys.Net } {
+    for i in 0..pdus.len() {
+        if (try net.bgp.encode_rtr(pdus[i])) is .Ok(wire) {
+            match try std.sys.Net.send(fd, wire.view_of()) {
+                .Ok(_) => (),
+                .Err(_) => return,
+            }
+        }
+    }
+}
+
+priv fn run_fake_rtr_server(
+    listener_ch: std.sync.Channel<std.os.Fd>,
+    saw_reset: std.sync.Atomic<bool>,
+    saw_serial: std.sync.Atomic<bool>,
+) needs { std.sys.Net } {
+    let .Ok(srv_listener) = listener_ch.try_recv() else { return }
+    let .Ok(cf4) = (try std.sys.Ipv4Addr.parse("1.1.1.0")) else {
+        std.sys.Net.close_quiet(move srv_listener)
+        return
+    }
+    let .Ok(gg4) = (try std.sys.Ipv4Addr.parse("8.8.8.0")) else {
+        std.sys.Net.close_quiet(move srv_listener)
+        return
+    }
+
+    // Connection 1: Expect `ResetQuery { version: 2 }`, send initial VRP + EndOfData (serial=10, expire=60)
+    if (try std.sys.Net.accept(srv_listener)) is .Ok(fd1) {
+        if read_one_rtr_pdu(fd1) is .Some(.ResetQuery { version: 2u8 }) {
+            saw_reset.store(true, .Release)
+            send_rtr_pdus(fd1, [
+                .CacheResponse { version: 2u8, session_id: 42u16 },
+                .Ipv4Prefix {
+                    version: 2u8,
+                    announce: true,
+                    prefix_len: 24u8,
+                    max_len: 24u8,
+                    addr: cf4,
+                    asn: 13335u32,
+                },
+                .EndOfData {
+                    version: 2u8,
+                    session_id: 42u16,
+                    serial: 10u32,
+                    refresh_interval: 300u32,
+                    retry_interval: 60u32,
+                    expire_interval: 60u32,
+                },
+            ])
+        }
+        std.sys.Net.close_quiet(move fd1)
+    }
+
+    // Connection 2: Expect `SerialQuery { version: 2, session_id: 42, serial: 10 }`, send delta VRP + serial=11
+    if (try std.sys.Net.accept(srv_listener)) is .Ok(fd2) {
+        if read_one_rtr_pdu(fd2) is .Some(.SerialQuery { version: 2u8, session_id: 42u16, serial: 10u32 }) {
+            saw_serial.store(true, .Release)
+            send_rtr_pdus(fd2, [
+                .CacheResponse { version: 2u8, session_id: 42u16 },
+                .Ipv4Prefix {
+                    version: 2u8,
+                    announce: true,
+                    prefix_len: 24u8,
+                    max_len: 24u8,
+                    addr: gg4,
+                    asn: 15169u32,
+                },
+                .EndOfData {
+                    version: 2u8,
+                    session_id: 42u16,
+                    serial: 11u32,
+                    refresh_interval: 300u32,
+                    retry_interval: 60u32,
+                    expire_interval: 60u32,
+                },
+            ])
+        }
+        std.sys.Net.close_quiet(move fd2)
+    }
+
+    std.sys.Net.close_quiet(move srv_listener)
+}
+
+test "rpki-rtr ResetQuery, incremental SerialQuery delta, and expire_interval expiry purge" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let bind_sa: std.sys.SocketAddr = std.sys.SocketAddr.parse_bytes("127.0.0.1:0")?
+        let listener: std.os.Fd = std.sys.Net.listen(bind_sa, std.sys.ListenOptions {})?
+        let port: u16 = std.sys.Net.local_port(listener) catch {
+            e => {
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            },
+        }
+        let server_addr: str = "127.0.0.1:${port}"
+
+        let rpki: RpkiStore = RpkiStore.new(lg.core.RpkiConfig {
+            enabled: true,
+            rtr_server: server_addr.clone(),
+            aspa_enabled: true,
+        })
+        defer RpkiStore.close(move rpki)
+
+        let saw_reset: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let saw_serial: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+
+        let listener_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(1u64)
+        defer std.sync.Channel.close_drain<std.os.Fd>(move listener_ch, |move f: std.os.Fd| -> () {
+            std.sys.Net.close_quiet(move f)
+        })
+        match listener_ch.try_send(move listener) {
+            .Ok(_) => (),
+            .Err(err) => {
+                match move err {
+                    .Full { item } => std.sys.Net.close_quiet(move item),
+                    .Closed { item } => std.sys.Net.close_quiet(move item),
+                }
+                assert false
+            },
+        }
+
+        scope {
+            let srv_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                run_fake_rtr_server(listener_ch, saw_reset, saw_serial)
+            }
+
+            // 1. Initial sync -> ResetQuery
+            assert (try rpki.sync_once(server_addr, 5_000u32)).is_ok()
+            let st1: RpkiStatus = rpki.status()
+            assert st1.synced
+            assert st1.protocol_version == 2u8
+            assert st1.session_id == 42u16
+            assert st1.serial == 10u32
+            assert st1.vrp_count == 1u64
+
+            // 2. Second sync -> Incremental SerialQuery
+            assert (try rpki.sync_once(server_addr, 5_000u32)).is_ok()
+            let st2: RpkiStatus = rpki.status()
+            assert st2.synced
+            assert st2.serial == 11u32
+            assert st2.vrp_count == 2u64
+            assert st2.expires_unix == st2.last_sync_unix + 60i64
+
+            std.tasks.Task.join_ok<()>(move srv_task)
+        }
+
+        assert saw_reset.load(.Acquire)
+        assert saw_serial.load(.Acquire)
+
+        // 3. Before expiry, `enforce_expiry` preserves VRPs; past `expires_unix`, it purges them cleanly!
+        let exp_ts: i64 = rpki.status().expires_unix
+        assert !rpki.enforce_expiry(exp_ts)
+        assert rpki.status().vrp_count == 2u64
+        assert rpki.enforce_expiry(exp_ts + 1i64)
+        assert !rpki.status().synced
+        assert rpki.status().vrp_count == 0u64
+    }
+}
