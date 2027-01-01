@@ -698,7 +698,7 @@ priv fn run_fake_bgp_route_server(
 }
 
 priv fn run_bgp_speaker_loopback_check() needs {
-    std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, std.tasks.Tasks, SockOptSys
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, net.sockopt.Sys
 } fails { std.Malformed, std.sys.IoError } {
     let bmp: BmpRibStore = BmpRibStore.new(lg.core.BmpConfig {})
     defer BmpRibStore.close(move bmp)
@@ -786,7 +786,7 @@ priv fn run_bgp_speaker_loopback_check() needs {
 }
 
 test "live loopback BGP-4 speaker session ingests routes and peer state into BmpRibStore" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SockOptSys } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, net.sockopt.Sys } {
         run_bgp_speaker_loopback_check()?
     }
 }
@@ -1009,7 +1009,7 @@ test "tcp-md5 target parsing, dual-stack ipv4-mapped adaptation, gtsm hop math, 
 }
 
 priv fn run_live_gtsm_and_md5_kernel_checks() needs {
-    std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, std.tasks.Tasks, SockOptSys
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, std.tasks.Tasks, net.sockopt.Sys
 } fails { std.Malformed, std.sys.IoError, lg.core.Error } {
     if !(std.os.target() is .Linux) {
         return
@@ -1171,7 +1171,7 @@ priv fn run_live_gtsm_and_md5_kernel_checks() needs {
 }
 
 test "live linux kernel multi-hop GTSM drops low-TTL SYNs and enforces TCP-MD5 socket hardening" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SockOptSys } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, net.sockopt.Sys } {
         run_live_gtsm_and_md5_kernel_checks()?
     }
 }

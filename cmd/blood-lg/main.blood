@@ -410,7 +410,7 @@ priv fn run_serve_scoped(
 ) -> u8 needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random,
     std.sys.Dns, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.os.Libc,
-    lg.exec.DeviceCli, net.dns.Dns, net.whois.Transport, lg.exec.SockOptSys, http.Client
+    lg.exec.DeviceCli, net.dns.Dns, net.whois.Transport, net.sockopt.Sys, http.Client
 } {
     let sigs: std.sys.SignalWatcher = match try std.sys.Signals.open([.Int, .Term, .Hup]) {
         .Ok(w) => move w,
@@ -539,7 +539,7 @@ priv fn run_serve(
 ) -> u8 needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random,
     std.sys.Dns, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.os.Libc,
-    lg.exec.DeviceCli, net.dns.Dns, net.whois.Transport, lg.exec.SockOptSys, http.Client
+    lg.exec.DeviceCli, net.dns.Dns, net.whois.Transport, net.sockopt.Sys, http.Client
 } {
     let store: lg.store.Store = match try lg.store.Store.open(config.server.db_path) {
         .Ok(s) => s,
@@ -567,7 +567,7 @@ priv fn run_serve_runtime(
 ) -> u8 needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random,
     std.sys.Dns, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.os.Libc,
-    lg.exec.DeviceCli, net.dns.Dns, net.whois.Transport, lg.exec.SockOptSys, http.Client
+    lg.exec.DeviceCli, net.dns.Dns, net.whois.Transport, net.sockopt.Sys, http.Client
 } {
     let boot_cfg: lg.core.Config = rt.current_config()
     let (bound, handle, actual_port): (http.BoundServer, http.ServerHandle, u16) = lg.web.bind_server(boot_cfg.server.bind) catch {
@@ -597,7 +597,7 @@ priv fn run_pooled_live_serve(
 ) -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
     std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Signals, std.sys.Stdio,
-    std.tasks.Tasks, pty.PtySys, std.os.Libc, net.dns.Dns, net.whois.Transport, lg.exec.SockOptSys, http.Client, tls.Tls
+    std.tasks.Tasks, pty.PtySys, std.os.Libc, net.dns.Dns, net.whois.Transport, net.sockopt.Sys, http.Client, tls.Tls
 } {
     let flush_ch: std.sync.Channel<()> = std.sync.Channel.new<()>(4u64)
     defer std.sync.Channel.release<()>(move flush_ch)
@@ -623,7 +623,7 @@ pub fn run_cli(
 ) -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
     std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Signals, std.sys.Stdio,
-    std.tasks.Tasks, pty.PtySys, std.os.Libc, net.dns.Dns, net.whois.Transport, lg.exec.SockOptSys, http.Client, tls.Tls
+    std.tasks.Tasks, pty.PtySys, std.os.Libc, net.dns.Dns, net.whois.Transport, net.sockopt.Sys, http.Client, tls.Tls
 } {
     let action: CliAction = match try parse_cli_args(args) {
         .Ok(a) => a,
@@ -700,7 +700,7 @@ pub fn main() -> u8 {
         pty.PtySys,
         net.dns.Dns.Live,
         net.whois.Transport.Live,
-        lg.exec.SockOptSys,
+        net.sockopt.Sys,
         tls.awslc.Sys,
         tls.awslc.Live,
         http.DnsLookup,

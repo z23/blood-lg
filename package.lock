@@ -33,9 +33,9 @@ Lock {
       name: "net.bgp"
       url: "https://github.com/z23/blood-net.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.9.2"
-      commit: "20cdf5c3073a79cc7ef8ee05fda56475caa3b90d"
-      hash: "blake3:e95063bde099c23950bdd79ae6e6ea222d21077a1021ab69ac2b488d0f1d345a"
+      ref: "refs/tags/v0.9.3"
+      commit: "070a92aee50473a18fa51aef257c2c6c910b9bd8"
+      hash: "blake3:0053fe78f4d49ba78112383a50e945938538b301f1fb952aea783a7ff71135d1"
       path: "pkg/bgp"
       deps: ["net.prefix"]
     }
@@ -43,9 +43,9 @@ Lock {
       name: "net.bgp.io"
       url: "https://github.com/z23/blood-net.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.9.2"
-      commit: "20cdf5c3073a79cc7ef8ee05fda56475caa3b90d"
-      hash: "blake3:d32d442dc5fe01b77fb744ab393a95f97f4eab1cc2747f64a7da4c8c6bbdbc5b"
+      ref: "refs/tags/v0.9.3"
+      commit: "070a92aee50473a18fa51aef257c2c6c910b9bd8"
+      hash: "blake3:948cd898191730187c0a0d3d560210c24593e4d98824b58c046312508fdf29e2"
       path: "pkg/bgp/io"
       deps: ["net.bgp"]
       caps: [.Clock, .Net]
@@ -54,9 +54,9 @@ Lock {
       name: "net.cli"
       url: "https://github.com/z23/blood-net.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.9.2"
-      commit: "20cdf5c3073a79cc7ef8ee05fda56475caa3b90d"
-      hash: "blake3:4f94a6da563dfe16a0d95fab870bcaaea60932c1624552f0f17ed9c50f3ff953"
+      ref: "refs/tags/v0.9.3"
+      commit: "070a92aee50473a18fa51aef257c2c6c910b9bd8"
+      hash: "blake3:de31fc1356b93e02f8a704d9ca52111a499273efd052fdf0b5df934a808a4eba"
       path: "pkg/cli"
       deps: ["net.textfsm", "pty", "regex"]
       caps: [.Clock]
@@ -66,9 +66,9 @@ Lock {
       name: "net.dns"
       url: "https://github.com/z23/blood-net.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.9.2"
-      commit: "20cdf5c3073a79cc7ef8ee05fda56475caa3b90d"
-      hash: "blake3:efb144081f7632d7f0bf36a8c39a0ac0f13a4accd117b152a5fb32e0765dc95a"
+      ref: "refs/tags/v0.9.3"
+      commit: "070a92aee50473a18fa51aef257c2c6c910b9bd8"
+      hash: "blake3:4b1d0e503b0bdb69b5dc737ab40c94fe7b43be8457914dd18aa200dc63d241c9"
       path: "pkg/dns"
       deps: ["http", "net.pool", "tls", "tls.io"]
       caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
@@ -77,7 +77,7 @@ Lock {
       name: "net.pool"
       url: "https://github.com/z23/blood-net.git"
       version: "0.1.0"
-      commit: "20cdf5c3073a79cc7ef8ee05fda56475caa3b90d"
+      commit: "070a92aee50473a18fa51aef257c2c6c910b9bd8"
       hash: "blake3:583fa869355500376e6ae56b87a82303ff49ac8dfcc3e6d201c3b3433fd55323"
       path: "pkg/pool"
     }
@@ -85,16 +85,26 @@ Lock {
       name: "net.prefix"
       url: "https://github.com/z23/blood-net.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.9.2"
-      commit: "20cdf5c3073a79cc7ef8ee05fda56475caa3b90d"
+      ref: "refs/tags/v0.9.3"
+      commit: "070a92aee50473a18fa51aef257c2c6c910b9bd8"
       hash: "blake3:f71f95a22fbb7342510c1f005c28f4d672afee6c0872b28cc57fa403eb7a5a9c"
       path: "pkg/prefix"
+    }
+    LockedDep {
+      name: "net.sockopt"
+      url: "https://github.com/z23/blood-net.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.9.3"
+      commit: "070a92aee50473a18fa51aef257c2c6c910b9bd8"
+      hash: "blake3:20102413fea123a5e7b49020f7a3976d90d7cfcb77946d472758c5a434a12576"
+      path: "pkg/sockopt"
+      allow_ffi: true
     }
     LockedDep {
       name: "net.textfsm"
       url: "https://github.com/z23/blood-net.git"
       version: "0.1.0"
-      commit: "20cdf5c3073a79cc7ef8ee05fda56475caa3b90d"
+      commit: "070a92aee50473a18fa51aef257c2c6c910b9bd8"
       hash: "blake3:9b596d060d74fb695b6125ef73bd7c19c6cafbe74210e040db951c57df131fd9"
       path: "pkg/textfsm"
       deps: ["regex"]
@@ -103,8 +113,8 @@ Lock {
       name: "net.whois"
       url: "https://github.com/z23/blood-net.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.9.2"
-      commit: "20cdf5c3073a79cc7ef8ee05fda56475caa3b90d"
+      ref: "refs/tags/v0.9.3"
+      commit: "070a92aee50473a18fa51aef257c2c6c910b9bd8"
       hash: "blake3:00b931802296fc944451a624fc88334a978331a4a97621ed60cd2f7ec8da2f27"
       path: "pkg/whois"
       deps: ["http", "net.prefix"]

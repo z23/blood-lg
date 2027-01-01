@@ -20,7 +20,7 @@ Package {
             name: "net.dns"
             source: .Git {
                 url: "https://github.com/z23/blood-net.git"
-                tag: "v0.9.2"
+                tag: "v0.9.3"
                 path: "pkg/dns"
             }
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
@@ -29,10 +29,20 @@ Package {
             name: "net.whois"
             source: .Git {
                 url: "https://github.com/z23/blood-net.git"
-                tag: "v0.9.2"
+                tag: "v0.9.3"
                 path: "pkg/whois"
             }
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+        Dep {
+            name: "net.sockopt"
+            source: .Git {
+                url: "https://github.com/z23/blood-net.git"
+                tag: "v0.9.3"
+                path: "pkg/sockopt"
+            }
+            caps: []
+            allow_ffi: true
         }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "pty", source: .Blood, allow_ffi: true }

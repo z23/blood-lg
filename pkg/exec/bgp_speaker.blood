@@ -139,7 +139,7 @@ pub fn run_outbound_bgp_peer_once(
     default_local_asn: u32,
     store: BmpRibStore,
     stop: std.sync.Atomic<bool>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, SockOptSys } fails { lg.core.Error } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, net.sockopt.Sys } fails { lg.core.Error } {
     let ip: std.sys.IpAddr = std.sys.IpAddr.parse(peer_cfg.address) catch {
         std.Malformed { .. } => fail .Config { detail: "invalid bgp.peer address '${peer_cfg.address}'" }
     }
@@ -383,7 +383,7 @@ pub fn run_bgp_speaker(
     default_local_asn: u32,
     store: BmpRibStore,
     stop: std.sync.Atomic<bool>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, std.tasks.Tasks, SockOptSys } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, std.tasks.Tasks, net.sockopt.Sys } {
     if !bgp_cfg.enabled || (bgp_cfg.peers.is_empty() && bgp_cfg.listen.is_empty()) {
         return
     }

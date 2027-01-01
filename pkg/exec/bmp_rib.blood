@@ -119,7 +119,7 @@ priv fn router_upsert_route(
     max_routes: u64,
 ) {
     let key: str = prefix_to_str(route.prefix)
-    rr.rib.insert(route)
+    rr.rib.insert(route.clone())
     rr.last_update_unix = now_unix
 
     match rr.by_prefix.lookup(key) {
@@ -1474,7 +1474,7 @@ pub fn run_bmp_collector_with_config(
     store: BmpRibStore,
     stop: std.sync.Atomic<bool>,
 ) needs {
-    std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, std.tasks.Tasks, SockOptSys
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, std.tasks.Tasks, net.sockopt.Sys
 } fails { lg.core.Error } {
     let bind_addr: std.sys.SocketAddr = std.sys.SocketAddr.parse_bytes(bmp_cfg.bind) catch {
         std.Malformed { .. } => fail .Config { detail: "invalid bmp.bind address '${bmp_cfg.bind}'" }
@@ -1493,7 +1493,7 @@ pub fn run_bound_bmp_listener(
     store: BmpRibStore,
     stop: std.sync.Atomic<bool>,
 ) needs {
-    std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, std.tasks.Tasks, SockOptSys
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, std.tasks.Tasks, net.sockopt.Sys
 } {
     if (try std.sys.Net.set_nonblocking(listener, true)).is_err() {
         std.sys.Net.close_quiet(move listener)
