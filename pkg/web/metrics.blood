@@ -13,6 +13,9 @@ priv struct MetricsState {
     priv shares_created: u64 = 0u64,
     priv reloads_ok: u64 = 0u64,
     priv reloads_err: u64 = 0u64,
+    priv webhooks_sent: u64 = 0u64,
+    priv webhooks_failed: u64 = 0u64,
+    priv webhooks_dropped: u64 = 0u64,
 }
 
 /// Thread-safe Prometheus counter registry.
@@ -79,6 +82,24 @@ pub fn Metrics.inc_reload(m: Metrics, ok: bool) {
     })
 }
 
+pub fn Metrics.inc_webhook_sent(m: Metrics) {
+    let _ = std.sync.Mutex.with<MetricsState, ()>(m.state, |mut st: MetricsState| -> () {
+        st.webhooks_sent += 1u64
+    })
+}
+
+pub fn Metrics.inc_webhook_failed(m: Metrics) {
+    let _ = std.sync.Mutex.with<MetricsState, ()>(m.state, |mut st: MetricsState| -> () {
+        st.webhooks_failed += 1u64
+    })
+}
+
+pub fn Metrics.inc_webhook_dropped(m: Metrics) {
+    let _ = std.sync.Mutex.with<MetricsState, ()>(m.state, |mut st: MetricsState| -> () {
+        st.webhooks_dropped += 1u64
+    })
+}
+
 priv fn escape_prom_label(raw: str) -> str {
     let b: [u8] = raw
     let out: str = ""
@@ -118,6 +139,9 @@ pub fn render_prometheus_metrics(
                 shares_created: st.shares_created,
                 reloads_ok: st.reloads_ok,
                 reloads_err: st.reloads_err,
+                webhooks_sent: st.webhooks_sent,
+                webhooks_failed: st.webhooks_failed,
+                webhooks_dropped: st.webhooks_dropped,
             }
         },
     )
@@ -151,6 +175,11 @@ pub fn render_prometheus_metrics(
     out.push("# TYPE blood_lg_config_reloads_total counter\n")
     out.push("blood_lg_config_reloads_total{result=\"ok\"} ${snap.reloads_ok}\n")
     out.push("blood_lg_config_reloads_total{result=\"error\"} ${snap.reloads_err}\n")
+    out.push("# HELP blood_lg_webhooks_total Total query notification webhook outcomes.\n")
+    out.push("# TYPE blood_lg_webhooks_total counter\n")
+    out.push("blood_lg_webhooks_total{result=\"sent\"} ${snap.webhooks_sent}\n")
+    out.push("blood_lg_webhooks_total{result=\"failed\"} ${snap.webhooks_failed}\n")
+    out.push("blood_lg_webhooks_total{result=\"dropped\"} ${snap.webhooks_dropped}\n")
     out.push("# HELP blood_lg_bmp_routers Connected BMP/BGP monitored routers.\n")
     out.push("# TYPE blood_lg_bmp_routers gauge\n")
     out.push("blood_lg_bmp_routers ${bmp.total_routers}\n")

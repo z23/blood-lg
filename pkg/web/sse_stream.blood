@@ -18,6 +18,8 @@ pub struct StreamJob {
     pub plan: lg.core.CommandPlan,
     pub client_hash: str,
     pub bypass_cache: bool,
+    pub source_ip: str,
+    pub webhook_headers: WebhookHeaders,
 }
 
 priv struct StreamSlot {
@@ -278,7 +280,7 @@ priv fn flush_remaining_hops_and_finalize(
     started_ns: u64,
     move exec_res: Result<lg.core.QueryResponse, lg.core.Error>,
     wake_handle: Option<view http.ServerHandle>,
-) needs { std.sys.Fs, net.dns.Dns } {
+) needs { std.sys.Fs, net.dns.Dns, http.Client } {
     if job.plan.kind == .Traceroute && !partial_text.is_empty() {
         let tr: lg.core.TracerouteResult = lg.parse.parse_traceroute(
             job.plan.canonical_target,
@@ -319,6 +321,16 @@ priv fn flush_remaining_hops_and_finalize(
                 status: "ok",
                 runtime_ms: resp.runtime_ms,
             })
+            let wjob: WebhookJob = WebhookJob {
+                query_location: resp.location_id.clone(),
+                query_type: resp.query_type.clone(),
+                query_target: resp.target.clone(),
+                source_ip: job.source_ip.clone(),
+                headers: job.webhook_headers.clone(),
+                cached: false,
+                timestamp_unix: now_unix,
+            }
+            enqueue_query_webhook(rt, cur_cfg, move wjob)
             let _ = rt.streams.push_event(job.stream_id, "result", encoded)
             let _ = rt.streams.push_event(job.stream_id, "done", "{}")
             rt.streams.finish_slot(job.stream_id)
@@ -362,7 +374,7 @@ priv fn clamped_exec_config(rt: Runtime) -> lg.core.Config {
 pub fn execute_stream_job_sync(
     rt: Runtime,
     job: StreamJob,
-) needs { std.sys.Clock, std.sys.Fs, lg.exec.DeviceCli, net.dns.Dns } {
+) needs { std.sys.Clock, std.sys.Fs, lg.exec.DeviceCli, net.dns.Dns, http.Client } {
     let started_ns: u64 = std.perf.now_ns()
     let now_unix: i64 = now_unix_secs()
     let vrf_name: str = job.device.vrf ?? "default"
@@ -409,7 +421,7 @@ pub fn execute_stream_job_async(
     rt: Runtime,
     job: StreamJob,
     handle: http.ServerHandle,
-) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, lg.exec.DeviceCli, net.dns.Dns } {
+) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, lg.exec.DeviceCli, net.dns.Dns, http.Client } {
     let started_ns: u64 = std.perf.now_ns()
     let now_unix: i64 = now_unix_secs()
     let vrf_name: str = job.device.vrf ?? "default"

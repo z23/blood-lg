@@ -994,7 +994,15 @@ pub fn BmpRibStore.query_peers(
 
 /// Looks up the Longest-Prefix-Match origin ASN across any synced BMP RIB for `ip` (used for zero-I/O traceroute enrichment).
 pub fn BmpRibStore.lookup_origin_asn(store: BmpRibStore, ip: std.sys.IpAddr) -> Option<u32> {
-    std.sync.Mutex.with<BmpState, Option<u32>>(store.state, |mut st: BmpState| -> Option<u32> {
+    if store.lookup_origin_route(ip) is .Some((asn, _)) {
+        return .Some(asn)
+    }
+    .None
+}
+
+/// Looks up the best LPM covering `(origin_asn, prefix_str)` for `ip` across non-L3VPN BMP/BGP RIBs.
+pub fn BmpRibStore.lookup_origin_route(store: BmpRibStore, ip: std.sys.IpAddr) -> Option<(u32, str)> {
+    std.sync.Mutex.with<BmpState, Option<(u32, str)>>(store.state, |mut st: BmpState| -> Option<(u32, str)> {
         let keys: Vec<str> = st.routers.keys_view().to_vec()
         for i in 0..keys.len() {
             let k: str = keys[i]
@@ -1002,7 +1010,7 @@ pub fn BmpRibStore.lookup_origin_asn(store: BmpRibStore, ip: std.sys.IpAddr) -> 
             if st.routers.lookup(k) is .Some(rr) {
                 if rr.rib.lookup_lpm(ip) is .Some(best) {
                     if best.origin_asn() is .Some(asn) {
-                        return .Some(asn)
+                        return .Some((asn, prefix_to_str(best.prefix)))
                     }
                 }
             }

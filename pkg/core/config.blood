@@ -224,7 +224,7 @@ pub fn parse_config_toml(text: str) -> Config needs { std.sys.Env } fails { Erro
 
     check_toml_keys(doc, "root", [
         "site", "server", "cache", "rate_limit", "share",
-        "bmp", "bgp", "rpki", "enrichment", "communities", "directive", "device",
+        "bmp", "bgp", "rpki", "enrichment", "webhook", "communities", "directive", "device",
     ])?
 
     let cfg: Config = Config {}
@@ -457,6 +457,55 @@ pub fn parse_config_toml(text: str) -> Config needs { std.sys.Env } fails { Erro
             rdap_base_url: expand_env_vars(et.get_str("rdap_base_url") ?? "")?,
             timeout_ms: get_u32(et, "timeout_ms", cfg.enrichment.timeout_ms)?,
             max_concurrent: get_u64(et, "max_concurrent", cfg.enrichment.max_concurrent)?,
+        }
+    }
+
+    // [webhook]
+    if doc.get_table("webhook") is .Some(wt) {
+        check_toml_keys(wt, "[webhook]", [
+            "enabled", "provider", "url", "timeout_ms", "include_headers", "include_cached",
+            "auth_mode", "auth_username", "auth_password", "auth_header", "header",
+        ])?
+        let prov_s: str = std.text.ascii_lower_str((wt.get_str("provider") ?? "slack").trim())
+        let provider: WebhookProvider = match prov_s {
+            "slack" => .Slack,
+            "msteams" | "teams" => .MsTeams,
+            "generic" => .Generic,
+            _ => fail .Config { detail: "webhook.provider must be 'slack', 'msteams', or 'generic'" },
+        }
+        let am_s: str = std.text.ascii_lower_str((wt.get_str("auth_mode") ?? "none").trim())
+        let auth_mode: WebhookAuthMode = match am_s {
+            "" | "none" => .Unset,
+            "bearer" => .Bearer,
+            "basic" => .Basic,
+            "api_key" => .ApiKey,
+            _ => fail .Config { detail: "webhook.auth_mode must be 'none', 'bearer', 'basic', or 'api_key'" },
+        }
+        let hdrs: Vec<WebhookHeader> = []
+        if wt.get_array("header") is .Some(harr) {
+            for i in 0..harr.len() {
+                let ht: toml.Value = harr[i]
+                check_toml_keys(ht, "[[webhook.header]]", ["name", "value"])?
+                let hname: str = (ht.get_str("name") ?? "").trim()
+                let hval: str = expand_env_vars(ht.get_str("value") ?? "")?
+                if hname.is_empty() {
+                    fail .Config { detail: "[[webhook.header]] name must be non-empty" }
+                }
+                hdrs.push(WebhookHeader { name: hname, value: hval })
+            }
+        }
+        cfg.webhook = WebhookConfig {
+            enabled: wt.get_bool("enabled") ?? cfg.webhook.enabled,
+            provider,
+            url: expand_env_vars(wt.get_str("url") ?? "")?.trim(),
+            timeout_ms: get_u32(wt, "timeout_ms", cfg.webhook.timeout_ms)?,
+            include_headers: wt.get_bool("include_headers") ?? cfg.webhook.include_headers,
+            include_cached: wt.get_bool("include_cached") ?? cfg.webhook.include_cached,
+            auth_mode,
+            auth_username: expand_env_vars(wt.get_str("auth_username") ?? "")?,
+            auth_password: expand_opt_nonempty_str(wt.get_str("auth_password"), .None)?,
+            auth_header: (wt.get_str("auth_header") ?? cfg.webhook.auth_header).trim(),
+            headers: hdrs,
         }
     }
 
@@ -869,6 +918,59 @@ pub fn validate_config(config: Config) fails { Error } {
         if !lower_rdap.starts_with("https://") && !lower_rdap.starts_with("http://") {
             fail .Config { detail: "enrichment.rdap_base_url '${cfg.enrichment.rdap_base_url}' must start with https:// or http://" }
         }
+    }
+    if cfg.webhook.timeout_ms < 100u32 || cfg.webhook.timeout_ms > 60_000u32 {
+        fail .Config { detail: "webhook.timeout_ms must be between 100 and 60000" }
+    }
+    for i in 0..cfg.webhook.headers.len() {
+        let hn: str = cfg.webhook.headers[i].name
+        let hv: str = cfg.webhook.headers[i].value
+        if hn.contains("\r") || hn.contains("\n") || hn.contains(":") || hv.contains("\r") || hv.contains("\n") {
+            fail .Config { detail: "[[webhook.header]] '${hn}' contains invalid CR/LF/colon characters" }
+        }
+    }
+    if cfg.webhook.enabled || !cfg.webhook.url.is_empty() {
+        if cfg.webhook.enabled && cfg.webhook.url.is_empty() {
+            fail .Config { detail: "webhook.url is required when webhook.enabled = true" }
+        }
+        if !cfg.webhook.url.is_empty() {
+            let lower_wu: str = std.text.ascii_lower_str(cfg.webhook.url)
+            let rest_len: u64 = if lower_wu.starts_with("https://") {
+                cfg.webhook.url.len() - 8u64
+            } else if lower_wu.starts_with("http://") {
+                cfg.webhook.url.len() - 7u64
+            } else {
+                fail .Config { detail: "webhook.url must start with https:// or http://" }
+            }
+            if rest_len == 0u64 || cfg.webhook.url.contains(" ") || cfg.webhook.url.contains("\r") || cfg.webhook.url.contains("\n") {
+                fail .Config { detail: "webhook.url is malformed" }
+            }
+        }
+    }
+    match cfg.webhook.auth_mode {
+        .Unset => (),
+        .Basic => {
+            if cfg.webhook.auth_username.is_empty() || cfg.webhook.auth_password.is_none() {
+                fail .Config { detail: "webhook.auth_mode = 'basic' requires auth_username and auth_password" }
+            }
+        },
+        .Bearer => {
+            if cfg.webhook.auth_password.is_none() {
+                fail .Config { detail: "webhook.auth_mode = 'bearer' requires auth_password" }
+            }
+        },
+        .ApiKey => {
+            if cfg.webhook.auth_header.is_empty()
+                || cfg.webhook.auth_header.contains("\r")
+                || cfg.webhook.auth_header.contains("\n")
+                || cfg.webhook.auth_header.contains(":")
+            {
+                fail .Config { detail: "webhook.auth_header must be a valid HTTP header name" }
+            }
+            if cfg.webhook.auth_password.is_none() {
+                fail .Config { detail: "webhook.auth_mode = 'api_key' requires auth_password" }
+            }
+        },
     }
     for i in 0..cfg.communities.patterns.len() {
         let pat: str = cfg.communities.patterns[i]

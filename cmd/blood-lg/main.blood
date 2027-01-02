@@ -302,6 +302,16 @@ priv fn run_check(config_path: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
         "off"
     }
     let rpki_note: str = if config.rpki.enabled { "on (${config.rpki.rtr_server})" } else { "off" }
+    let webhook_note: str = if config.webhook.enabled {
+        let prov: str = match config.webhook.provider {
+            .Slack => "slack",
+            .MsTeams => "msteams",
+            .Generic => "generic",
+        }
+        "on (${prov})"
+    } else {
+        "off"
+    }
     write_stdout("ok: '${config_path}' valid\n")
     write_stdout("  site:       ${config.site.title} (AS${config.site.primary_asn})\n")
     write_stdout("  bind:       ${config.server.bind}\n")
@@ -310,6 +320,7 @@ priv fn run_check(config_path: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
     write_stdout("  bmp:        ${bmp_note}\n")
     write_stdout("  bgp:        ${bgp_note}\n")
     write_stdout("  rpki-rtr:   ${rpki_note}\n")
+    write_stdout("  webhook:    ${webhook_note}\n")
     EXIT_OK
 }
 

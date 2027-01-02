@@ -40,6 +40,15 @@ pub struct WhoisLookupResult {
     pub raw: str = "",
 }
 
+/// Source IP network attribution used in query notification webhooks (Slack / MS Teams / Generic).
+@derive(std.Eq, std.Show)
+pub struct SourceNetworkInfo {
+    pub prefix: str = "Unknown",
+    pub asn: str = "Unknown",
+    pub org: str = "Unknown",
+    pub country: str = "Unknown",
+}
+
 /// Convenience stub WHOIS transport layer for offline tests that do not dial Port 43.
 pub layer EmptyWhoisTransport: net.whois.Transport {
     fn exchange(
@@ -67,6 +76,11 @@ priv struct CachedIpOrigin {
     priv expires_unix: i64,
 }
 
+priv struct CachedSourceNetwork {
+    priv info: SourceNetworkInfo,
+    priv expires_unix: i64,
+}
+
 priv struct CachedWhois {
     priv result: WhoisLookupResult,
     priv expires_unix: i64,
@@ -77,6 +91,7 @@ priv struct EnrichState {
     priv ptr_cache: Map<str, CachedPtr>,
     priv asn_org_cache: Map<u32, CachedAsnOrg>,
     priv ip_origin_cache: Map<str, CachedIpOrigin>,
+    priv source_net_cache: Map<str, CachedSourceNetwork>,
     priv whois_cache: Map<str, CachedWhois>,
 }
 
@@ -93,6 +108,7 @@ pub fn Enricher.new(config: lg.core.EnrichmentConfig) -> Enricher {
             ptr_cache: Map.new(),
             asn_org_cache: Map.new(),
             ip_origin_cache: Map.new(),
+            source_net_cache: Map.new(),
             whois_cache: Map.new(),
         }),
     }
@@ -443,6 +459,168 @@ pub fn Enricher.lookup_ip_origin_asn(
         })
     })
     found_asn
+}
+
+priv fn is_rir_handle_token(tok: str) -> bool {
+    if tok.len() < 3u64 { return false }
+    let has_dash: bool = false
+    let has_upper: bool = false
+    for i in 0..tok.len() {
+        let b: u8 = tok.byte(i)
+        if b == 0x2du8 || b == 0x5fu8 {
+            has_dash = true
+        } else if b >= 0x41u8 && b <= 0x5au8 {
+            has_upper = true
+        } else if b >= 0x30u8 && b <= 0x39u8 {
+            ()
+        } else {
+            return false
+        }
+    }
+    has_dash && has_upper
+}
+
+/// Normalizes a Team Cymru ASN organization label (both ARIN `"CLOUDFLARENET - Cloudflare, Inc., US"`
+/// and APNIC/RIPE `"EXAMPLE-AS-AP Example Networks Pty Ltd, AU"`) for clean human display in UI badges
+/// and Slack/Teams webhooks.
+pub fn clean_cymru_org_label(raw_org: str) -> str {
+    let trimmed: str = raw_org.trim()
+    if trimmed.is_empty() { return "" }
+    let without_cc: str = if trimmed.len() >= 5u64 {
+        let n: u64 = trimmed.len()
+        let c0: u8 = trimmed.byte(n - 4u64)
+        let c1: u8 = trimmed.byte(n - 3u64)
+        let c2: u8 = trimmed.byte(n - 2u64)
+        let c3: u8 = trimmed.byte(n - 1u64)
+        if c0 == 0x2cu8 && c1 == 0x20u8 && c2 >= 0x41u8 && c2 <= 0x5au8 && c3 >= 0x41u8 && c3 <= 0x5au8 {
+            trimmed[0u64..(n - 4u64)].trim()
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    }
+    if (try without_cc.find(" - ")) is .Ok(pos) {
+        if pos > 0u64 && pos + 3u64 < without_cc.len() {
+            let tail: str = without_cc[(pos + 3u64)..without_cc.len()].trim()
+            if !tail.is_empty() {
+                return tail
+            }
+        }
+    }
+    if (try without_cc.find(" ")) is .Ok(sp) {
+        let head: str = without_cc[0u64..sp]
+        if is_rir_handle_token(head) && sp + 1u64 < without_cc.len() {
+            let tail: str = without_cc[(sp + 1u64)..without_cc.len()].trim()
+            if !tail.is_empty() {
+                return tail
+            }
+        }
+    }
+    without_cc
+}
+
+/// Resolves `(prefix, asn, org, country)` for a trusted-proxy-resolved client `source_ip`.
+///
+/// Resets all fields to `"Unknown"` when `source_ip` is loopback, private, `"direct"`, or
+/// `"anonymous"`, never querying external DNS for non-public addresses.
+pub fn Enricher.lookup_source_network(
+    enricher: Enricher,
+    source_ip: str,
+    rib_fallback: Option<(u32, str)>,
+    now_unix: i64,
+) -> SourceNetworkInfo needs { net.dns.Dns } {
+    let trimmed_ip: str = source_ip.trim()
+    if trimmed_ip.is_empty() || !lg.core.is_public_unicast_str(trimmed_ip) {
+        return SourceNetworkInfo {}
+    }
+    let .Ok(ip) = try std.sys.IpAddr.parse(trimmed_ip) else {
+        return SourceNetworkInfo {}
+    }
+    let canon_ip: str = std.text.show(ip)
+
+    let (cached_hit, cfg): (Option<SourceNetworkInfo>, lg.core.EnrichmentConfig) =
+        std.sync.Mutex.with<EnrichState, (Option<SourceNetworkInfo>, lg.core.EnrichmentConfig)>(
+            enricher.state,
+            |mut st: EnrichState| -> (Option<SourceNetworkInfo>, lg.core.EnrichmentConfig) {
+                let hit: Option<SourceNetworkInfo> = match st.source_net_cache.lookup(canon_ip) {
+                    .Some(entry) if entry.expires_unix > now_unix => .Some(entry.info.clone()),
+                    _ => .None,
+                }
+                (hit, st.config.clone())
+            },
+        )
+    if cached_hit is .Some(info) {
+        return info
+    }
+
+    let asn_num: Option<u32> = .None
+    let prefix_str: str = "Unknown"
+    let country_str: str = "Unknown"
+
+    if cfg.asn_cymru_enabled {
+        if resolve_dns_query_options(cfg) is .Some(opts) {
+            if query_first_txt(opts, cymru_origin_qname(ip)) is .Some(txt) {
+                if parse_cymru_origin_txt(txt) is .Some((c_asn, c_pfx, c_cc)) {
+                    asn_num = .Some(c_asn)
+                    if !c_pfx.is_empty() { prefix_str = c_pfx }
+                    if !c_cc.is_empty() { country_str = c_cc }
+                }
+            }
+        }
+    }
+
+    if asn_num.is_none() || prefix_str == "Unknown" {
+        if rib_fallback is .Some((rib_asn, rib_pfx)) {
+            if asn_num.is_none() && rib_asn > 0u32 {
+                asn_num = .Some(rib_asn)
+            }
+            if prefix_str == "Unknown" && !rib_pfx.is_empty() {
+                prefix_str = rib_pfx.clone()
+            }
+        }
+    }
+    if asn_num.is_none() {
+        asn_num = well_known_ip_asn(ip)
+    }
+
+    let asn_str: str = "Unknown"
+    let org_str: str = "Unknown"
+    if asn_num is .Some(a) && a > 0u32 {
+        asn_str = std.text.show(a)
+        let raw_org: str = enricher.lookup_asn_org(a, now_unix)
+        let clean_org: str = clean_cymru_org_label(raw_org)
+        if !clean_org.is_empty() {
+            org_str = clean_org
+        }
+        if country_str == "Unknown" && cfg.asn_cymru_enabled {
+            if resolve_dns_query_options(cfg) is .Some(opts) {
+                if query_first_txt(opts, "AS${a}.asn.cymru.com") is .Some(atxt) {
+                    if parse_cymru_asn_txt(atxt) is .Some((_, acc, _, _)) && !acc.is_empty() {
+                        country_str = acc
+                    }
+                }
+            }
+        }
+    }
+
+    let resolved: SourceNetworkInfo = SourceNetworkInfo {
+        prefix: prefix_str,
+        asn: asn_str,
+        org: org_str,
+        country: country_str,
+    }
+    let ttl: i64 = if asn_num.is_some() { 3600i64 } else { 300i64 }
+    let _ = std.sync.Mutex.with<EnrichState, ()>(enricher.state, |mut st: EnrichState| -> () {
+        if st.source_net_cache.len() > 4096u64 {
+            st.source_net_cache = Map.new()
+        }
+        st.source_net_cache.insert(canon_ip, CachedSourceNetwork {
+            info: resolved.clone(),
+            expires_unix: now_unix + ttl,
+        })
+    })
+    resolved
 }
 
 /// Annotates every node in `table.graph` with static well-known organization labels (zero I/O).

@@ -603,3 +603,76 @@ address = \"192.0.2.1\"
         assert (try parse_config_toml(bad_strict)).is_err()
     }
 }
+
+test "webhook TOML configuration parsing, env expansion, secret redaction, and validation" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SLACK_HOOK_PATH", "T000/B111/S3CR3T_HOOK")
+        std.sys.Env.Test.set("WEBHOOK_BEARER", "tok-super-secret")
+
+        let ok_toml: str = "
+[site]
+title = \"AS65000 LG\"
+primary_asn = 65000
+
+[webhook]
+enabled = true
+provider = \"slack\"
+url = \"https://hooks.slack.com/services/$${SLACK_HOOK_PATH}\"
+include_cached = false
+include_headers = true
+timeout_ms = 3500
+auth_mode = \"bearer\"
+auth_password = \"$${WEBHOOK_BEARER}\"
+
+[[webhook.header]]
+name = \"X-LG-Node\"
+value = \"edge01-secret\"
+
+[[device]]
+id = \"syd-edge01\"
+name = \"Sydney Edge 01\"
+address = \"192.0.2.1\"
+"
+        let parsed: Config = parse_config_toml(ok_toml)?
+        assert parsed.webhook.enabled
+        assert parsed.webhook.provider == .Slack
+        assert parsed.webhook.url == "https://hooks.slack.com/services/T000/B111/S3CR3T_HOOK"
+        assert !parsed.webhook.include_cached
+        assert parsed.webhook.include_headers
+        assert parsed.webhook.timeout_ms == 3500u32
+        assert parsed.webhook.auth_mode == .Bearer
+        assert parsed.webhook.auth_password == .Some("tok-super-secret")
+        assert parsed.webhook.headers.len() == 1u64
+        assert parsed.webhook.headers[0].name == "X-LG-Node"
+        assert parsed.webhook.headers[0].value == "edge01-secret"
+
+        // Secret webhook URL, auth token, and custom header values must never leak in `std.Show`.
+        let shown_wh: str = std.text.show(parsed.webhook)
+        assert !shown_wh.contains("S3CR3T_HOOK")
+        assert !shown_wh.contains("hooks.slack.com")
+        assert !shown_wh.contains("tok-super-secret")
+        assert !shown_wh.contains("edge01-secret")
+        assert shown_wh.contains("[redacted]")
+
+        // MS Teams + Basic auth and Generic + API-Key auth variants.
+        let teams_toml: str = "[webhook]\nenabled = true\nprovider = \"msteams\"\nurl = \"https://outlook.office.com/webhook/abc\"\nauth_mode = \"basic\"\nauth_username = \"bot\"\nauth_password = \"pw\"\n[[device]]\nid = \"d1\"\nname = \"D1\"\naddress = \"192.0.2.1\"\n"
+        let teams_cfg: Config = parse_config_toml(teams_toml)?
+        assert teams_cfg.webhook.provider == .MsTeams
+        assert teams_cfg.webhook.auth_mode == .Basic
+
+        let gen_toml: str = "[webhook]\nenabled = true\nprovider = \"generic\"\nurl = \"http://127.0.0.1:9000/hook\"\nauth_mode = \"api_key\"\nauth_header = \"X-Webhook-Key\"\nauth_password = \"k1\"\n[[device]]\nid = \"d1\"\nname = \"D1\"\naddress = \"192.0.2.1\"\n"
+        let gen_cfg: Config = parse_config_toml(gen_toml)?
+        assert gen_cfg.webhook.provider == .Generic
+        assert gen_cfg.webhook.auth_mode == .ApiKey
+
+        // Reject missing URL when enabled, non-HTTP scheme, CRLF in URL, out-of-range timeout,
+        // missing auth credentials, and invalid header characters.
+        assert (try parse_config_toml("[webhook]\nenabled = true\n[[device]]\nid = \"d1\"\nname = \"D1\"\naddress = \"192.0.2.1\"\n")).is_err()
+        assert (try parse_config_toml("[webhook]\nenabled = true\nurl = \"ftp://example.com/hook\"\n[[device]]\nid = \"d1\"\nname = \"D1\"\naddress = \"192.0.2.1\"\n")).is_err()
+        assert (try parse_config_toml("[webhook]\nenabled = true\nurl = \"https://hooks.slack.com/a b\"\n[[device]]\nid = \"d1\"\nname = \"D1\"\naddress = \"192.0.2.1\"\n")).is_err()
+        assert (try parse_config_toml("[webhook]\ntimeout_ms = 50\n[[device]]\nid = \"d1\"\nname = \"D1\"\naddress = \"192.0.2.1\"\n")).is_err()
+        assert (try parse_config_toml("[webhook]\nauth_mode = \"bearer\"\n[[device]]\nid = \"d1\"\nname = \"D1\"\naddress = \"192.0.2.1\"\n")).is_err()
+        assert (try parse_config_toml("[webhook]\nauth_mode = \"basic\"\nauth_password = \"pw\"\n[[device]]\nid = \"d1\"\nname = \"D1\"\naddress = \"192.0.2.1\"\n")).is_err()
+        assert (try parse_config_toml("[webhook]\n[[webhook.header]]\nname = \"Bad:Name\"\nvalue = \"v\"\n[[device]]\nid = \"d1\"\nname = \"D1\"\naddress = \"192.0.2.1\"\n")).is_err()
+    }
+}

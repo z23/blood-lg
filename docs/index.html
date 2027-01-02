@@ -43,12 +43,13 @@
           drivers (Arista EOS SSH &amp; HTTPS eAPI, Juniper Junos, FRRouting, BIRD 2, Cisco IOS-XR,
           Cisco NX-OS), pooled SSH sessions, live SSE diagnostic streaming, an in-memory BMP v3 &amp;
           receive-only BGP-4 speaker RIB with RFC 2385 TCP-MD5 and RFC 5082 GTSM, incremental
-          RPKI-RTR (ROV + ASPA), WHOIS/RDAP enrichment, SQLite WAL snapshots, and a zero-build Web UI.
+          RPKI-RTR (ROV + ASPA), WHOIS/RDAP enrichment, Slack/Teams query webhooks, SQLite WAL
+          snapshots, and a zero-build Web UI.
         </p>
 
         <div class="hero-stats">
           <div class="stat"><b>6</b> NOS drivers + BMP/BGP RIB</div>
-          <div class="stat"><b>49</b> passing tests</div>
+          <div class="stat"><b>51</b> passing tests</div>
           <div class="stat"><b>0</b> <code>std.Unsafe</code> &middot; <b>0</b> lint findings</div>
           <div class="stat"><b>TCP-MD5</b> &amp; <b>GTSM</b> multi-hop</div>
           <div class="stat">CI: <b>Linux &amp; macOS</b></div>
@@ -113,8 +114,8 @@
             <p>Public-unicast-only forward hostname target resolution, PTR enrichment, Team Cymru DNS TXT ASN/Org lookups, and RFC 3912 Port 43 WHOIS + RFC 9083 HTTPS RDAP inspection.</p>
           </div>
           <div class="card">
-            <h3>Hardened Production Ops <span class="badge">SIGHUP + SQLite</span></h3>
-            <p><code>SIGHUP</code> live config reload preserving active BMP/BGP RIBs, IPv6 <code>/64</code> bucketed rate limiting, SQLite WAL caching &amp; share snapshots, Bearer-protected <code>/metrics</code>, Docker, systemd, and Caddy configs.</p>
+            <h3>Hardened Production Ops <span class="badge">SIGHUP + Webhooks</span></h3>
+            <p><code>SIGHUP</code> live config reload preserving active BMP/BGP RIBs, Slack Block Kit / MS Teams / Generic query webhooks with Team Cymru source enrichment, IPv6 <code>/64</code> rate limiting, SQLite WAL snapshots, and Bearer-protected <code>/metrics</code>.</p>
           </div>
         </div>
       </section>

@@ -118,6 +118,7 @@ pub fn run_bound_server(
 
     let srv_err: Option<lg.core.Error> = .None
     rt.streams.live_workers.store(true, .Release)
+    rt.webhooks.live_workers.store(true, .Release)
     provide {
         http.SseHub.None,
         http.PipeLane.None,
@@ -146,6 +147,22 @@ pub fn run_bound_server(
                     }
                 }
             }
+            let webhook_task_1: std.tasks.Task<(), std.tasks.NoError> = fork {
+                while !stop.load(.Acquire) {
+                    match try rt.webhooks.jobs.recv() {
+                        .Ok(wjob) => deliver_webhook_job(rt, wjob),
+                        .Err(_) => break,
+                    }
+                }
+            }
+            let webhook_task_2: std.tasks.Task<(), std.tasks.NoError> = fork {
+                while !stop.load(.Acquire) {
+                    match try rt.webhooks.jobs.recv() {
+                        .Ok(wjob) => deliver_webhook_job(rt, wjob),
+                        .Err(_) => break,
+                    }
+                }
+            }
             let http_task: std.tasks.Task<Option<lg.core.Error>, std.tasks.NoError> = fork {
                 match ch.try_recv() {
                     .Ok(b) => {
@@ -160,11 +177,13 @@ pub fn run_bound_server(
                         }
                         pool.close()
                         rt.streams.jobs.close()
+                        rt.webhooks.jobs.close()
                         out_err
                     },
                     .Err(_) => {
                         pool.close()
                         rt.streams.jobs.close()
+                        rt.webhooks.jobs.close()
                         Option<lg.core.Error>.Some(.Io { detail: "missing bound server" })
                     },
                 }
@@ -172,12 +191,16 @@ pub fn run_bound_server(
             srv_err = std.tasks.Task.join_ok<Option<lg.core.Error>>(move http_task)
             pool.close()
             rt.streams.jobs.close()
+            rt.webhooks.jobs.close()
             std.tasks.Task.join_ok<()>(move pool_task)
             std.tasks.Task.join_ok<()>(move stream_task_1)
             std.tasks.Task.join_ok<()>(move stream_task_2)
+            std.tasks.Task.join_ok<()>(move webhook_task_1)
+            std.tasks.Task.join_ok<()>(move webhook_task_2)
         }
     }
     rt.streams.live_workers.store(false, .Release)
+    rt.webhooks.live_workers.store(false, .Release)
     if srv_err is .Some(e) {
         fail e
     }

@@ -429,6 +429,60 @@ pub struct RpkiConfig {
     pub aspa_default_role: str = "auto",
 }
 
+/// Outbound query notification webhook provider (`[webhook].provider`).
+@derive(std.Eq, std.Show, Copy)
+pub enum WebhookProvider {
+    Slack,
+    MsTeams,
+    Generic,
+}
+
+/// Optional HTTP authentication mode on `[webhook]` (`auth_mode`).
+@derive(std.Eq, std.Show, Copy)
+pub enum WebhookAuthMode {
+    Unset,
+    Bearer,
+    Basic,
+    ApiKey,
+}
+
+/// Extra static HTTP header attached to outbound webhook POST requests (`[[webhook.header]]`).
+@derive(std.Eq)
+pub struct WebhookHeader {
+    pub name: str,
+    pub value: str,
+}
+
+impl std.Show for WebhookHeader {
+    fn show(h: WebhookHeader, mut out: str) {
+        out.push("WebhookHeader(name=${h.name}, value=[redacted])")
+    }
+}
+
+/// Outbound query notification webhook settings (`[webhook]`, secrets redacted on `Show`).
+@derive(std.Eq)
+pub struct WebhookConfig {
+    pub enabled: bool = false,
+    pub provider: WebhookProvider = .Slack,
+    pub url: str = "",
+    pub timeout_ms: u32 = 5_000u32,
+    pub include_headers: bool = true,
+    pub include_cached: bool = true,
+    pub auth_mode: WebhookAuthMode = .Unset,
+    pub auth_username: str = "",
+    pub auth_password: Option<str> = .None,
+    pub auth_header: str = "X-API-Key",
+    pub headers: Vec<WebhookHeader> = [],
+}
+
+impl std.Show for WebhookConfig {
+    fn show(w: WebhookConfig, mut out: str) {
+        let has_url: bool = !w.url.is_empty()
+        let has_secret: bool = w.auth_password.is_some()
+        out.push("WebhookConfig(enabled=${w.enabled}, provider=${std.text.show(w.provider)}, url=${if has_url { "[redacted]" } else { "none" }}, auth=${std.text.show(w.auth_mode)}, secret=${if has_secret { "[redacted]" } else { "none" }})")
+    }
+}
+
 /// Optional DNS, PTR, Team Cymru ASN/Org, and WHOIS/RDAP enrichment settings.
 @derive(std.Eq, std.Show)
 pub struct EnrichmentConfig {
@@ -580,6 +634,7 @@ pub struct Config {
     pub bgp: BgpSpeakerConfig = BgpSpeakerConfig {},
     pub rpki: RpkiConfig = RpkiConfig {},
     pub enrichment: EnrichmentConfig = EnrichmentConfig {},
+    pub webhook: WebhookConfig = WebhookConfig {},
     pub communities: CommunityFilterConfig = CommunityFilterConfig {},
     pub devices: Vec<DeviceConfig> = [],
     pub custom_directives: Vec<CustomDirectiveConfig> = [],

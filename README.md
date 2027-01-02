@@ -2,7 +2,7 @@
 
 A modern, hardened, single-binary **Network Looking Glass** written in [Blood](https://github.com/anomalyco/blood) (`0.0.30`) on top of [`blood-net`](https://github.com/z23/blood-net) (`v0.9.5`).
 
-Built as a clean-room replacement for legacy Python/Node looking glasses with multi-vendor router drivers (**Arista EOS** SSH & stateless HTTPS JSON-RPC **eAPI**, **Juniper Junos**, **FRRouting**, **BIRD 2**, **Cisco IOS-XR**, and **Cisco NX-OS**), persistent SSH session pooling, **Server-Sent Events (SSE)** live-streaming `ping` & `traceroute`, a built-in **BMP v3** & **receive-only BGP-4 speaker** RIB collector, incremental **RPKI-RTR (ROV + ASPA)** validation, **Team Cymru / WHOIS / RDAP** enrichment, **SQLite WAL** caching & shareable snapshots, `SIGHUP` hot-reload, and a zero-build embedded Web UI.
+Built as a clean-room replacement for legacy Python/Node looking glasses with multi-vendor router drivers (**Arista EOS** SSH & stateless HTTPS JSON-RPC **eAPI**, **Juniper Junos**, **FRRouting**, **BIRD 2**, **Cisco IOS-XR**, and **Cisco NX-OS**), persistent SSH session pooling, **Server-Sent Events (SSE)** live-streaming `ping` & `traceroute`, a built-in **BMP v3** & **receive-only BGP-4 speaker** RIB collector, incremental **RPKI-RTR (ROV + ASPA)** validation, **Team Cymru / WHOIS / RDAP** enrichment, **Slack / MS Teams / Generic** query webhooks, **SQLite WAL** caching & shareable snapshots, `SIGHUP` hot-reload, and a zero-build embedded Web UI.
 
 ## Highlights
 
@@ -23,6 +23,9 @@ Built as a clean-room replacement for legacy Python/Node looking glasses with mu
   - Automatic public-unicast hostname target resolution for `ping`, `traceroute`, and `bgp_route` (honoring `enrichment.dns_server`).
   - Live **Team Cymru DNS `TXT`** IP-to-ASN and ASN-to-Organization enrichment with bounded TTL caches and offline well-known fallback.
   - Click-to-inspect **WHOIS / RDAP Inspector** (`GET /api/v1/whois?q=AS13335` or public IP/CIDR) powered by `net.whois` (RFC 3912 referral-chasing Port 43 WHOIS with `ReferralScope.PublicOnly` + optional RFC 9083 HTTPS RDAP).
+- **Asynchronous Query Webhooks (`[webhook]`):**
+  - **Slack Block Kit**, **Microsoft Teams `MessageCard`**, and **Generic JSON** query notification webhooks delivered asynchronously on bounded background workers so slow endpoints never delay queries.
+  - Enriches visitor `Source IP` (strictly resolved via `trusted_proxies` anti-spoofing rules) with **Source Prefix**, **Source ASN**, **Source Country**, and **Source Organization** via Team Cymru DNS `TXT` + local BMP/BGP RIB fallback, optional sanitized request headers (`include_headers`), cache-hit filtering (`include_cached`), Bearer/Basic/API-Key auth, and `blood_lg_webhooks_total` Prometheus counters.
 - **Hardened & Production-Ready:**
   - Zero `std.Unsafe`, zero custom C files, `0` findings under `blood lint` (`lexicon: true`).
   - **`SIGHUP` live configuration reload** â€” atomically reloads devices, credentials, directives, communities, rate limits, and auth tokens while preserving active in-memory BMP/BGP RIBs and RPKI-RTR caches.
@@ -88,7 +91,7 @@ The zero-build Web UI is embedded directly inside the single `blood-lg` binary â
 | `pkg/exec` | `lg.exec` | Persistent `SshSessionPool`, stateless Arista eAPI JSON-RPC client, BMP v3 + BGP-4 speaker RIB, incremental RPKI-RTR (ROV+ASPA), concurrency limiter |
 | `pkg/store` | `lg.store` | SQLite WAL query cache, share snapshots with BLAKE3-hashed delete tokens, JSON response/SSE encoders, anonymized audit log |
 | `pkg/enrich` | `lg.enrich` | Public-unicast `dns_server`-aware A/AAAA & PTR lookups, Team Cymru DNS `TXT` ASN/Org enrichment, RFC 3912 WHOIS & RFC 9083 RDAP client |
-| `pkg/web` | `lg.web` | `http.WorkerPool` REST API, SSE `/api/v1/query/stream`, IPv6 `/64` rate limiter, Bearer-protected `/metrics`, hot-reloadable `Runtime`, embedded SPA |
+| `pkg/web` | `lg.web` | `http.WorkerPool` REST API, SSE `/api/v1/query/stream`, Slack/Teams/Generic query webhooks, IPv6 `/64` rate limiter, Bearer-protected `/metrics`, hot-reloadable `Runtime`, embedded SPA |
 | `cmd/blood-lg` | `blood_lg` | `serve` (live / `--demo`), `check`, and `test` CLI daemon with `SIGHUP` hot-reload and graceful `SIGINT`/`SIGTERM` drain |
 
 ## Development

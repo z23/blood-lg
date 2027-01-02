@@ -1,0 +1,512 @@
+/// Asynchronous query notification webhooks (Slack Block Kit, Microsoft Teams MessageCard,
+/// and Generic JSON) for `blood-lg` (`namespace lg.web`). Zero FFI, zero `std.Unsafe`.
+///
+/// Security invariants:
+/// - `source_ip` is ALWAYS resolved from `client_ip_from_req` (honoring `trusted_proxies` and
+///   `trust_forwarded_headers`), never from unvalidated `X-Real-IP` / `X-Forwarded-For` headers.
+/// - Untrusted request headers and targets are sanitized (`&`, `<`, `>`, backticks, and control
+///   characters) before embedding in Slack `mrkdwn` or Teams markdown so visitors cannot inject
+///   `<!channel>` / `<!here>` pings or disguised `<url|label>` phishing links.
+/// - Delivery runs asynchronously on bounded background worker tasks (`WebhookDispatcher`) with
+///   drop-on-full backpressure protection so slow or unreachable webhook endpoints never delay
+///   looking glass queries.
+namespace lg.web
+
+priv const MAX_HEADER_VALUE_BYTES: u64 = 256u64
+priv const WEBHOOK_QUEUE_CAPACITY: u64 = 256u64
+
+/// Informational HTTP request headers captured for query webhook notifications.
+@derive(std.Eq, std.Show)
+pub struct WebhookHeaders {
+    pub user_agent: Option<str> = .None,
+    pub referer: Option<str> = .None,
+    pub accept_encoding: Option<str> = .None,
+    pub accept_language: Option<str> = .None,
+    pub x_real_ip: Option<str> = .None,
+    pub x_forwarded_for: Option<str> = .None,
+}
+
+/// Complete enriched webhook event ready for Slack, MS Teams, or Generic JSON serialization.
+@derive(std.Eq, std.Show)
+pub struct WebhookEvent {
+    pub site_title: str = "blood-lg",
+    pub query_location: str,
+    pub query_type: str,
+    pub query_target: str,
+    pub source_ip: str = "Unknown",
+    pub network: lg.enrich.SourceNetworkInfo = lg.enrich.SourceNetworkInfo {},
+    pub headers: WebhookHeaders = WebhookHeaders {},
+    pub cached: bool = false,
+    pub timestamp_unix: i64 = 0i64,
+}
+
+/// Queued background webhook job (source network enrichment runs off the request critical path).
+pub struct WebhookJob {
+    pub query_location: str,
+    pub query_type: str,
+    pub query_target: str,
+    pub source_ip: str,
+    pub headers: WebhookHeaders,
+    pub cached: bool,
+    pub timestamp_unix: i64,
+}
+
+/// Bounded asynchronous webhook job queue paired with background worker tasks on `run_bound_server`
+/// (and deterministic inline execution when `live_workers` is `false` under `http.TestServer`).
+pub struct WebhookDispatcher {
+    pub jobs: std.sync.Channel<WebhookJob>,
+    pub live_workers: std.sync.Atomic<bool>,
+}
+
+pub fn WebhookDispatcher.new() -> WebhookDispatcher {
+    WebhookDispatcher {
+        jobs: std.sync.Channel.new<WebhookJob>(WEBHOOK_QUEUE_CAPACITY),
+        live_workers: std.sync.Atomic.new<bool>(false),
+    }
+}
+
+pub fn WebhookDispatcher.close(move d: WebhookDispatcher) {
+    let WebhookDispatcher { jobs, .. } = move d
+    std.sync.Channel.release<WebhookJob>(move jobs)
+}
+
+priv fn sanitize_header_raw(val: Option<str>) -> Option<str> {
+    let .Some(raw) = val else { return .None }
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let limit: u64 = std.num.min<u64>(trimmed.len(), MAX_HEADER_VALUE_BYTES)
+    let end: u64 = trimmed.floor_char_boundary(limit)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end)
+    for i in 0..end {
+        let b: u8 = trimmed.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            buf.push_byte(0x20u8)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    match try buf.to_str() {
+        .Ok(s) if !s.is_empty() => .Some(s),
+        _ => .None,
+    }
+}
+
+/// Extracts the 6 informational request headers (`user-agent`, `referer`, `accept-encoding`,
+/// `accept-language`, `x-real-ip`, `x-forwarded-for`) from `req`.
+pub fn capture_webhook_headers(req: http.Request) -> WebhookHeaders {
+    WebhookHeaders {
+        user_agent: sanitize_header_raw(req.header("User-Agent")),
+        referer: sanitize_header_raw(req.header("Referer")),
+        accept_encoding: sanitize_header_raw(req.header("Accept-Encoding")),
+        accept_language: sanitize_header_raw(req.header("Accept-Language")),
+        x_real_ip: sanitize_header_raw(req.header("X-Real-IP")),
+        x_forwarded_for: sanitize_header_raw(req.header("X-Forwarded-For")),
+    }
+}
+
+/// Formats `timestamp_unix` as `"YYYY MM DD HH:MM:SS UTC"`.
+pub fn format_webhook_timestamp_utc(timestamp_unix: i64) -> str {
+    let dt: std.time.DateTime = std.time.utc(std.time.Timestamp {
+        ns: timestamp_unix * 1_000_000_000i64,
+    })
+    std.time.format_civil(dt, "%Y %m %d %H:%M:%S UTC")
+}
+
+/// Escapes Slack `mrkdwn` control characters (`&`, `<`, `>`, CR/LF, and backticks) while preserving
+/// valid multi-byte UTF-8 scalars so untrusted headers or query strings cannot inject `<!channel>`
+/// mentions or `<url|label>` links.
+pub fn escape_slack_mrkdwn(raw: str, _inside_code: bool) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len() + 8u64)
+    for i in 0..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b == 0x26u8 {
+            buf.push_str("&amp;")
+        } else if b == 0x3cu8 {
+            buf.push_str("&lt;")
+        } else if b == 0x3eu8 {
+            buf.push_str("&gt;")
+        } else if b == 0x60u8 {
+            buf.push_byte(0x27u8)
+        } else if b < 0x20u8 || b == 0x7fu8 {
+            buf.push_byte(0x20u8)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    match try buf.to_str() {
+        .Ok(out) if !out.is_empty() => out,
+        _ => "None",
+    }
+}
+
+priv fn make_slack_field(label: str, value: str, as_code: bool) -> str {
+    if as_code {
+        let clean: str = escape_slack_mrkdwn(value, true)
+        "*${label}*\n`${clean}`"
+    } else {
+        let clean: str = escape_slack_mrkdwn(value, false)
+        "*${label}*\n${clean}"
+    }
+}
+
+priv fn write_slack_mrkdwn_obj(mut w: std.json.Writer, text: str) {
+    w.begin_object()
+    w.field_str("type", "mrkdwn")
+    w.field_str("text", text)
+    w.end_object()
+}
+
+priv fn normalized_source_display(source_ip: str) -> str {
+    if source_ip.is_empty() || source_ip == "direct" || source_ip == "anonymous" {
+        "Unknown"
+    } else {
+        source_ip.clone()
+    }
+}
+
+/// Formats `event` as a Slack Block Kit Incoming Webhook JSON payload.
+pub fn format_slack_webhook_json(event: WebhookEvent, include_headers: bool) -> str {
+    let app_name: str = if event.site_title.trim().is_empty() { "blood-lg" } else { event.site_title.trim() }
+    let summary_text: str = "${app_name} received a valid query with the following data"
+    let time_utc: str = format_webhook_timestamp_utc(event.timestamp_unix)
+    let src_disp: str = normalized_source_display(event.source_ip)
+
+    let w: std.json.Writer = std.json.Writer.with_capacity(1536u64)
+    w.begin_object()
+    w.field_str("text", summary_text)
+    w.key("blocks")
+    w.begin_array()
+
+    // 1. Timestamp header block (`*YYYY MM DD HH:MM:SS UTC*`)
+    w.begin_object()
+    w.field_str("type", "section")
+    w.key("text")
+    write_slack_mrkdwn_obj(mut w, "*${time_utc}*")
+    w.end_object()
+
+    // 2. Query metadata 2-column fields (`Query Location`, `Query Target`, `Query Type`)
+    w.begin_object()
+    w.field_str("type", "section")
+    w.key("fields")
+    w.begin_array()
+    write_slack_mrkdwn_obj(mut w, make_slack_field("Query Location", event.query_location, false))
+    write_slack_mrkdwn_obj(mut w, make_slack_field("Query Target", event.query_target, true))
+    write_slack_mrkdwn_obj(mut w, make_slack_field("Query Type", event.query_type, false))
+    w.end_array()
+    w.end_object()
+
+    // 3. Divider + Source Network 2-column fields (`Source IP`, `Source Prefix`, `Source ASN`, `Source Country`, `Source Organization`)
+    w.begin_object()
+    w.field_str("type", "divider")
+    w.end_object()
+
+    w.begin_object()
+    w.field_str("type", "section")
+    w.key("fields")
+    w.begin_array()
+    write_slack_mrkdwn_obj(mut w, make_slack_field("Source IP", src_disp, true))
+    write_slack_mrkdwn_obj(mut w, make_slack_field("Source Prefix", event.network.prefix, true))
+    write_slack_mrkdwn_obj(mut w, make_slack_field("Source ASN", event.network.asn, true))
+    write_slack_mrkdwn_obj(mut w, make_slack_field("Source Country", event.network.country, false))
+    write_slack_mrkdwn_obj(mut w, make_slack_field("Source Organization", event.network.org, false))
+    w.end_array()
+    w.end_object()
+
+    // 4. Optional Request Headers block (`user-agent`, `referer`, `accept-encoding`, `accept-language`, `x-real-ip`, `x-forwarded-for`)
+    if include_headers {
+        w.begin_object()
+        w.field_str("type", "divider")
+        w.end_object()
+
+        let h_lines: Vec<str> = [
+            make_slack_field("user-agent", event.headers.user_agent ?? "None", true),
+            make_slack_field("referer", event.headers.referer ?? "None", true),
+            make_slack_field("accept-encoding", event.headers.accept_encoding ?? "None", true),
+            make_slack_field("accept-language", event.headers.accept_language ?? "None", true),
+            make_slack_field("x-real-ip", event.headers.x_real_ip ?? "None", true),
+            make_slack_field("x-forwarded-for", event.headers.x_forwarded_for ?? "None", true),
+        ]
+        let headers_text: str = "*Headers*\n"
+        headers_text.push(std.text.join(h_lines, "\n"))
+
+        w.begin_object()
+        w.field_str("type", "section")
+        w.key("text")
+        write_slack_mrkdwn_obj(mut w, headers_text)
+        w.end_object()
+    }
+
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn write_teams_fact(mut w: std.json.Writer, name: str, val: str, as_code: bool) {
+    let clean: str = escape_slack_mrkdwn(val, as_code)
+    let formatted: str = if as_code { "`${clean}`" } else { clean }
+    w.begin_object()
+    w.field_str("name", name)
+    w.field_str("value", formatted)
+    w.end_object()
+}
+
+/// Formats `event` as a Microsoft Teams `MessageCard` JSON payload.
+pub fn format_msteams_webhook_json(event: WebhookEvent, include_headers: bool) -> str {
+    let app_name: str = if event.site_title.trim().is_empty() { "blood-lg" } else { event.site_title.trim() }
+    let summary_text: str = "${app_name} received a valid query with the following data"
+    let time_utc: str = format_webhook_timestamp_utc(event.timestamp_unix)
+    let src_disp: str = normalized_source_display(event.source_ip)
+
+    let w: std.json.Writer = std.json.Writer.with_capacity(1536u64)
+    w.begin_object()
+    w.field_str("@type", "MessageCard")
+    w.field_str("@context", "http://schema.org/extensions")
+    w.field_str("themeColor", "e11d48")
+    w.field_str("summary", summary_text)
+    w.key("sections")
+    w.begin_array()
+
+    w.begin_object()
+    w.field_str("activityTitle", summary_text)
+    w.field_str("activitySubtitle", time_utc)
+    w.key("facts")
+    w.begin_array()
+    write_teams_fact(mut w, "Query Location", event.query_location, false)
+    write_teams_fact(mut w, "Query Target", event.query_target, true)
+    write_teams_fact(mut w, "Query Type", event.query_type, false)
+    w.end_array()
+    w.end_object()
+
+    w.begin_object()
+    w.field_bool("markdown", true)
+    w.field_str("title", "Source Information")
+    w.key("facts")
+    w.begin_array()
+    write_teams_fact(mut w, "IP", src_disp, true)
+    write_teams_fact(mut w, "Prefix", event.network.prefix, true)
+    write_teams_fact(mut w, "ASN", event.network.asn, true)
+    write_teams_fact(mut w, "Country", event.network.country, false)
+    write_teams_fact(mut w, "Organization", event.network.org, false)
+    w.end_array()
+    w.end_object()
+
+    if include_headers {
+        w.begin_object()
+        w.field_bool("markdown", true)
+        w.field_str("title", "Request Headers")
+        w.key("facts")
+        w.begin_array()
+        write_teams_fact(mut w, "user-agent", event.headers.user_agent ?? "None", true)
+        write_teams_fact(mut w, "referer", event.headers.referer ?? "None", true)
+        write_teams_fact(mut w, "accept-encoding", event.headers.accept_encoding ?? "None", true)
+        write_teams_fact(mut w, "accept-language", event.headers.accept_language ?? "None", true)
+        write_teams_fact(mut w, "x-real-ip", event.headers.x_real_ip ?? "None", true)
+        write_teams_fact(mut w, "x-forwarded-for", event.headers.x_forwarded_for ?? "None", true)
+        w.end_array()
+        w.end_object()
+    }
+
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn write_opt_str_field(mut w: std.json.Writer, key: str, val: Option<str>) {
+    match val {
+        .Some(s) => w.field_str(key, s),
+        .None => {
+            w.key(key)
+            w.null()
+        },
+    }
+}
+
+/// Formats `event` as a structured generic JSON webhook payload.
+pub fn format_generic_webhook_json(event: WebhookEvent, include_headers: bool) -> str {
+    let src_disp: str = normalized_source_display(event.source_ip)
+    let rfc3339: str = std.time.format_rfc3339(std.time.Timestamp {
+        ns: event.timestamp_unix * 1_000_000_000i64,
+    })
+
+    let w: std.json.Writer = std.json.Writer.with_capacity(1024u64)
+    w.begin_object()
+    w.field_str("query_location", event.query_location)
+    w.field_str("query_type", event.query_type)
+    w.field_str("query_target", event.query_target)
+    w.field_str("source", src_disp)
+    w.field_bool("cached", event.cached)
+    w.field_str("timestamp", rfc3339)
+
+    w.key("network")
+    w.begin_object()
+    w.field_str("prefix", event.network.prefix)
+    w.field_str("asn", event.network.asn)
+    w.field_str("org", event.network.org)
+    w.field_str("country", event.network.country)
+    w.end_object()
+
+    if include_headers {
+        w.key("headers")
+        w.begin_object()
+        write_opt_str_field(mut w, "user-agent", event.headers.user_agent)
+        write_opt_str_field(mut w, "referer", event.headers.referer)
+        write_opt_str_field(mut w, "accept-encoding", event.headers.accept_encoding)
+        write_opt_str_field(mut w, "accept-language", event.headers.accept_language)
+        write_opt_str_field(mut w, "x-real-ip", event.headers.x_real_ip)
+        write_opt_str_field(mut w, "x-forwarded-for", event.headers.x_forwarded_for)
+        w.end_object()
+    }
+
+    w.end_object()
+    w.finish()
+}
+
+/// Renders `event` according to `provider` (`Slack`, `MsTeams`, or `Generic`).
+pub fn format_webhook_payload(
+    provider: lg.core.WebhookProvider,
+    event: WebhookEvent,
+    include_headers: bool,
+) -> str {
+    match provider {
+        .Slack => format_slack_webhook_json(event, include_headers),
+        .MsTeams => format_msteams_webhook_json(event, include_headers),
+        .Generic => format_generic_webhook_json(event, include_headers),
+    }
+}
+
+/// Enriches `job.source_ip` via Team Cymru DNS + local BMP/BGP RIB and POSTs the formatted
+/// webhook payload to `cfg.webhook.url`. Never throws; updates Prometheus webhook metrics.
+pub fn deliver_webhook_job(
+    rt: Runtime,
+    job: WebhookJob,
+) needs { net.dns.Dns, http.Client } {
+    let cfg: lg.core.Config = rt.current_config()
+    if !cfg.webhook.enabled || cfg.webhook.url.is_empty() {
+        return
+    }
+    if job.cached && !cfg.webhook.include_cached {
+        return
+    }
+
+    let rib_fallback: Option<(u32, str)> = match try std.sys.IpAddr.parse(job.source_ip) {
+        .Ok(ip) if lg.core.is_public_unicast_str(job.source_ip) => rt.engine.bmp.lookup_origin_route(ip),
+        _ => .None,
+    }
+    let net_info: lg.enrich.SourceNetworkInfo = rt.enricher.lookup_source_network(
+        job.source_ip,
+        rib_fallback,
+        job.timestamp_unix,
+    )
+
+    let ev: WebhookEvent = WebhookEvent {
+        site_title: cfg.site.title.clone(),
+        query_location: job.query_location.clone(),
+        query_type: job.query_type.clone(),
+        query_target: job.query_target.clone(),
+        source_ip: job.source_ip.clone(),
+        network: net_info,
+        headers: job.headers.clone(),
+        cached: job.cached,
+        timestamp_unix: job.timestamp_unix,
+    }
+    let body_json: str = format_webhook_payload(cfg.webhook.provider, ev, cfg.webhook.include_headers)
+
+    let total_ms: u64 = if cfg.webhook.timeout_ms == 0u32 {
+        5_000u64
+    } else {
+        cfg.webhook.timeout_ms.to_u64()
+    }
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: total_ms,
+        headers_ms: total_ms,
+        total_ms,
+        idle_ms: total_ms,
+    }
+    let req: http.ClientRequest = http.ClientRequest.post(cfg.webhook.url)
+        .with_timeout(timeout)
+        .with_max_response_bytes(65_536u64)
+        .with_json_body(body_json)
+
+    // Apply optional custom static headers (`[[webhook.header]]`).
+    for i in 0..cfg.webhook.headers.len() {
+        let h: lg.core.WebhookHeader = cfg.webhook.headers[i]
+        match try req.with_header(h.name, h.value) {
+            .Ok(next_req) => { req = next_req },
+            .Err(_) => {
+                rt.metrics.inc_webhook_failed()
+                return
+            },
+        }
+    }
+
+    // Apply optional HTTP authentication (`bearer`, `basic`, or `api_key`).
+    match cfg.webhook.auth_mode {
+        .Unset => (),
+        .Bearer => {
+            let tok: str = cfg.webhook.auth_password ?? ""
+            let hdr_val: str = "Bearer ${tok}"
+            defer std.text.zeroize(mut hdr_val)
+            match try req.with_header("Authorization", hdr_val) {
+                .Ok(next_req) => { req = next_req },
+                .Err(_) => {
+                    rt.metrics.inc_webhook_failed()
+                    return
+                },
+            }
+        },
+        .Basic => {
+            let pw: str = cfg.webhook.auth_password ?? ""
+            let user_pw: str = "${cfg.webhook.auth_username}:${pw}"
+            defer std.text.zeroize(mut user_pw)
+            let b64: str = std.enc.base64_str(user_pw, .Standard)
+            defer std.text.zeroize(mut b64)
+            let hdr_val: str = "Basic ${b64}"
+            defer std.text.zeroize(mut hdr_val)
+            match try req.with_header("Authorization", hdr_val) {
+                .Ok(next_req) => { req = next_req },
+                .Err(_) => {
+                    rt.metrics.inc_webhook_failed()
+                    return
+                },
+            }
+        },
+        .ApiKey => {
+            let key_val: str = cfg.webhook.auth_password ?? ""
+            let hdr_name: str = if cfg.webhook.auth_header.is_empty() { "X-API-Key" } else { cfg.webhook.auth_header }
+            match try req.with_header(hdr_name, key_val) {
+                .Ok(next_req) => { req = next_req },
+                .Err(_) => {
+                    rt.metrics.inc_webhook_failed()
+                    return
+                },
+            }
+        },
+    }
+
+    match try http.Client.execute(req) {
+        .Ok(resp) if resp.is_ok() => rt.metrics.inc_webhook_sent(),
+        .Ok(_) | .Err(_) => rt.metrics.inc_webhook_failed(),
+    }
+}
+
+/// Enqueues a query notification webhook onto `rt.webhooks` (or delivers inline under `http.TestServer`
+/// when background workers are not active). No-ops immediately when `[webhook].enabled` is `false`.
+pub fn enqueue_query_webhook(
+    rt: Runtime,
+    config: lg.core.Config,
+    move job: WebhookJob,
+) needs { net.dns.Dns, http.Client } {
+    if !config.webhook.enabled || config.webhook.url.is_empty() {
+        return
+    }
+    if job.cached && !config.webhook.include_cached {
+        return
+    }
+    if rt.webhooks.live_workers.load(.Acquire) {
+        if rt.webhooks.jobs.try_send(move job).is_err() {
+            rt.metrics.inc_webhook_dropped()
+        }
+    } else {
+        deliver_webhook_job(rt, job)
+    }
+}

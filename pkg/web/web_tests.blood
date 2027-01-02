@@ -652,3 +652,220 @@ test "metrics bearer token auth, non-loopback trust_forwarded_headers opt-in, an
         run_metrics_auth_proxy_and_reload_checks(rt)?
     }
 }
+
+priv fn run_webhook_query_checks(rt: Runtime) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Dns,
+    lg.exec.DeviceCli, net.dns.Dns, net.whois.Transport, http.Client, http.ClientStubCtrl
+} fails { http.RouteConflict, std.Malformed, std.json.Bad } {
+    provide { LgExchange(rt), http.WorkerLane.None, http.PipeLane.None } {
+        let srv: http.TestServer = http.TestServer.new()?
+
+        // 1. Fresh query from trusted proxy resolves Team Cymru source prefix/ASN/country/org
+        //    and posts a Slack Block Kit webhook notification.
+        let q1: http.TestRes = srv.call(
+            http.TestReq.post("/api/v1/query")
+                .header("X-Forwarded-For", "45.33.32.156")
+                .header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) Chrome/130.0.0.0 — <!channel>")
+                .header("Referer", "https://lg.example.net/")
+                .header("Accept-Encoding", "gzip, deflate, br, zstd")
+                .header("Accept-Language", "en-US,en;q=0.9")
+                .body_json("{\"location\":\"syd-edge01-inet\",\"query_type\":\"ping\",\"target\":\"1.1.1.1\"}"),
+        )
+        assert q1.status == 200u16
+
+        let reqs1: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs1.len() == 1u64
+        assert reqs1[0].headers.get("Authorization") == .Some("Bearer hook-token-123")
+        assert reqs1[0].headers.get("X-LG-Env") == .Some("prod")
+        match reqs1[0].body {
+            .Json { data } => {
+                let root: std.json.Value = std.json.Value.parse(data)?
+                assert json_field_str(root, "text") == "AS65000 Looking Glass received a valid query with the following data"
+                let .Some(blocks) = root.get_view("blocks") else { assert false; return }
+                assert blocks.is_array()
+                assert blocks.len() == 6u64
+
+                // Verify Query metadata, Source Network enrichment, Headers, UTF-8, and mrkdwn escaping.
+                assert data.contains("*Query Location*\\nsyd-edge01-inet")
+                assert data.contains("*Query Target*\\n`1.1.1.1`")
+                assert data.contains("*Query Type*\\nping")
+                assert data.contains("*Source IP*\\n`45.33.32.156`")
+                assert data.contains("*Source Prefix*\\n`45.33.32.0/24`")
+                assert data.contains("*Source ASN*\\n`63949`")
+                assert data.contains("*Source Country*\\nUS")
+                assert data.contains("*Source Organization*\\nAkamai Connected Cloud")
+                assert data.contains("*Headers*\\n*user-agent*\\n`Mozilla/5.0 (X11; Linux x86_64) Chrome/130.0.0.0 — &lt;!channel&gt;`")
+                assert !data.contains("<!channel>")
+                assert data.contains("*referer*\\n`https://lg.example.net/`")
+                assert data.contains("*x-real-ip*\\n`None`")
+                assert data.contains("*x-forwarded-for*\\n`45.33.32.156`")
+            },
+            _ => assert false,
+        }
+
+        // 2. Identical cached query is skipped when `include_cached = false`.
+        let q2: http.TestRes = srv.call(
+            http.TestReq.post("/api/v1/query")
+                .header("X-Forwarded-For", "45.33.32.156")
+                .body_json("{\"location\":\"syd-edge01-inet\",\"query_type\":\"ping\",\"target\":\"1.1.1.1\"}"),
+        )
+        assert q2.status == 200u16
+        assert q2.body_text()?.contains("\"cached\":true")
+        assert http.ClientStubCtrl.requests().len() == 1u64
+
+        // 3. Uncached SSE streaming query (`/api/v1/query/stream`) also dispatches webhook on completion.
+        let q_sse: http.TestRes = srv.call(
+            http.TestReq.get("/api/v1/query/stream?location=syd-edge01-inet&query_type=traceroute&target=1.1.1.1")
+                .header("X-Forwarded-For", "45.33.32.156"),
+        )
+        assert q_sse.status == 200u16
+        assert q_sse.body_text()?.contains("event: done")
+        assert http.ClientStubCtrl.requests().len() == 2u64
+
+        // 4. Anti-spoofing: hot-reload `trusted_proxies = []` and `include_cached = true`.
+        //    Spoofed `X-Real-IP` / `X-Forwarded-For` headers MUST NOT spoof `Source IP` / `Source ASN`!
+        let untrusted_cfg: lg.core.Config = rt.current_config()
+        untrusted_cfg.server.trusted_proxies = []
+        untrusted_cfg.webhook.include_cached = true
+        rt.reload_config(untrusted_cfg)
+
+        let q_spoof: http.TestRes = srv.call(
+            http.TestReq.post("/api/v1/query")
+                .header("X-Real-IP", "45.33.32.156")
+                .header("X-Forwarded-For", "45.33.32.156")
+                .body_json("{\"location\":\"syd-edge01-inet\",\"query_type\":\"ping\",\"target\":\"1.1.1.1\"}"),
+        )
+        assert q_spoof.status == 200u16
+        let reqs3: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs3.len() == 3u64
+        match reqs3[2].body {
+            .Json { data } => {
+                assert data.contains("*Source IP*\\n`127.0.0.1`")
+                assert data.contains("*Source ASN*\\n`Unknown`")
+                assert data.contains("*Source Organization*\\nUnknown")
+                // Informational headers section still records what the client sent.
+                assert data.contains("*x-real-ip*\\n`45.33.32.156`")
+            },
+            _ => assert false,
+        }
+
+        // 5. Webhook HTTP 500 failure never breaks `/api/v1/query` and increments `failed` metric.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(http.Method.Post, http.StubMatch.Any, 500u16, "webhook error")
+        let q_fail_wh: http.TestRes = srv.call(
+            http.TestReq.post("/api/v1/query")
+                .body_json("{\"location\":\"syd-edge01\",\"query_type\":\"bgp_route\",\"target\":\"8.8.8.8\"}"),
+        )
+        assert q_fail_wh.status == 200u16
+
+        let met: str = srv.get("/metrics").body_text()?
+        assert met.contains("blood_lg_webhooks_total{result=\"sent\"} 3")
+        assert met.contains("blood_lg_webhooks_total{result=\"failed\"} 1")
+        assert met.contains("blood_lg_webhooks_total{result=\"dropped\"} 0")
+    }
+}
+
+test "slack, msteams, and generic query webhooks, cymru enrichment, anti-spoofing, and sse delivery" {
+    assert format_webhook_timestamp_utc(1798817457i64) == "2027 01 01 15:30:57 UTC"
+
+    // Unit-verify MS Teams MessageCard and Generic JSON formatters.
+    let sample_ev: WebhookEvent = WebhookEvent {
+        site_title: "blood-lg",
+        query_location: "syd-edge01",
+        query_type: "ping",
+        query_target: "1.1.1.1",
+        source_ip: "45.33.32.156",
+        network: lg.enrich.SourceNetworkInfo {
+            prefix: "45.33.32.0/24",
+            asn: "63949",
+            org: "Akamai Connected Cloud",
+            country: "US",
+        },
+        cached: false,
+        timestamp_unix: 1798817457i64,
+    }
+    let teams_json: str = format_msteams_webhook_json(sample_ev, true)
+    assert std.json.Value.parse(teams_json)?.is_object()
+    assert teams_json.contains("\"@type\":\"MessageCard\"")
+    assert teams_json.contains("\"activitySubtitle\":\"2027 01 01 15:30:57 UTC\"")
+
+    let generic_json: str = format_generic_webhook_json(sample_ev, true)
+    assert std.json.Value.parse(generic_json)?.is_object()
+    assert generic_json.contains("\"query_location\":\"syd-edge01\"")
+    assert generic_json.contains("\"asn\":\"63949\"")
+
+    let origin_txt: Vec<u8> = std.bytes.of_str("63949 | 45.33.32.0/24 | US | arin | 2015-01-23")
+    let asn_txt: Vec<u8> = std.bytes.of_str("63949 | US | arin | 2012-09-28 | AKAMAI-LINODE-AP Akamai Connected Cloud, US")
+    let cymru_rules: Vec<net.dns.MockRule> = [
+        net.dns.MockRule {
+            name: .Some("156.32.33.45.origin.asn.cymru.com"),
+            qtype: .Some(.Txt),
+            response: net.dns.Message {
+                header: net.dns.Header { id: 10u16, is_response: true },
+                answers: [
+                    net.dns.Record {
+                        name: "156.32.33.45.origin.asn.cymru.com",
+                        rtype: .Txt,
+                        rdata: .Txt([origin_txt]),
+                    },
+                ],
+            },
+        },
+        net.dns.MockRule {
+            name: .Some("AS63949.asn.cymru.com"),
+            qtype: .Some(.Txt),
+            response: net.dns.Message {
+                header: net.dns.Header { id: 11u16, is_response: true },
+                answers: [
+                    net.dns.Record {
+                        name: "AS63949.asn.cymru.com",
+                        rtype: .Txt,
+                        rdata: .Txt([asn_txt]),
+                    },
+                ],
+            },
+        },
+    ]
+
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty().with_route(
+        http.StubRoute.text(
+            http.Method.Post,
+            http.StubMatch.Url { url: "https://hooks.slack.com/services/T000/B000/XXXX" },
+            200u16,
+            "ok",
+        ),
+    )
+
+    provide {
+        std.sys.Host,
+        lg.exec.DeviceCli.Demo,
+        net.dns.Dns.Mock(cymru_rules),
+        lg.enrich.EmptyWhoisTransport,
+        http.Client.Stub(move stub_cfg),
+    } {
+        let config: lg.core.Config = lg.core.demo_config("127.0.0.1:0")
+        config.site.title = "AS65000 Looking Glass"
+        config.server.trusted_proxies = ["127.0.0.1/32"]
+        config.rate_limit.enabled = false
+        config.enrichment.asn_cymru_enabled = true
+        config.webhook = lg.core.WebhookConfig {
+            enabled: true,
+            provider: .Slack,
+            url: "https://hooks.slack.com/services/T000/B000/XXXX",
+            include_cached: false,
+            include_headers: true,
+            timeout_ms: 5_000u32,
+            auth_mode: .Bearer,
+            auth_password: .Some("hook-token-123"),
+            headers: [lg.core.WebhookHeader { name: "X-LG-Env", value: "prod" }],
+        }
+        let store: lg.store.Store = lg.store.Store.open(":memory:")?
+        let engine: lg.exec.Engine = lg.exec.Engine.new(config)
+        let now: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+        engine.bmp.seed_demo(now)
+        engine.rpki.seed_demo(now)
+        let rt: Runtime = Runtime.new(config, move engine, move store, true)
+        defer Runtime.close(move rt)
+        run_webhook_query_checks(rt)?
+    }
+}

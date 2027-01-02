@@ -61,6 +61,7 @@ pub struct Runtime {
     pub limiter: RateLimiter,
     pub metrics: Metrics,
     pub streams: StreamRegistry,
+    pub webhooks: WebhookDispatcher,
     pub demo_mode: bool = false,
 }
 
@@ -79,6 +80,7 @@ pub fn Runtime.new(
         limiter: RateLimiter.new(config.rate_limit),
         metrics: Metrics.new(),
         streams: StreamRegistry.new(),
+        webhooks: WebhookDispatcher.new(),
         demo_mode,
     }
 }
@@ -104,9 +106,10 @@ pub fn Runtime.reload_config(rt: Runtime, new_config: lg.core.Config) {
 
 /// Closes all linear resources owned by `rt`.
 pub fn Runtime.close(move rt: Runtime) needs { std.sys.Fs } {
-    let Runtime { config_store, engine, store, enricher, limiter, metrics, streams, .. } = move rt
+    let Runtime { config_store, engine, store, enricher, limiter, metrics, streams, webhooks, .. } = move rt
     ConfigStore.close(move config_store)
     StreamRegistry.close(move streams)
+    WebhookDispatcher.close(move webhooks)
     lg.exec.Engine.close(move engine)
     lg.store.Store.close(move store)
     lg.enrich.Enricher.close(move enricher)
@@ -769,11 +772,12 @@ priv fn handle_query_stream_request(
     rt: Runtime,
     is_post: bool,
 ) -> http.Outcome needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Dns, lg.exec.DeviceCli, net.dns.Dns
+    std.sys.Clock, std.sys.Fs, std.sys.Dns, lg.exec.DeviceCli, net.dns.Dns, http.Client
 } {
     let cfg: lg.core.Config = rt.current_config()
     let now_unix: i64 = now_unix_secs()
     let client_ip: str = client_ip_from_req(req, cfg)
+    let wh_headers: WebhookHeaders = capture_webhook_headers(req)
     let bucket: str = quota_bucket(client_ip)
     let client_hash: str = hash_client_bucket(bucket)
     let rate_key: str = if client_ip == "direct" { "global-only" } else { client_hash.clone() }
@@ -856,6 +860,16 @@ priv fn handle_query_stream_request(
                 status: "ok",
                 runtime_ms: 0u64,
             })
+            let wjob: WebhookJob = WebhookJob {
+                query_location: device.id.clone(),
+                query_type: plan.directive_id.clone(),
+                query_target: plan.canonical_target.clone(),
+                source_ip: client_ip,
+                headers: wh_headers,
+                cached: true,
+                timestamp_unix: now_unix,
+            }
+            enqueue_query_webhook(rt, cfg, move wjob)
             let sse_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(hit.payload_json.len() + 128u64)
             http.sse_event(mut sse_bytes, "result", "", stamp_cached_json(hit.payload_json, exp_in, ref_in))
             http.sse_event(mut sse_bytes, "done", "", "{}")
@@ -878,6 +892,8 @@ priv fn handle_query_stream_request(
         plan,
         client_hash,
         bypass_cache,
+        source_ip: client_ip,
+        webhook_headers: wh_headers,
     }
 
     let head: http.ResponseHead = http.ResponseHead.sse()
@@ -909,13 +925,14 @@ pub fn handle_query_request(
     req: http.Request,
     rt: Runtime,
 ) -> http.Response needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Dns, lg.exec.DeviceCli, net.dns.Dns
+    std.sys.Clock, std.sys.Fs, std.sys.Dns, lg.exec.DeviceCli, net.dns.Dns, http.Client
 } {
     let cfg: lg.core.Config = rt.current_config()
     let started_ns: u64 = std.perf.now_ns()
     let req_budget_secs: u64 = cfg.server.request_timeout_secs
     let now_unix: i64 = now_unix_secs()
     let client_ip: str = client_ip_from_req(req, cfg)
+    let wh_headers: WebhookHeaders = capture_webhook_headers(req)
     let bucket: str = quota_bucket(client_ip)
     let client_hash: str = hash_client_bucket(bucket)
     let rate_key: str = if client_ip == "direct" { "global-only" } else { client_hash.clone() }
@@ -997,6 +1014,16 @@ pub fn handle_query_request(
                 status: "ok",
                 runtime_ms: 0u64,
             })
+            let wjob: WebhookJob = WebhookJob {
+                query_location: device.id.clone(),
+                query_type: plan.directive_id.clone(),
+                query_target: plan.canonical_target.clone(),
+                source_ip: client_ip,
+                headers: wh_headers,
+                cached: true,
+                timestamp_unix: now_unix,
+            }
+            enqueue_query_webhook(rt, cfg, move wjob)
             return json_resp(200u16, stamp_cached_json(hit.payload_json, exp_in, ref_in))
         }
     }
@@ -1061,6 +1088,16 @@ pub fn handle_query_request(
         status: "ok",
         runtime_ms: resp.runtime_ms,
     })
+    let wjob: WebhookJob = WebhookJob {
+        query_location: resp.location_id.clone(),
+        query_type: resp.query_type.clone(),
+        query_target: resp.target.clone(),
+        source_ip: client_ip,
+        headers: wh_headers,
+        cached: false,
+        timestamp_unix: now_unix,
+    }
+    enqueue_query_webhook(rt, cfg, move wjob)
     json_resp(200u16, move encoded)
 }
 
@@ -1175,7 +1212,7 @@ priv fn handle_metrics(req: http.Request, cfg: lg.core.Config, rt: Runtime) -> h
 /// Shareable `http.WorkerHandler` executing blocking `POST /api/v1/query` requests off the
 /// HTTP reactor thread so slow router SSH sessions never block other requests or UI loads.
 pub layer LgWorker(rt: Runtime): http.WorkerHandler needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Dns, lg.exec.DeviceCli, net.dns.Dns
+    std.sys.Clock, std.sys.Fs, std.sys.Dns, lg.exec.DeviceCli, net.dns.Dns, http.Client
 } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let cfg: lg.core.Config = rt.current_config()

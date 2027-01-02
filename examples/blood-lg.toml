@@ -129,6 +129,23 @@ whois_enabled = true
 timeout_ms = 2000
 max_concurrent = 4
 
+[webhook]
+# Asynchronous query audit notifications (Slack Block Kit, Microsoft Teams MessageCard, or generic JSON).
+# Source IP is resolved strictly from trusted proxies and enriched via Team Cymru DNS + local BMP/BGP RIB.
+enabled = false
+provider = "slack"                   # "slack", "msteams", or "generic"
+# url = "${SLACK_WEBHOOK_URL}"       # e.g. "https://hooks.slack.com/services/T.../B.../..."
+timeout_ms = 5000
+include_headers = true
+include_cached = true
+# auth_mode = "none"                 # "none", "bearer", "basic", or "api_key"
+# auth_username = ""
+# auth_password = "${WEBHOOK_SECRET}"
+# auth_header = "X-API-Key"
+# [[webhook.header]]
+# name = "X-Source"
+# value = "blood-lg"
+
 [communities]
 mode = "deny"
 patterns = ["^(?i)(rt|target):65000:9999$"]
