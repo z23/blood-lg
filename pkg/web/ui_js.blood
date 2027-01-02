@@ -1324,6 +1324,9 @@ pub const UI_APP_JS: str = r"(function() {
     renderDemoPresets();
     if (target) {
       setTargetControlValue(target);
+      if (params.get('autorun') === '1') {
+        runQueries(false);
+      }
     }
   }
 

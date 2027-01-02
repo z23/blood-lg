@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>blood-lg · Single-Binary Network Looking Glass in Blood</title>
+    <meta
+      name="description"
+      content="Modern, hardened single-binary network looking glass in Blood: multi-vendor router CLI/eAPI drivers, live SSE ping/traceroute, BMP v3 & BGP-4 speaker RIB with RFC 2385 TCP-MD5 & RFC 5082 GTSM, incremental RPKI-RTR (ROV + ASPA), WHOIS/RDAP, and embedded Web UI."
+    />
+    <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <header class="hero">
+      <div class="wrap">
+        <div class="topbar">
+          <a class="brand" href="#">
+            <svg viewBox="0 0 32 32" aria-hidden="true">
+              <rect width="32" height="32" rx="6" fill="#14141b" />
+              <path
+                d="M16 4c4.5 6.3 8.2 10.5 8.2 15.2a8.2 8.2 0 1 1-16.4 0C7.8 14.5 11.5 10.3 16 4z"
+                fill="#e53935"
+              />
+              <circle cx="16" cy="19.5" r="2.8" fill="#14141b" />
+            </svg>
+            blood-lg
+          </a>
+          <nav class="nav-links">
+            <a href="#screenshots">Screenshots</a>
+            <a href="#architecture">Architecture</a>
+            <a href="#api">REST &amp; SSE API</a>
+            <a href="#quickstart">Quick Start</a>
+            <a href="https://net.bloodpkgs.org">blood-net</a>
+            <a href="https://github.com/z23/blood-lg">GitHub</a>
+            <span class="version-pill">v0.1.0 &middot; blood 0.0.30 &middot; blood-net v0.9.5</span>
+          </nav>
+        </div>
+
+        <h1>Single-binary <span>Network Looking Glass</span> in Blood.</h1>
+        <p class="lead">
+          Clean-room replacement for legacy Python/Node/Redis looking glasses: multi-vendor router
+          drivers (Arista EOS SSH &amp; HTTPS eAPI, Juniper Junos, FRRouting, BIRD 2, Cisco IOS-XR,
+          Cisco NX-OS), pooled SSH sessions, live SSE diagnostic streaming, an in-memory BMP v3 &amp;
+          receive-only BGP-4 speaker RIB with RFC 2385 TCP-MD5 and RFC 5082 GTSM, incremental
+          RPKI-RTR (ROV + ASPA), WHOIS/RDAP enrichment, SQLite WAL snapshots, and a zero-build Web UI.
+        </p>
+
+        <div class="hero-stats">
+          <div class="stat"><b>6</b> NOS drivers + BMP/BGP RIB</div>
+          <div class="stat"><b>49</b> passing tests</div>
+          <div class="stat"><b>0</b> <code>std.Unsafe</code> &middot; <b>0</b> lint findings</div>
+          <div class="stat"><b>TCP-MD5</b> &amp; <b>GTSM</b> multi-hop</div>
+          <div class="stat">CI: <b>Linux &amp; macOS</b></div>
+        </div>
+
+        <div class="hero-cmd">
+          <code>blood build --release blood_lg.main -o blood-lg &amp;&amp; ./blood-lg serve --demo</code>
+        </div>
+      </div>
+    </header>
+
+    <main class="wrap">
+      <section id="screenshots">
+        <h2>Embedded Web UI</h2>
+        <p class="section-sub">
+          Served directly from the single native binary with zero Node/npm build step, strict CSP,
+          dark/light themes, interactive AS-Path DAG visualization, live SSE hop streaming, and
+          immutable SQLite-backed share links.
+        </p>
+        <div class="shots">
+          <figure class="shot-card">
+            <figcaption>BGP Route Lookup &middot; Multi-Vantage BMP v3 RIB + RPKI ROV &amp; ASPA Validation + Labeled BGP Communities</figcaption>
+            <img src="screenshots/bgp-route-graph.png" alt="blood-lg BGP route lookup with RPKI ROV/ASPA badges and AS-Path SVG graph" loading="lazy" />
+          </figure>
+          <figure class="shot-card">
+            <figcaption>Live SSE Traceroute &middot; MPLS Label Stacks, Per-Hop RTT Bars, ASN/Org Enrichment &amp; PTR Lookups</figcaption>
+            <img src="screenshots/traceroute-live.png" alt="blood-lg live traceroute view with per-hop latency bars and ASN badges" loading="lazy" />
+          </figure>
+          <figure class="shot-card">
+            <figcaption>BGP Peer Summary &middot; Neighbor States, Address-Family Prefix Counters &amp; Clickable ASN WHOIS/RDAP</figcaption>
+            <img src="screenshots/bgp-peers-whois.png" alt="blood-lg BGP peer summary table and WHOIS/RDAP modal" loading="lazy" />
+          </figure>
+        </div>
+      </section>
+
+      <section id="architecture">
+        <h2>Capabilities &amp; Architecture</h2>
+        <p class="section-sub">
+          Structured into six capability-bounded packages (<code>lg.core</code>, <code>lg.parse</code>,
+          <code>lg.exec</code>, <code>lg.enrich</code>, <code>lg.store</code>, <code>lg.web</code>) plus
+          <code>cmd/blood-lg</code>, keeping <code>lg.web</code> 100% zero-FFI.
+        </p>
+        <div class="grid">
+          <div class="card">
+            <h3>Multi-Vendor Router Plane <span class="badge">lg.exec + lg.parse</span></h3>
+            <p>Arista EOS (+VRF) over pooled OpenSSH PTY or stateless HTTPS JSON-RPC 2.0 eAPI, plus Juniper Junos, FRRouting, BIRD 2, Cisco IOS-XR, and Cisco NX-OS JSON parsers.</p>
+          </div>
+          <div class="card">
+            <h3>BMP v3 &amp; BGP-4 Speaker RIB <span class="badge badge-green">sub-ms RAM</span></h3>
+            <p>Inbound BMP v3 collector and active/passive receive-only BGP-4 speaker supporting IPv4/IPv6 Unicast, L3VPN RDs, 4-byte ASN, ADD-PATH RX, LPM, <code>longer-prefixes</code>, community, and AS-path regex.</p>
+          </div>
+          <div class="card">
+            <h3>RFC 2385 TCP-MD5 &amp; RFC 5082 GTSM <span class="badge">net.sockopt</span></h3>
+            <p>Kernel <code>TCP_MD5SIG</code> / <code>TCP_MD5SIG_EXT</code> CIDR keys, single- and multi-hop GTSM (<code>TTL=255</code>, <code>MINTTL=256-hops</code>), DSCP CS6, and <code>SO_BINDTODEVICE</code> applied strictly before <code>connect()</code> / <code>listen()</code>.</p>
+          </div>
+          <div class="card">
+            <h3>Incremental RPKI-RTR v2/v1 <span class="badge badge-green">ROV + ASPA</span></h3>
+            <p>Overlays Route Origin Validation and ASPA upstream/downstream path verification onto BMP, BGP speaker, and CLI/eAPI routes with incremental <code>SerialQuery</code> deltas and RFC 8210 cache expiry.</p>
+          </div>
+          <div class="card">
+            <h3>Team Cymru, DNS &amp; WHOIS/RDAP <span class="badge">lg.enrich</span></h3>
+            <p>Public-unicast-only forward hostname target resolution, PTR enrichment, Team Cymru DNS TXT ASN/Org lookups, and RFC 3912 Port 43 WHOIS + RFC 9083 HTTPS RDAP inspection.</p>
+          </div>
+          <div class="card">
+            <h3>Hardened Production Ops <span class="badge">SIGHUP + SQLite</span></h3>
+            <p><code>SIGHUP</code> live config reload preserving active BMP/BGP RIBs, IPv6 <code>/64</code> bucketed rate limiting, SQLite WAL caching &amp; share snapshots, Bearer-protected <code>/metrics</code>, Docker, systemd, and Caddy configs.</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="api">
+        <h2>REST, SSE &amp; Telemetry Endpoints</h2>
+        <table class="api-table">
+          <thead>
+            <tr><th>Method &amp; Path</th><th>Description</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>GET /api/v1/info</code></td><td>Site metadata, primary ASN, theme, and operator navigation links</td></tr>
+            <tr><td><code>GET /api/v1/devices</code></td><td>Public router &amp; BMP/BGP RIB locations and supported query directives</td></tr>
+            <tr><td><code>GET /api/v1/status</code></td><td>Live BMP/BGP RIB route/peer counts, RPKI-RTR VRP/ASPA state, and cache stats</td></tr>
+            <tr><td><code>POST /api/v1/query</code></td><td>Execute structured query (<code>bgp_route</code> + <code>longer_prefixes</code>, <code>bgp_community</code>, <code>bgp_aspath</code>, <code>bgp_peers</code>, <code>ping</code>, <code>traceroute</code>, custom)</td></tr>
+            <tr><td><code>GET /api/v1/query/stream</code></td><td>Server-Sent Events (SSE) live hop-by-hop streaming for <code>ping</code> &amp; <code>traceroute</code></td></tr>
+            <tr><td><code>GET /api/v1/dns?q=&lt;host&gt;</code></td><td>Public-unicast-only A/AAAA hostname resolution</td></tr>
+            <tr><td><code>GET /api/v1/whois?q=&lt;asn|ip&gt;</code></td><td>RFC 3912 referral-chasing WHOIS &amp; RFC 9083 RDAP lookup</td></tr>
+            <tr><td><code>POST / GET / DELETE /api/v1/share[/:id]</code></td><td>Create, fetch, or owner-token-revoke immutable SQLite query snapshots</td></tr>
+            <tr><td><code>GET /metrics</code></td><td>Prometheus exposition (optional constant-time <code>Authorization: Bearer</code> auth)</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section id="quickstart">
+        <h2>Quick Start</h2>
+        <pre class="code-block"><code># Check, lint (0 findings), test, and build release binary
+blood pkg fetch
+blood check --frozen
+blood lint --frozen
+blood test --frozen
+blood build --release --frozen blood_lg.main -o blood-lg
+
+# Launch interactive demo mode (seeded Arista EOS + VRF + BMP RIB + RPKI ROV/ASPA)
+./blood-lg serve --demo --bind 127.0.0.1:8080
+
+# Validate production configuration &amp; run live onboarding probe
+./blood-lg check --config /etc/blood-lg/blood-lg.toml
+./blood-lg test --config /etc/blood-lg/blood-lg.toml --device syd-edge01 --target 1.1.1.1</code></pre>
+      </section>
+    </main>
+
+    <footer>
+      <div class="wrap">
+        Built in <a href="https://github.com/anomalyco/blood">Blood</a> on
+        <a href="https://github.com/z23/blood-net">blood-net</a> &middot;
+        <a href="https://github.com/z23/blood-lg">github.com/z23/blood-lg</a>
+      </div>
+    </footer>
+  </body>
+</html>

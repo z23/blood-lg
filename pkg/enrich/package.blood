@@ -11,7 +11,7 @@ Package {
             name: "net.prefix"
             source: .Git {
                 url: "https://github.com/z23/blood-net.git"
-                tag: "v0.9.3"
+                tag: "v0.9.5"
                 path: "pkg/prefix"
             }
             caps: []
@@ -20,7 +20,7 @@ Package {
             name: "net.dns"
             source: .Git {
                 url: "https://github.com/z23/blood-net.git"
-                tag: "v0.9.3"
+                tag: "v0.9.5"
                 path: "pkg/dns"
             }
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
@@ -29,7 +29,7 @@ Package {
             name: "net.whois"
             source: .Git {
                 url: "https://github.com/z23/blood-net.git"
-                tag: "v0.9.3"
+                tag: "v0.9.5"
                 path: "pkg/whois"
             }
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]

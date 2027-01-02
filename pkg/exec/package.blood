@@ -14,7 +14,7 @@ Package {
             name: "net.prefix"
             source: .Git {
                 url: "https://github.com/z23/blood-net.git"
-                tag: "v0.9.3"
+                tag: "v0.9.5"
                 path: "pkg/prefix"
             }
             caps: []
@@ -23,7 +23,7 @@ Package {
             name: "net.bgp"
             source: .Git {
                 url: "https://github.com/z23/blood-net.git"
-                tag: "v0.9.3"
+                tag: "v0.9.5"
                 path: "pkg/bgp"
             }
             caps: []
@@ -32,7 +32,7 @@ Package {
             name: "net.bgp.io"
             source: .Git {
                 url: "https://github.com/z23/blood-net.git"
-                tag: "v0.9.3"
+                tag: "v0.9.5"
                 path: "pkg/bgp/io"
             }
             caps: [.Clock, .Net]
@@ -41,7 +41,7 @@ Package {
             name: "net.cli"
             source: .Git {
                 url: "https://github.com/z23/blood-net.git"
-                tag: "v0.9.3"
+                tag: "v0.9.5"
                 path: "pkg/cli"
             }
             caps: [.Clock]
@@ -51,7 +51,7 @@ Package {
             name: "net.sockopt"
             source: .Git {
                 url: "https://github.com/z23/blood-net.git"
-                tag: "v0.9.3"
+                tag: "v0.9.5"
                 path: "pkg/sockopt"
             }
             caps: []

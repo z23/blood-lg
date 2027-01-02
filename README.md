@@ -1,6 +1,6 @@
 # blood-lg
 
-A modern, hardened, single-binary **Network Looking Glass** written in [Blood](https://github.com/anomalyco/blood) (`0.0.30`) on top of [`blood-net`](https://github.com/z23/blood-net) (`v0.9.3`).
+A modern, hardened, single-binary **Network Looking Glass** written in [Blood](https://github.com/anomalyco/blood) (`0.0.30`) on top of [`blood-net`](https://github.com/z23/blood-net) (`v0.9.5`).
 
 Built as a clean-room replacement for legacy Python/Node looking glasses with multi-vendor router drivers (**Arista EOS** SSH & stateless HTTPS JSON-RPC **eAPI**, **Juniper Junos**, **FRRouting**, **BIRD 2**, **Cisco IOS-XR**, and **Cisco NX-OS**), persistent SSH session pooling, **Server-Sent Events (SSE)** live-streaming `ping` & `traceroute`, a built-in **BMP v3** & **receive-only BGP-4 speaker** RIB collector, incremental **RPKI-RTR (ROV + ASPA)** validation, **Team Cymru / WHOIS / RDAP** enrichment, **SQLite WAL** caching & shareable snapshots, `SIGHUP` hot-reload, and a zero-build embedded Web UI.
 
@@ -43,6 +43,19 @@ Open `http://127.0.0.1:8080` to explore:
 - **Sydney Edge 01 (VRF INET)** (`Arista EOS JSON + VRF INET`)
 - **Melbourne Core 01** (`BMP Only` vantage point)
 - Built-in `BGP Route` (+ `More-specifics (longer-prefixes)` toggle), `BGP Community`, `BGP AS Path`, `BGP Peers`, live-streaming `Ping` & `Traceroute`, clickable WHOIS/RDAP ASN & prefix inspection, and pre-seeded RPKI Valid (`1.1.1.1`, `8.8.8.8`, `2606:4700:4700::1111`), RPKI Invalid hijack (`198.51.100.0/24`), and ASPA customer/valley-leak routes (`203.0.113.0/24`).
+
+## Embedded Web UI Screenshots
+
+The zero-build Web UI is embedded directly inside the single `blood-lg` binary — zero Node/npm build step and zero external CDN assets.
+
+### Multi-Vantage BGP Route Table, RPKI ROV/ASPA & Community Labels
+![Multi-Vantage BGP Route Table](docs/screenshots/bgp-route-graph.png)
+
+### Live SSE Traceroute with MPLS Label Stacks & ASN Enrichment
+![Live SSE Traceroute](docs/screenshots/traceroute-live.png)
+
+### BGP Peer Summary (`bgp_peers`)
+![BGP Peer Summary](docs/screenshots/bgp-peers-whois.png)
 
 ## Production Deployment
 

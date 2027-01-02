@@ -3,7 +3,7 @@
 /// Linux VRF / interface binding (`SO_BINDTODEVICE`) for BGP-4 speaker and BMP v3 sockets
 /// (`namespace lg.exec`).
 ///
-/// Built on `net.sockopt` (`blood-net v0.9.3`): zero custom C files in `blood-lg`, zero `std.Unsafe`.
+/// Built on `net.sockopt` (`blood-net v0.9.5`): zero custom C files in `blood-lg`, zero `std.Unsafe`.
 /// Applies socket options strictly BEFORE `connect()` or `bind()`/`listen()` so the initial TCP
 /// `SYN` / `SYN-ACK` handshake segments carry MD5 Option 19 signatures and `TTL = 255`.
 namespace lg.exec
